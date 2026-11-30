@@ -45,7 +45,6 @@ SYSTEMD_RUN = [
     "-p",
     "OOMPolicy=kill",
 ]
-# $1 = claim, $2 = unit, $3 = parent pid: refuse to run outside the capped scope.
 CAP_GUARD = """die() { echo "memrun-guard: $1" >&2; exit 125; }
 cg=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)
 case "$cg" in */memgate.slice/"$2") ;; *) die "expected scope $2" ;; esac
@@ -182,7 +181,7 @@ def run(
                     fail(97, "daemon stopped")
         except (OSError, ValueError):
             fail(97, "daemon stopped")
-        return launch(claim, unit, argv)  # the open socket holds the claim
+        return launch(claim, unit, argv)
 
 
 def status(sock_arg: str | None) -> int:

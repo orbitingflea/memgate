@@ -2,8 +2,8 @@
 
 Queues memrun clients in FIFO order against live available memory from
 /proc/meminfo and optional container-root /sys/fs/cgroup/memory.max.
-Slice-level MemoryMax on memgate.slice and cross-restart recovery of surviving
-scopes are intentionally out of scope.
+Does not set slice-level MemoryMax on memgate.slice or recover surviving
+scopes across restarts.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import stat
 import sys
 import time
 from collections.abc import Callable, Sequence
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from memgate.common import (
     MIN_CLAIM,
@@ -53,7 +53,7 @@ class Client:
     claim: int = 0
     name: str = ""
     unit: str = ""
-    state: str = "init"  # init | queued | running | closed
+    state: Literal["init", "queued", "running", "closed"] = "init"
 
     def info(self) -> dict[str, Any]:
         return {"name": self.name, "mem": self.claim, "unit": self.unit}
@@ -79,7 +79,7 @@ class Daemon:
     def usage(self, c: Client) -> int:
         try:
             return read_non_reclaimable(f"{self.slice_dir}/{c.unit}")
-        except (OSError, ValueError):  # scope not created yet, or gone
+        except (OSError, ValueError):
             return 0
 
     def budget(self) -> Budget:
@@ -88,7 +88,7 @@ class Daemon:
         unused = sum(max(0, claim - used) for claim, used in jobs)
         try:
             reserve = parse_reserve(self.reserve, total)
-        except ValueError:  # total shrank below a fixed reserve: admit nothing
+        except ValueError:
             reserve = total
         max_claim = min(total, avail + sum(used for _, used in jobs)) - reserve
         return Budget(total, avail, reserve, max(0, max_claim), unused)
@@ -199,7 +199,7 @@ class Daemon:
     def accept(self, lsock: socket.socket) -> None:
         try:
             conn = lsock.accept()[0]
-        except OSError:  # client already gone, or out of file descriptors
+        except OSError:
             return
         try:
             if peer_uid(conn) == UID:

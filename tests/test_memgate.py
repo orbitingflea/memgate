@@ -32,7 +32,7 @@ def write_stat(cg: Path, anon: int) -> None:
 def test_parse_sizes() -> None:
     assert common.parse_claim("1.5g") == 1536 * M
     assert common.parse_claim("32MiB") == common.parse_claim("32mb") == 32 * M
-    assert common.parse_claim(str(16 * M + 1)) == 16 * M  # page-aligned down
+    assert common.parse_claim(str(16 * M + 1)) == 16 * M
     for spec in ["15M", "-1G", "inf", "nan", "1X", "", "1e9", "9" * 400 + "G"]:
         with pytest.raises(ValueError):
             common.parse_claim(spec)
@@ -44,7 +44,7 @@ def test_parse_sizes() -> None:
 
 
 def test_mem_limits_cgroup_cap(tmp_path: Path) -> None:
-    total, _ = common.mem_limits(str(tmp_path))  # no memory.max: host values
+    total, _ = common.mem_limits(str(tmp_path))
     (tmp_path / "memory.max").write_text(f"{total // 2}\n")
     write_stat(tmp_path, 1024)
     cap_total, cap_avail = common.mem_limits(str(tmp_path))
@@ -64,14 +64,15 @@ def test_usage_reduces_unused_claims(tmp_path: Path) -> None:
 
 def test_reserve_above_shrunk_total_admits_nothing(tmp_path: Path) -> None:
     d = memgated.Daemon("500M", str(tmp_path), lambda: (400 * M, 400 * M))
-    assert d.budget()[2:4] == (400 * M, 0)  # reserve clamped, max_claim 0
+    b = d.budget()
+    assert (b.reserve, b.max_claim) == (400 * M, 0)
 
 
 @pytest.fixture
 def daemon(tmp_path: Path) -> tuple[memgated.Daemon, str]:
     d = memgated.Daemon("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
     path = str(tmp_path / "s")
-    lsock = memgated.bind(path)  # listening before the loop starts: no race
+    lsock = memgated.bind(path)
     threading.Thread(target=d.loop, args=(lsock,), daemon=True).start()
     return d, path
 
@@ -97,7 +98,7 @@ def test_fifo_admission_and_kill_on_disconnect(
     assert ev == {"event": "admitted"}
     _, fb, ev = claim(path, 400 * M, 2)
     assert ev == {"event": "queued", "position": 1}
-    _, fc, ev = claim(path, 16 * M, 3)  # fits, but waits behind 2
+    _, fc, ev = claim(path, 16 * M, 3)
     assert ev == {"event": "queued", "position": 2}
     _, fd, ev = claim(path, 901 * M, 4)
     assert ev == {"event": "refused", "max_claim": 900 * M, "reserve": 100 * M}
@@ -128,10 +129,10 @@ def test_bad_claims_are_dropped(daemon: tuple[memgated.Daemon, str]) -> None:
 def test_bind_refuses_live_and_replaces_stale(tmp_path: Path) -> None:
     path = str(tmp_path / "s")
     live = memgated.bind(path)
-    assert os.stat(path).st_mode & 0o077 == 0  # owner only
+    assert os.stat(path).st_mode & 0o077 == 0
     with pytest.raises(SystemExit):
         memgated.bind(path)
-    live.close()  # socket file stays: now stale
+    live.close()
     memgated.bind(path).close()
     Path(path).unlink()
     Path(path).write_text("")
@@ -198,8 +199,8 @@ def test_launch_detects_oom_and_sigint_forwarding(
 
     events = iter(
         [
-            FakeInfo(signal.SIGINT, memrun.SI_KERNEL),  # tty Ctrl-C: do not double-send
-            FakeInfo(signal.SIGINT, 0),  # direct kill -INT: forward once
+            FakeInfo(signal.SIGINT, memrun.SI_KERNEL),
+            FakeInfo(signal.SIGINT, 0),
         ]
     )
     monkeypatch.setattr(signal, "sigwaitinfo", lambda _s: next(events))

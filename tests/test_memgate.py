@@ -121,9 +121,60 @@ def test_bad_claims_are_dropped(daemon: tuple[memgated.Daemon, str]) -> None:
         {"op": "claim", "mem": 64 * M, "unit": "x.scope"},
         {"op": "claim", "mem": 64 * M, "unit": unit(1) + "\n"},
         [1],
+    ] + [
+        {"op": "claim", "mem": 64 * M, "unit": bad}
+        for bad in [
+            "../memrun-1-00000000.scope",
+            "Worker-1-00000000.scope",
+            "-bad-1-00000000.scope",
+            "a" * 33 + "-1-00000000.scope",
+        ]
     ]:
         _, f = send(path, msg)
         assert f.readline() == "" and not d.running and not d.queue
+
+
+def test_generic_scope_unit_is_accounted_and_killed(
+    daemon: tuple[memgated.Daemon, str], tmp_path: Path
+) -> None:
+    _, path = daemon
+    u = "worker-42-0123abcd.scope"
+    s, f = send(path, {"op": "claim", "mem": 300 * M, "unit": u, "name": "w"})
+    assert json.loads(f.readline()) == {"event": "admitted"}
+    write_stat(tmp_path / u, 100 * M)
+    _, fs = send(path, {"op": "status"})
+    st = json.loads(fs.readline())
+    assert st["running"] == [{"name": "w", "mem": 300 * M, "unit": u}]
+    assert st["unused_claims"] == 200 * M
+    f.close()
+    s.close()
+    kill = tmp_path / u / "cgroup.kill"
+    deadline = time.monotonic() + 1.0
+    while not kill.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert kill.read_text() == "1"
+
+
+def test_in_job_accepts_generic_scope(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    u = "worker-42-0123abcd.scope"
+    rel = f"/user.slice/memgate.slice/{u}"
+    (tmp_path / "cgroup").write_text(f"0::{rel}\n")
+    (tmp_path / "max").write_text(f"{64 * M}\n")
+    files = {
+        "/proc/self/cgroup": tmp_path / "cgroup",
+        f"/sys/fs/cgroup{rel}/memory.max": tmp_path / "max",
+    }
+
+    def fake_open(path: str) -> Any:
+        return open(files[path])
+
+    monkeypatch.setattr(memrun, "open", fake_open, raising=False)
+    monkeypatch.setenv("MEMRUN_JOB", u)
+    assert memrun.in_job()
+    (tmp_path / "max").write_text("max\n")
+    assert not memrun.in_job()
 
 
 def test_bind_refuses_live_and_replaces_stale(tmp_path: Path) -> None:

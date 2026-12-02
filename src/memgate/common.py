@@ -16,7 +16,7 @@ from typing import NoReturn
 MIN_CLAIM = 16 << 20
 PAGE = os.sysconf("SC_PAGE_SIZE")
 UID = os.getuid()
-UNIT_RE = re.compile(r"memrun-[0-9]+-[0-9a-f]{8}\.scope")
+UNIT_RE = re.compile(r"[a-z][a-z0-9-]{0,31}-[0-9]+-[0-9a-f]{8}\.scope")
 SLICE = f"/sys/fs/cgroup/user.slice/user-{UID}.slice/user@{UID}.service"
 SLICE += "/memgate.slice"
 UNITS = {"": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40}

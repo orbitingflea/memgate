@@ -54,9 +54,17 @@ class Client:
     name: str = ""
     unit: str = ""
     state: Literal["init", "queued", "running", "closed"] = "init"
+    queued_at: float | None = None
+    started_at: float | None = None
 
     def info(self) -> dict[str, Any]:
-        return {"name": self.name, "mem": self.claim, "unit": self.unit}
+        return {
+            "name": self.name,
+            "mem": self.claim,
+            "unit": self.unit,
+            "queued_at": self.queued_at,
+            "started_at": self.started_at,
+        }
 
 
 KILL_WINDOW = 2.0
@@ -68,8 +76,10 @@ class Daemon:
         reserve: str,
         slice_dir: str = SLICE,
         limits: Callable[[], tuple[int, int]] = mem_limits,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self.reserve, self.slice_dir, self.limits = reserve, slice_dir, limits
+        self.clock = clock
         self.queue: list[Client] = []
         self.running: dict[int, Client] = {}
         self.dying: dict[str, float] = {}
@@ -100,8 +110,10 @@ class Daemon:
             if self.queue[0].claim > free:
                 return
             c = self.queue.pop(0)
+            admitted_at = self.clock()
             if self.send(c, {"event": "admitted"}):
                 c.state, self.running[c.cid] = "running", c
+                c.started_at = admitted_at
             else:
                 self.disconnect(c, reschedule=False)
 
@@ -150,6 +162,7 @@ class Daemon:
             return self.disconnect(c)
         if op == "status":
             reply: dict[str, Any] = self.budget()._asdict()
+            reply["now"] = self.clock()
             reply["running"] = [r.info() for r in self.running.values()]
             reply["queued"] = [q.info() for q in self.queue]
             self.send(c, reply)
@@ -163,6 +176,7 @@ class Daemon:
             self.send(c, {**refused, "reserve": b.reserve})
             return self.disconnect(c)
         c.claim, c.unit, c.name = mem, unit, str(msg.get("name") or "")
+        c.queued_at = self.clock()
         c.state = "queued"
         self.queue.append(c)
         self.schedule()

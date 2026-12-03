@@ -114,6 +114,104 @@ def test_fifo_admission_and_kill_on_disconnect(
     assert st["queued"] == [] and st["unused_claims"] == 416 * M
 
 
+def test_status_lifecycle_timestamps(tmp_path: Path) -> None:
+    now = [1000.0]
+    d = memgated.Daemon(
+        "100M",
+        str(tmp_path),
+        lambda: (1000 * M, 1000 * M),
+        clock=lambda: now[0],
+    )
+    path = str(tmp_path / "ts.sock")
+    lsock = memgated.bind(path)
+    threading.Thread(target=d.loop, args=(lsock,), daemon=True).start()
+
+    def query_status() -> dict[str, Any]:
+        s, f = send(path, {"op": "status"})
+        try:
+            return json.loads(f.readline())
+        finally:
+            f.close()
+            s.close()
+
+    idle = query_status()
+    assert set(idle) == {
+        "mem_total",
+        "mem_available",
+        "reserve",
+        "max_claim",
+        "unused_claims",
+        "now",
+        "running",
+        "queued",
+    }
+    assert idle["now"] == 1000.0
+    assert idle["running"] == [] and idle["queued"] == []
+
+    now[0] = 1010.0
+    s1, f1 = send(path, {"op": "claim", "mem": 600 * M, "unit": unit(1), "name": "j1"})
+    assert json.loads(f1.readline()) == {"event": "admitted"}
+
+    now[0] = 1015.0
+    s2, f2 = send(path, {"op": "claim", "mem": 400 * M, "unit": unit(2), "name": "j2"})
+    assert json.loads(f2.readline()) == {"event": "queued", "position": 1}
+
+    now[0] = 1020.0
+    st1 = query_status()
+    assert st1["now"] == 1020.0
+    assert st1["running"] == [
+        {
+            "name": "j1",
+            "mem": 600 * M,
+            "unit": unit(1),
+            "queued_at": 1010.0,
+            "started_at": 1010.0,
+        }
+    ]
+    assert st1["queued"] == [
+        {
+            "name": "j2",
+            "mem": 400 * M,
+            "unit": unit(2),
+            "queued_at": 1015.0,
+            "started_at": None,
+        }
+    ]
+
+    now[0] = 1045.0
+    f1.close()
+    s1.close()
+    assert json.loads(f2.readline()) == {"event": "admitted"}
+
+    now[0] = 1060.0
+    st2 = query_status()
+    assert st2["now"] == 1060.0
+    assert st2["queued"] == []
+    assert st2["running"] == [
+        {
+            "name": "j2",
+            "mem": 400 * M,
+            "unit": unit(2),
+            "queued_at": 1015.0,
+            "started_at": 1045.0,
+        }
+    ]
+
+    env = {**os.environ, "PYTHONPATH": SRC_DIR}
+    proc = subprocess.run(
+        [sys.executable, "-m", "memgate.memrun", "--status", "--socket", path],
+        check=False,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0
+    assert json.loads(proc.stdout) == st2
+
+    f2.close()
+    s2.close()
+
+
 def test_bad_claims_are_dropped(daemon: tuple[memgated.Daemon, str]) -> None:
     d, path = daemon
     for msg in [
@@ -144,7 +242,13 @@ def test_generic_scope_unit_is_accounted_and_killed(
     write_stat(tmp_path / u, 100 * M)
     _, fs = send(path, {"op": "status"})
     st = json.loads(fs.readline())
-    assert st["running"] == [{"name": "w", "mem": 300 * M, "unit": u}]
+    assert len(st["running"]) == 1
+    job = st["running"][0]
+    assert (job["name"], job["mem"], job["unit"]) == ("w", 300 * M, u)
+    assert isinstance(st["now"], float)
+    assert isinstance(job["queued_at"], float)
+    assert isinstance(job["started_at"], float)
+    assert job["queued_at"] <= job["started_at"] <= st["now"]
     assert st["unused_claims"] == 200 * M
     f.close()
     s.close()

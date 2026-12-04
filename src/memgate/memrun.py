@@ -90,7 +90,7 @@ k=$5; s=$6; fds=$7; shift 7
 ) || die "start scope keeper failed"
 eval "exec $k<&-"
 eval "printf 1 >&$s; exec $s>&-"
-exec "$@" """
+exec -- "$@" """
 
 
 def connect(path: str) -> socket.socket:
@@ -225,23 +225,45 @@ def _validate_pass_fds(fds: Sequence[int]) -> None:
 SI_KERNEL = 0x80
 
 
+def _cgroup_populated(unit: str, *, job_only: bool) -> bool:
+    path = (
+        f"{SLICE}/{unit}/job/cgroup.events"
+        if job_only
+        else f"{SLICE}/{unit}/cgroup.events"
+    )
+    try:
+        return read_kv(path).get("populated", 0) > 0
+    except (OSError, ValueError):
+        return False
+
+
 def _reap_after_sigterm(
     proc: subprocess.Popen[bytes], unit: str, *, job_only: bool
 ) -> None:
     with contextlib.suppress(OSError):
         proc.send_signal(signal.SIGTERM)
     deadline = time.monotonic() + TERM_GRACE
-    while proc.poll() is None:
+    while proc.poll() is None or _cgroup_populated(unit, job_only=job_only):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        signal.sigtimedwait({signal.SIGCHLD}, remaining)
-    if proc.poll() is None:
+        if proc.poll() is None:
+            signal.sigtimedwait({signal.SIGCHLD}, min(remaining, 0.05))
+        else:
+            time.sleep(min(remaining, 0.02))
+    if proc.poll() is None or _cgroup_populated(unit, job_only=job_only):
         _kill_cgroup(unit, job_only=job_only)
-        with contextlib.suppress(OSError):
-            proc.kill()
-        with contextlib.suppress(OSError):
-            proc.wait()
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(OSError):
+                proc.wait()
+        drain_deadline = time.monotonic() + 0.5
+        while (
+            _cgroup_populated(unit, job_only=job_only)
+            and time.monotonic() < drain_deadline
+        ):
+            time.sleep(0.01)
 
 
 def wait_child(

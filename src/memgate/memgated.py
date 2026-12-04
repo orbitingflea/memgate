@@ -107,24 +107,30 @@ class Daemon:
         self.sel = selectors.DefaultSelector()
         self.ids = itertools.count(1)
 
-    def usage(self, c: Client) -> int:
+    def _unit_usage(self, unit: str) -> int:
         try:
-            return read_non_reclaimable(f"{self.slice_dir}/{c.unit}")
+            return read_non_reclaimable(f"{self.slice_dir}/{unit}")
         except (OSError, ValueError):
             return 0
+
+    def usage(self, c: Client) -> int:
+        return self._unit_usage(c.unit)
 
     def budget(self) -> Budget:
         running = list(self.running.values())
         before = [self.usage(c) for c in running]
         total, avail = self.limits()
         after = [self.usage(c) for c in running]
-        jobs = [(c.claim, min(u1, u2)) for c, u1, u2 in zip(running, before, after)]
-        unused = sum(max(0, claim - used) for claim, used in jobs)
+        dying_used = sum(self._unit_usage(u) for u in self.dying)
+        unused = sum(
+            max(0, c.claim - min(u1, u2)) for c, u1, u2 in zip(running, before, after)
+        )
+        max_used = sum(max(u1, u2) for u1, u2 in zip(before, after)) + dying_used
         try:
             reserve = parse_reserve(self.reserve, total)
         except ValueError:
             reserve = total
-        max_claim = min(total, avail + sum(used for _, used in jobs)) - reserve
+        max_claim = min(total, avail + max_used) - reserve
         return Budget(total, avail, reserve, max(0, max_claim), unused)
 
     def _set_events(self, c: Client) -> None:
@@ -146,6 +152,8 @@ class Daemon:
             if sent == 0:
                 return False
             del c.out[:sent]
+            if c.closing:
+                c.close_deadline = time.monotonic() + WRITE_TIMEOUT
         if c.closing and not c.out:
             self.disconnect(c, reschedule=False)
             return True
@@ -155,7 +163,11 @@ class Daemon:
     def schedule(self) -> None:
         while self.queue:
             b = self.budget()
-            if self.queue[0].claim > b.max_claim:
+            if (
+                not self.running
+                and not self.dying
+                and self.queue[0].claim > b.max_claim
+            ):
                 c = self.queue.pop(0)
                 refused = {
                     "event": "refused",
@@ -264,7 +276,7 @@ class Daemon:
         self.queue.append(c)
         self.schedule()
         queued = {"event": "queued", "position": len(self.queue)}
-        if c.state == "queued" and not self.send(c, queued):
+        if c.state == "queued" and not c.closing and not self.send(c, queued):
             self.disconnect(c)
 
     def read(self, c: Client) -> None:

@@ -768,7 +768,10 @@ def test_status_timestamps_resist_backward_wall_clock_jump(tmp_path: Path) -> No
     assert job["queued_at"] <= job["started_at"] <= st["now"]
 
 
-def test_shrinking_mem_available_refuses_impossible_head(tmp_path: Path) -> None:
+def test_shrinking_mem_available_refuses_impossible_head(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(memgated, "KILL_WINDOW", 0.05)
     avail = [1000 * M]
     d = memgated.Daemon("100M", str(tmp_path), lambda: (1000 * M, avail[0]))
     path = str(tmp_path / "shrink.sock")
@@ -794,6 +797,26 @@ def test_shrinking_mem_available_refuses_impossible_head(tmp_path: Path) -> None
     s3.close()
 
 
+def test_dying_unit_usage_preserves_max_claim_and_queue(tmp_path: Path) -> None:
+    d = memgated.Daemon("100M", str(tmp_path), lambda: (1000 * M, 400 * M))
+    write_stat(tmp_path / unit(1), 400 * M)
+    d.dying[unit(1)] = time.monotonic() + 2.0
+    b = d.budget()
+    assert b.max_claim == 700 * M
+    # Queued head exceeding idle avail-reserve is NOT refused while a dying scope exists.
+    s_a, s_b = socket.socketpair(socket.AF_UNIX)
+    try:
+        s_a.setblocking(False)
+        c = memgated.Client(1, s_a, claim=500 * M, unit=unit(2), state="queued")
+        d.sel.register(s_a, memgated.selectors.EVENT_READ, c)
+        d.queue.append(c)
+        d.schedule()
+        assert d.queue == [c] and c.state == "queued"
+    finally:
+        d.disconnect(c, reschedule=False)
+        s_b.close()
+
+
 def test_duplicate_active_unit_is_rejected(
     daemon: tuple[memgated.Daemon, str],
 ) -> None:
@@ -812,13 +835,14 @@ def test_budget_prevents_mixed_sample_double_credit(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     usage_reads = iter([0, 400 * M])
-    d = memgated.Daemon("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
+    d = memgated.Daemon("100M", str(tmp_path), lambda: (1000 * M, 600 * M))
     monkeypatch.setattr(d, "usage", lambda _c: next(usage_reads))
     with socket.socket(socket.AF_UNIX) as sock:
         d.running[1] = memgated.Client(1, sock, claim=600 * M, unit=unit(1))
         b = d.budget()
-        # min(0, 400M) = 0 -> unused stays 600M, preventing 400M double-crediting.
+        # min(0, 400M) = 0 -> unused stays 600M; max(0, 400M) = 400M -> max_claim stays 900M.
         assert b.unused_claims == 600 * M
+        assert b.max_claim == 900 * M
 
 
 def test_mem_limits_handles_missing_memory_stat(tmp_path: Path) -> None:

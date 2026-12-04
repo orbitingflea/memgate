@@ -254,7 +254,9 @@ def test_generic_scope_unit_is_accounted_and_killed(
     s.close()
     kill = tmp_path / u / "cgroup.kill"
     deadline = time.monotonic() + 1.0
-    while not kill.exists() and time.monotonic() < deadline:
+    while time.monotonic() < deadline:
+        if kill.exists() and kill.read_text() == "1":
+            break
         time.sleep(0.02)
     assert kill.read_text() == "1"
 
@@ -276,6 +278,11 @@ def test_in_job_accepts_generic_scope(
 
     monkeypatch.setattr(memrun, "open", fake_open, raising=False)
     monkeypatch.setenv("MEMRUN_JOB", u)
+    assert memrun.in_job()
+    # Delegated stats sub-cgroup .../memgate.slice/<unit>/job is also recognized.
+    rel_job = f"/user.slice/memgate.slice/{u}/job"
+    (tmp_path / "cgroup").write_text(f"0::{rel_job}\n")
+    files[f"/sys/fs/cgroup{rel_job}/memory.max"] = tmp_path / "max"
     assert memrun.in_job()
     (tmp_path / "max").write_text("max\n")
     assert not memrun.in_job()
@@ -324,7 +331,9 @@ def test_late_scope_is_killed_after_disconnect(
     scope.mkdir()
     kill = scope / "cgroup.kill"
     deadline = time.monotonic() + 1.0
-    while not kill.exists() and time.monotonic() < deadline:
+    while time.monotonic() < deadline:
+        if kill.exists() and kill.read_text() == "1":
+            break
         time.sleep(0.02)
     assert kill.read_text() == "1"
 
@@ -346,6 +355,9 @@ def test_launch_detects_oom_and_sigint_forwarding(
 
         def send_signal(self, sig: int) -> None:
             sent.append(sig)
+
+        def wait(self) -> int:
+            return self.rc
 
     class FakeInfo:
         def __init__(self, si_signo: int, si_code: int) -> None:
@@ -374,7 +386,7 @@ def test_launch_detects_oom_and_sigint_forwarding(
     assert sent == [signal.SIGINT]
 
     calls.clear()
-    monkeypatch.setattr(memrun, "wait_child", lambda _p: 137)
+    monkeypatch.setattr(memrun, "wait_child", lambda _p, *_a, **_kw: 137)
     assert memrun.launch(64 * M, unit(2), ["sh"]) == 99
     assert calls[0] == ("stop", unit(2))
     assert calls[1][0] == "show"
@@ -382,7 +394,7 @@ def test_launch_detects_oom_and_sigint_forwarding(
     scope3 = tmp_path / unit(3)
     scope3.mkdir()
     (scope3 / "memory.events").write_text("low 0\noom_kill 1\n")
-    monkeypatch.setattr(memrun, "wait_child", lambda _p: 1)
+    monkeypatch.setattr(memrun, "wait_child", lambda _p, *_a, **_kw: 1)
     assert memrun.launch(64 * M, unit(3), ["sh"]) == 99
 
 
@@ -393,6 +405,12 @@ def test_cgroup_memory_peak(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     scope = tmp_path / u
     scope.mkdir()
     (scope / "memory.peak").write_text("12345678\n")
+    assert memrun.cgroup_memory_peak(u) == 12345678
+    job = scope / "job"
+    job.mkdir()
+    (job / "memory.peak").write_text("87654321\n")
+    assert memrun.cgroup_memory_peak(u) == 87654321
+    (job / "memory.peak").write_text("not-a-number\n")
     assert memrun.cgroup_memory_peak(u) == 12345678
     (scope / "memory.peak").write_text("not-a-number\n")
     assert memrun.cgroup_memory_peak(u) is None
@@ -407,25 +425,33 @@ def test_launch_stats_file_normal_and_oom(
         def poll(self) -> int:
             return 0
 
-    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: FakeProc())
+    def fake_popen(_cmd: Any, **kw: Any) -> FakeProc:
+        # Signal CAP_GUARD_STATS start_w (last fd in pass_fds).
+        pass_fds = kw.get("pass_fds", ())
+        if pass_fds:
+            os.write(pass_fds[-1], b"1")
+        return FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
 
     def fake_systemctl(*args: str) -> str:
         if args[:1] == ("stop",):
-            peak = tmp_path / args[1] / "memory.peak"
-            if peak.exists():
-                peak.unlink()
+            for rel in ("job/memory.peak", "memory.peak"):
+                peak = tmp_path / args[1] / rel
+                if peak.exists():
+                    peak.unlink()
         if args[:1] == ("show",):
             return "oom-kill\n" if args[-1] == unit(12) else "success\n"
         return ""
 
     monkeypatch.setattr(memrun, "systemctl", fake_systemctl)
 
-    # Normal exit: memory.peak is read before systemctl("stop", unit) removes it.
-    scope1 = tmp_path / unit(11)
-    scope1.mkdir()
+    # Normal exit: job/memory.peak is read before systemctl("stop", unit) removes it.
+    scope1 = tmp_path / unit(11) / "job"
+    scope1.mkdir(parents=True)
     (scope1 / "memory.peak").write_text("4194304\n")
     stats1 = tmp_path / "stats-ok.json"
-    monkeypatch.setattr(memrun, "wait_child", lambda _p: 0)
+    monkeypatch.setattr(memrun, "wait_child", lambda _p, *_a, **_kw: 0)
     assert memrun.launch(64 * M, unit(11), ["true"], stats_file=str(stats1)) == 0
     captured = capsys.readouterr()
     assert captured.out == "" and captured.err == ""
@@ -437,17 +463,28 @@ def test_launch_stats_file_normal_and_oom(
         "returncode": 0,
     }
 
-    # OOM exit 99 with missing memory.peak -> peak_bytes is None.
+    # OOM exit 99 with job/memory.peak preserved.
+    scope2 = tmp_path / unit(12) / "job"
+    scope2.mkdir(parents=True)
+    (scope2 / "memory.peak").write_text("33554432\n")
+    (scope2 / "memory.events").write_text("oom_kill 1\n")
     stats2 = tmp_path / "stats-oom.json"
-    monkeypatch.setattr(memrun, "wait_child", lambda _p: -signal.SIGKILL)
+    monkeypatch.setattr(memrun, "wait_child", lambda _p, *_a, **_kw: -signal.SIGKILL)
     assert memrun.launch(32 * M, unit(12), ["sh"], stats_file=str(stats2)) == 99
     assert json.loads(stats2.read_text()) == {
         "unit": unit(12),
         "claim_bytes": 32 * M,
-        "peak_bytes": None,
+        "peak_bytes": 33554432,
         "oom_killed": True,
         "returncode": 99,
     }
+
+    # Guard / systemd-run failure before exec does not write stats_file and returns 125.
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: FakeProc())
+    stats3 = tmp_path / "stats-not-started.json"
+    monkeypatch.setattr(memrun, "wait_child", lambda _p, *_a, **_kw: 1)
+    assert memrun.launch(32 * M, unit(15), ["sh"], stats_file=str(stats3)) == 125
+    assert not stats3.exists()
 
 
 def test_pass_fd_validation_and_forwarding(
@@ -461,7 +498,7 @@ def test_pass_fd_validation_and_forwarding(
         cmd = [sys.executable, "-m", "memgate.memrun", *(str(a) for a in args)]
         return subprocess.run(cmd, check=False, env=env, capture_output=True).returncode
 
-    for bad in ["0", "1", "2", "-1", "abc"]:
+    for bad in ["0", "1", "2", "-1", "abc", str(1 << 31)]:
         assert cli("--mem", "64M", "--pass-fd", bad, "--", "true") == 2
     assert cli("--status", "--pass-fd", "4") == 2
     assert cli("--status", "--stats-file", tmp_path / "s.json") == 2
@@ -477,7 +514,7 @@ def test_pass_fd_validation_and_forwarding(
         return FakeProc()
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(memrun, "wait_child", lambda _p: 0)
+    monkeypatch.setattr(memrun, "wait_child", lambda _p, *_a, **_kw: 0)
     monkeypatch.setattr(memrun, "systemctl", lambda *_a: "success\n")
     monkeypatch.setattr(memrun, "SLICE", str(tmp_path))
 
@@ -555,9 +592,13 @@ def test_in_job_skips_stats_file(
 
     monkeypatch.setattr(memrun, "in_job", lambda: True)
     monkeypatch.setattr(os, "execvp", fake_execvp)
-    with pytest.raises(SystemExit) as exc:
-        memrun.run(None, "64M", "", True, ["true"], stats_file=str(stats))
-    assert exc.value.code == 0
+    prev_pipe = signal.getsignal(signal.SIGPIPE)
+    try:
+        with pytest.raises(SystemExit) as exc:
+            memrun.run(None, "64M", "", True, ["true"], stats_file=str(stats))
+        assert exc.value.code == 0
+    finally:
+        signal.signal(signal.SIGPIPE, prev_pipe)
     assert exec_calls == [("true", ["true"])]
     assert not stats.exists()
 
@@ -567,31 +608,55 @@ def test_launch_sigterm_teardown_and_stats(
 ) -> None:
     calls: list[tuple[str, ...]] = []
     sent: list[int] = []
+    killed: list[bool] = []
+    waited: list[bool] = []
 
     class FakeProc:
+        def __init__(self) -> None:
+            self.alive = True
+
         def poll(self) -> int | None:
-            return None
+            return None if self.alive else -signal.SIGKILL
 
         def send_signal(self, sig: int) -> None:
             sent.append(sig)
+
+        def kill(self) -> None:
+            killed.append(True)
+            self.alive = False
+
+        def wait(self) -> int:
+            waited.append(True)
+            self.alive = False
+            return -signal.SIGKILL
 
     class FakeInfo:
         def __init__(self, si_signo: int, si_code: int = 0) -> None:
             self.si_signo = si_signo
             self.si_code = si_code
 
+    def fake_popen(_cmd: Any, **kw: Any) -> FakeProc:
+        pass_fds = kw.get("pass_fds", ())
+        if pass_fds:
+            os.write(pass_fds[-1], b"1")
+        return FakeProc()
+
+    monkeypatch.setattr(memrun, "TERM_GRACE", 0.01)
     monkeypatch.setattr(signal, "sigwaitinfo", lambda _s: FakeInfo(signal.SIGTERM, 0))
-    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: FakeProc())
+    monkeypatch.setattr(signal, "sigtimedwait", lambda _s, _t: None)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     monkeypatch.setattr(memrun, "SLICE", str(tmp_path))
 
-    scope = tmp_path / unit(14)
-    scope.mkdir()
+    scope = tmp_path / unit(14) / "job"
+    scope.mkdir(parents=True)
     (scope / "memory.peak").write_text("8388608\n")
 
     def fake_systemctl(*args: str) -> str:
         calls.append(args)
         if args[:1] == ("stop",):
-            (scope / "memory.peak").unlink()
+            peak = scope / "memory.peak"
+            if peak.exists():
+                peak.unlink()
             return ""
         if args[:1] == ("show",):
             return "success\n"
@@ -602,6 +667,8 @@ def test_launch_sigterm_teardown_and_stats(
     rc = memrun.launch(64 * M, unit(14), ["sleep", "60"], stats_file=str(stats))
     assert rc == 143
     assert sent == [signal.SIGTERM]
+    assert killed == [True]
+    assert waited == [True]
     assert calls[0] == ("stop", unit(14))
     assert calls[2] == ("reset-failed", unit(14))
     assert json.loads(stats.read_text()) == {
@@ -611,3 +678,195 @@ def test_launch_sigterm_teardown_and_stats(
         "oom_killed": False,
         "returncode": 143,
     }
+
+
+def test_large_status_reply_is_not_truncated(tmp_path: Path) -> None:
+    d = memgated.Daemon("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
+    path = str(tmp_path / "big.sock")
+    lsock = memgated.bind(path)
+    threading.Thread(target=d.loop, args=(lsock,), daemon=True).start()
+
+    # Fill running/queued with many long-named entries exceeding typical AF_UNIX SNDBUF (~208 KiB).
+    conns: list[tuple[socket.socket, Any]] = []
+    try:
+        s0, f0 = send(
+            path,
+            {"op": "claim", "mem": 800 * M, "unit": unit(1), "name": "x" * 2000},
+        )
+        conns.append((s0, f0))
+        assert json.loads(f0.readline()) == {"event": "admitted"}
+        for i in range(2, 220):
+            si, fi = send(
+                path,
+                {
+                    "op": "claim",
+                    "mem": 200 * M,
+                    "unit": unit(i),
+                    "name": f"job-{i}-" + "y" * 2000,
+                },
+            )
+            conns.append((si, fi))
+            assert json.loads(fi.readline())["event"] == "queued"
+
+        env = {**os.environ, "PYTHONPATH": SRC_DIR}
+        proc = subprocess.run(
+            [sys.executable, "-m", "memgate.memrun", "--status", "--socket", path],
+            check=False,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0
+        assert len(proc.stdout) > 400_000
+        parsed = json.loads(proc.stdout)
+        assert len(parsed["running"]) == 1
+        assert len(parsed["queued"]) == 218
+    finally:
+        for s, f in conns:
+            f.close()
+            s.close()
+
+
+def test_status_timestamps_resist_backward_wall_clock_jump(tmp_path: Path) -> None:
+    wall = [2000.0]
+    mono = [100.0]
+    d = memgated.Daemon(
+        "100M",
+        str(tmp_path),
+        lambda: (1000 * M, 1000 * M),
+        clock=lambda: wall[0],
+        mono_clock=lambda: mono[0],
+    )
+    path = str(tmp_path / "mono.sock")
+    lsock = memgated.bind(path)
+    threading.Thread(target=d.loop, args=(lsock,), daemon=True).start()
+
+    s1, f1 = send(path, {"op": "claim", "mem": 600 * M, "unit": unit(1), "name": "j1"})
+    assert json.loads(f1.readline()) == {"event": "admitted"}
+    mono[0] = 105.0
+    s2, f2 = send(path, {"op": "claim", "mem": 400 * M, "unit": unit(2), "name": "j2"})
+    assert json.loads(f2.readline()) == {"event": "queued", "position": 1}
+
+    # Wall clock jumps backward by 1000 seconds before admission and status query.
+    wall[0] = 1000.0
+    mono[0] = 120.0
+    f1.close()
+    s1.close()
+    assert json.loads(f2.readline()) == {"event": "admitted"}
+
+    mono[0] = 130.0
+    s_st, f_st = send(path, {"op": "status"})
+    st = json.loads(f_st.readline())
+    f_st.close()
+    s_st.close()
+    f2.close()
+    s2.close()
+    job = st["running"][0]
+    assert st["now"] == 1000.0
+    assert job["queued_at"] == 975.0
+    assert job["started_at"] == 990.0
+    assert job["queued_at"] <= job["started_at"] <= st["now"]
+
+
+def test_shrinking_mem_available_refuses_impossible_head(tmp_path: Path) -> None:
+    avail = [1000 * M]
+    d = memgated.Daemon("100M", str(tmp_path), lambda: (1000 * M, avail[0]))
+    path = str(tmp_path / "shrink.sock")
+    lsock = memgated.bind(path)
+    threading.Thread(target=d.loop, args=(lsock,), daemon=True).start()
+
+    s1, f1, ev1 = claim(path, 600 * M, 1)
+    assert ev1 == {"event": "admitted"}
+    s2, f2, ev2 = claim(path, 500 * M, 2)
+    assert ev2 == {"event": "queued", "position": 1}
+    s3, f3, ev3 = claim(path, 100 * M, 3)
+    assert ev3 == {"event": "queued", "position": 2}
+
+    # Available memory drops permanently to 500M (max_claim=400M < 500M head).
+    avail[0] = 500 * M
+    f1.close()
+    s1.close()
+    assert json.loads(f2.readline())["event"] == "refused"
+    assert json.loads(f3.readline()) == {"event": "admitted"}
+    f2.close()
+    s2.close()
+    f3.close()
+    s3.close()
+
+
+def test_duplicate_active_unit_is_rejected(
+    daemon: tuple[memgated.Daemon, str],
+) -> None:
+    _, path = daemon
+    s1, f1, ev1 = claim(path, 100 * M, 1)
+    assert ev1 == {"event": "admitted"}
+    s2, f2 = send(path, {"op": "claim", "mem": 100 * M, "unit": unit(1)})
+    assert f2.readline() == ""
+    f2.close()
+    s2.close()
+    f1.close()
+    s1.close()
+
+
+def test_budget_prevents_mixed_sample_double_credit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    usage_reads = iter([0, 400 * M])
+    d = memgated.Daemon("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
+    monkeypatch.setattr(d, "usage", lambda _c: next(usage_reads))
+    with socket.socket(socket.AF_UNIX) as sock:
+        d.running[1] = memgated.Client(1, sock, claim=600 * M, unit=unit(1))
+        b = d.budget()
+        # min(0, 400M) = 0 -> unused stays 600M, preventing 400M double-crediting.
+        assert b.unused_claims == 600 * M
+
+
+def test_mem_limits_handles_missing_memory_stat(tmp_path: Path) -> None:
+    total, avail = common.mem_limits(str(tmp_path))
+    (tmp_path / "memory.max").write_text(f"{total // 2}\n")
+    # memory.stat absent: should degrade cleanly without raising OSError.
+    assert common.mem_limits(str(tmp_path)) == (total, avail)
+
+
+def test_status_rejects_truncated_json(tmp_path: Path) -> None:
+    path = str(tmp_path / "trunc.sock")
+    lsock = socket.socket(socket.AF_UNIX)
+    lsock.bind(path)
+    lsock.listen(1)
+
+    def serve() -> None:
+        conn, _ = lsock.accept()
+        with conn:
+            conn.recv(4096)
+            conn.sendall(b'{"mem_total": 123')
+        lsock.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    env = {**os.environ, "PYTHONPATH": SRC_DIR}
+    proc = subprocess.run(
+        [sys.executable, "-m", "memgate.memrun", "--status", "--socket", path],
+        check=False,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    t.join(timeout=2)
+    assert proc.returncode == 97
+
+
+def test_run_rejects_unopened_pass_fd_before_connect(tmp_path: Path) -> None:
+    # Unopened fd must fail with exit 2 even before attempting daemon connection.
+    probe = socket.socket(socket.AF_UNIX)
+    closed_fd = probe.fileno()
+    probe.close()
+    with pytest.raises(SystemExit) as exc:
+        memrun.run(
+            str(tmp_path / "nonexistent.sock"),
+            "64M",
+            "",
+            True,
+            ["true"],
+            pass_fds=(closed_fd,),
+        )
+    assert exc.value.code == 2

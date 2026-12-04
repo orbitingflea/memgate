@@ -50,24 +50,38 @@ class Client:
     cid: int
     sock: socket.socket
     buf: bytes = b""
+    out: bytearray = dataclasses.field(default_factory=bytearray)
+    closing: bool = False
+    close_deadline: float | None = None
     claim: int = 0
     name: str = ""
     unit: str = ""
     state: Literal["init", "queued", "running", "closed"] = "init"
-    queued_at: float | None = None
-    started_at: float | None = None
+    queued_mono: float | None = None
+    started_mono: float | None = None
 
-    def info(self) -> dict[str, Any]:
+    def info(self, now: float, now_mono: float) -> dict[str, Any]:
+        queued_at = (
+            None
+            if self.queued_mono is None
+            else now - max(0.0, now_mono - self.queued_mono)
+        )
+        started_at = (
+            None
+            if self.started_mono is None
+            else now - max(0.0, now_mono - self.started_mono)
+        )
         return {
             "name": self.name,
             "mem": self.claim,
             "unit": self.unit,
-            "queued_at": self.queued_at,
-            "started_at": self.started_at,
+            "queued_at": queued_at,
+            "started_at": started_at,
         }
 
 
 KILL_WINDOW = 2.0
+WRITE_TIMEOUT = 5.0
 
 
 class Daemon:
@@ -77,12 +91,19 @@ class Daemon:
         slice_dir: str = SLICE,
         limits: Callable[[], tuple[int, int]] = mem_limits,
         clock: Callable[[], float] = time.time,
+        mono_clock: Callable[[], float] | None = None,
     ) -> None:
         self.reserve, self.slice_dir, self.limits = reserve, slice_dir, limits
         self.clock = clock
+        self.mono_clock = (
+            mono_clock
+            if mono_clock is not None
+            else (time.monotonic if clock is time.time else clock)
+        )
         self.queue: list[Client] = []
         self.running: dict[int, Client] = {}
         self.dying: dict[str, float] = {}
+        self.closing_clients: dict[int, Client] = {}
         self.sel = selectors.DefaultSelector()
         self.ids = itertools.count(1)
 
@@ -93,8 +114,11 @@ class Daemon:
             return 0
 
     def budget(self) -> Budget:
+        running = list(self.running.values())
+        before = [self.usage(c) for c in running]
         total, avail = self.limits()
-        jobs = [(c.claim, self.usage(c)) for c in self.running.values()]
+        after = [self.usage(c) for c in running]
+        jobs = [(c.claim, min(u1, u2)) for c, u1, u2 in zip(running, before, after)]
         unused = sum(max(0, claim - used) for claim, used in jobs)
         try:
             reserve = parse_reserve(self.reserve, total)
@@ -103,26 +127,69 @@ class Daemon:
         max_claim = min(total, avail + sum(used for _, used in jobs)) - reserve
         return Budget(total, avail, reserve, max(0, max_claim), unused)
 
+    def _set_events(self, c: Client) -> None:
+        if c.state == "closed":
+            return
+        events = selectors.EVENT_WRITE if c.closing else selectors.EVENT_READ
+        if c.out:
+            events |= selectors.EVENT_WRITE
+        self.sel.modify(c.sock, events, c)
+
+    def _flush(self, c: Client) -> bool:
+        while c.out:
+            try:
+                sent = c.sock.send(c.out, socket.MSG_NOSIGNAL)
+            except BlockingIOError:
+                break
+            except OSError:
+                return False
+            if sent == 0:
+                return False
+            del c.out[:sent]
+        if c.closing and not c.out:
+            self.disconnect(c, reschedule=False)
+            return True
+        self._set_events(c)
+        return True
+
     def schedule(self) -> None:
         while self.queue:
             b = self.budget()
+            if self.queue[0].claim > b.max_claim:
+                c = self.queue.pop(0)
+                refused = {
+                    "event": "refused",
+                    "max_claim": b.max_claim,
+                    "reserve": b.reserve,
+                }
+                if not self.send(c, refused, close=True):
+                    self.disconnect(c, reschedule=False)
+                continue
             free = b.mem_available - b.unused_claims - b.reserve
             if self.queue[0].claim > free:
                 return
             c = self.queue.pop(0)
-            admitted_at = self.clock()
+            admitted_mono = self.mono_clock()
             if self.send(c, {"event": "admitted"}):
                 c.state, self.running[c.cid] = "running", c
-                c.started_at = admitted_at
+                c.started_mono = admitted_mono
             else:
                 self.disconnect(c, reschedule=False)
 
-    def send(self, c: Client, msg: dict[str, Any]) -> bool:
-        try:
-            c.sock.sendall(json.dumps(msg).encode() + b"\n")
-            return True
-        except OSError:
-            return False
+    def send(self, c: Client, msg: dict[str, Any], *, close: bool = False) -> bool:
+        c.out.extend(json.dumps(msg).encode() + b"\n")
+        if close:
+            c.closing = True
+            c.close_deadline = time.monotonic() + WRITE_TIMEOUT
+            self.closing_clients[c.cid] = c
+        return self._flush(c)
+
+    def _unit_active(self, unit: str) -> bool:
+        return (
+            unit in self.dying
+            or any(x.unit == unit for x in self.queue)
+            or any(x.unit == unit for x in self.running.values())
+        )
 
     def _kill_unit(self, unit: str) -> None:
         kill = f"{self.slice_dir}/{unit}/cgroup.kill"
@@ -140,11 +207,19 @@ class Daemon:
             if now >= deadline:
                 del self.dying[unit]
 
+    def reap_closing(self) -> None:
+        now = time.monotonic()
+        for c in list(self.closing_clients.values()):
+            if c.close_deadline is not None and now >= c.close_deadline:
+                self.disconnect(c, reschedule=False)
+
     def disconnect(self, c: Client, reschedule: bool = True) -> None:
         if c.state == "closed":
             return
         c.state = "closed"
-        self.sel.unregister(c.sock)
+        self.closing_clients.pop(c.cid, None)
+        with contextlib.suppress(KeyError, ValueError):
+            self.sel.unregister(c.sock)
         c.sock.close()
         if c in self.queue:
             self.queue.remove(c)
@@ -159,24 +234,32 @@ class Daemon:
             msg = json.loads(line)
             op, mem, unit = msg.get("op"), msg.get("mem"), str(msg.get("unit"))
         except (ValueError, AttributeError, RecursionError):
-            return self.disconnect(c)
+            return self.disconnect(c, reschedule=False)
         if op == "status":
+            now = self.clock()
+            now_mono = self.mono_clock()
             reply: dict[str, Any] = self.budget()._asdict()
-            reply["now"] = self.clock()
-            reply["running"] = [r.info() for r in self.running.values()]
-            reply["queued"] = [q.info() for q in self.queue]
-            self.send(c, reply)
-            return self.disconnect(c)
+            reply["now"] = now
+            reply["running"] = [r.info(now, now_mono) for r in self.running.values()]
+            reply["queued"] = [q.info(now, now_mono) for q in self.queue]
+            if not self.send(c, reply, close=True):
+                self.disconnect(c, reschedule=False)
+            return
         if op != "claim" or type(mem) is not int or mem < MIN_CLAIM:
-            return self.disconnect(c)
-        if not UNIT_RE.fullmatch(unit):
-            return self.disconnect(c)
+            return self.disconnect(c, reschedule=False)
+        if not UNIT_RE.fullmatch(unit) or self._unit_active(unit):
+            return self.disconnect(c, reschedule=False)
         if mem > (b := self.budget()).max_claim:
-            refused = {"event": "refused", "max_claim": b.max_claim}
-            self.send(c, {**refused, "reserve": b.reserve})
-            return self.disconnect(c)
+            refused = {
+                "event": "refused",
+                "max_claim": b.max_claim,
+                "reserve": b.reserve,
+            }
+            if not self.send(c, refused, close=True):
+                self.disconnect(c, reschedule=False)
+            return
         c.claim, c.unit, c.name = mem, unit, str(msg.get("name") or "")
-        c.queued_at = self.clock()
+        c.queued_mono = self.mono_clock()
         c.state = "queued"
         self.queue.append(c)
         self.schedule()
@@ -201,13 +284,24 @@ class Daemon:
         self.sel.register(lsock, selectors.EVENT_READ)
         while True:
             timeout = 0.05 if self.dying else 1
-            for key, _ in self.sel.select(timeout):
+            for key, mask in self.sel.select(timeout):
                 if key.data:
-                    self.read(key.data)
+                    c = key.data
+                    if mask & selectors.EVENT_WRITE and not self._flush(c):
+                        self.disconnect(c, reschedule=not c.closing)
+                        continue
+                    if (
+                        mask & selectors.EVENT_READ
+                        and c.state != "closed"
+                        and not c.closing
+                    ):
+                        self.read(c)
                 else:
                     self.accept(lsock)
             if self.dying:
                 self.reap_dying()
+            if self.closing_clients:
+                self.reap_closing()
             self.schedule()
 
     def accept(self, lsock: socket.socket) -> None:
@@ -264,6 +358,7 @@ def main(argv: Sequence[str]) -> int:
     except ValueError as e:
         fail(2, e)
     lsock = bind(path)
+    bound_ino = os.lstat(path).st_ino
     print(f"memgated listening on {path}", flush=True)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
@@ -272,8 +367,9 @@ def main(argv: Sequence[str]) -> int:
         pass
     finally:
         lsock.close()
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(path)
+        with contextlib.suppress(OSError):
+            if os.lstat(path).st_ino == bound_ino:
+                os.unlink(path)
     return 0
 
 

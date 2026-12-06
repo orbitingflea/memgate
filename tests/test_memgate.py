@@ -894,3 +894,299 @@ def test_run_rejects_unopened_pass_fd_before_connect(tmp_path: Path) -> None:
             pass_fds=(closed_fd,),
         )
     assert exc.value.code == 2
+
+
+def _wait_file(path: Path, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        assert time.monotonic() < deadline, f"timed out waiting for {path}"
+        time.sleep(0.01)
+
+
+def test_sigterm_signals_cgroup_descendants_before_kill(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(memrun, "SLICE", str(tmp_path))
+    monkeypatch.setattr(memrun, "TERM_GRACE", 0.5)
+
+    desc_code = (
+        "import pathlib, signal, sys, time\n"
+        "ready, marker, events = map(pathlib.Path, sys.argv[1:4])\n"
+        "def on_term(_s, _f):\n"
+        "    marker.write_text('term\\n')\n"
+        "    events.write_text('populated 0\\n')\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "ready.write_text('1')\n"
+        "time.sleep(10)\n"
+    )
+    child_code = (
+        "import pathlib, signal, sys, time\n"
+        "ready, count_file = map(pathlib.Path, sys.argv[1:3])\n"
+        "hits = [0]\n"
+        "def on_term(_s, _f):\n"
+        "    hits[0] += 1\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "ready.write_text('1')\n"
+        "deadline = time.monotonic() + 10\n"
+        "while not hits[0] and time.monotonic() < deadline:\n"
+        "    time.sleep(0.01)\n"
+        "time.sleep(0.05)\n"
+        "count_file.write_text(f'{hits[0]}\\n')\n"
+        "sys.exit(0)\n"
+    )
+    keep_code = (
+        "import pathlib, signal, sys, time\n"
+        "ready, marker = map(pathlib.Path, sys.argv[1:3])\n"
+        "def on_term(_s, _f):\n"
+        "    marker.write_text('term\\n')\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "ready.write_text('1')\n"
+        "time.sleep(10)\n"
+    )
+
+    # Case 1: standard scope (job_only=False) signals descendant and direct child once.
+    u1 = unit(20)
+    scope1 = tmp_path / u1
+    scope1.mkdir()
+    events1 = scope1 / "cgroup.events"
+    kill1 = scope1 / "cgroup.kill"
+    events1.write_text("populated 1\n")
+    kill1.write_text("")
+    d1_ready, d1_marker = tmp_path / "d1.ready", tmp_path / "d1.term"
+    c1_ready, c1_count = tmp_path / "c1.ready", tmp_path / "c1.count"
+    desc1 = subprocess.Popen(
+        [sys.executable, "-c", desc_code, str(d1_ready), str(d1_marker), str(events1)],
+        start_new_session=True,
+    )
+    child1 = subprocess.Popen(
+        [sys.executable, "-c", child_code, str(c1_ready), str(c1_count)]
+    )
+    try:
+        _wait_file(d1_ready)
+        _wait_file(c1_ready)
+        (scope1 / "cgroup.procs").write_text(f"{child1.pid}\n{desc1.pid}\n")
+        rc = memrun.wait_child(child1, u1, terminated=[True], job_only=False)
+        assert rc == -signal.SIGTERM
+        assert desc1.wait(timeout=2) == 0
+        assert d1_marker.read_text() == "term\n"
+        assert c1_count.read_text() == "1\n"
+        assert kill1.read_text() == ""
+    finally:
+        for p in (child1, desc1):
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+
+    # Case 2: stats scope (job_only=True) signals job descendant, leaves keep untouched.
+    u2 = unit(21)
+    scope2 = tmp_path / u2
+    job2, keep2 = scope2 / "job", scope2 / "keep"
+    job2.mkdir(parents=True)
+    keep2.mkdir(parents=True)
+    events2 = job2 / "cgroup.events"
+    kill2 = job2 / "cgroup.kill"
+    events2.write_text("populated 1\n")
+    kill2.write_text("")
+    d2_ready, d2_marker = tmp_path / "d2.ready", tmp_path / "d2.term"
+    c2_ready, c2_count = tmp_path / "c2.ready", tmp_path / "c2.count"
+    k2_ready, k2_marker = tmp_path / "k2.ready", tmp_path / "k2.term"
+    desc2 = subprocess.Popen(
+        [sys.executable, "-c", desc_code, str(d2_ready), str(d2_marker), str(events2)],
+        start_new_session=True,
+    )
+    child2 = subprocess.Popen(
+        [sys.executable, "-c", child_code, str(c2_ready), str(c2_count)]
+    )
+    keeper2 = subprocess.Popen(
+        [sys.executable, "-c", keep_code, str(k2_ready), str(k2_marker)],
+        start_new_session=True,
+    )
+    try:
+        _wait_file(d2_ready)
+        _wait_file(c2_ready)
+        _wait_file(k2_ready)
+        (job2 / "cgroup.procs").write_text(f"{child2.pid}\n{desc2.pid}\n")
+        (keep2 / "cgroup.procs").write_text(f"{keeper2.pid}\n")
+        rc = memrun.wait_child(child2, u2, terminated=[True], job_only=True)
+        assert rc == -signal.SIGTERM
+        assert desc2.wait(timeout=2) == 0
+        assert d2_marker.read_text() == "term\n"
+        assert c2_count.read_text() == "1\n"
+        assert kill2.read_text() == ""
+        assert keeper2.poll() is None
+        assert not k2_marker.exists()
+    finally:
+        for p in (child2, desc2, keeper2):
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+
+
+def test_wait_child_empty_unit_never_targets_slice(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(memrun, "SLICE", str(tmp_path))
+    slice_events = tmp_path / "cgroup.events"
+    slice_kill = tmp_path / "cgroup.kill"
+    slice_events.write_text("populated 1\n")
+    slice_kill.write_text("")
+    (tmp_path / "memory.events").write_text("oom_kill 1\n")
+    (tmp_path / "memory.peak").write_text("999\n")
+
+    sib_code = (
+        "import pathlib, signal, sys, time\n"
+        "ready, marker = map(pathlib.Path, sys.argv[1:3])\n"
+        "def on_term(_s, _f):\n"
+        "    marker.write_text('term\\n')\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "ready.write_text('1')\n"
+        "time.sleep(10)\n"
+    )
+    sib_ready, sib_marker = tmp_path / "sib.ready", tmp_path / "sib.term"
+    sibling = subprocess.Popen(
+        [sys.executable, "-c", sib_code, str(sib_ready), str(sib_marker)],
+        start_new_session=True,
+    )
+    try:
+        _wait_file(sib_ready)
+        (tmp_path / "cgroup.procs").write_text(f"{sibling.pid}\n")
+
+        class StubProc:
+            def __init__(self, exit_on_term: bool) -> None:
+                self.alive = True
+                self.exit_on_term = exit_on_term
+                self.sent: list[int] = []
+                self.killed = False
+
+            def poll(self) -> int | None:
+                return None if self.alive else -signal.SIGKILL
+
+            def send_signal(self, sig: int) -> None:
+                self.sent.append(sig)
+                if self.exit_on_term:
+                    self.alive = False
+
+            def kill(self) -> None:
+                self.killed = True
+                self.alive = False
+
+            def wait(self) -> int:
+                self.alive = False
+                return -signal.SIGKILL
+
+        monkeypatch.setattr(signal, "sigtimedwait", lambda _s, _t: None)
+
+        # Default unit="" with job_only=False and job_only=True must never kill SLICE.
+        monkeypatch.setattr(memrun, "TERM_GRACE", 0.02)
+        for job_only in (False, True):
+            p: Any = StubProc(exit_on_term=False)
+            assert (
+                memrun.wait_child(p, terminated=[True], job_only=job_only)
+                == -signal.SIGTERM
+            )
+            assert p.sent == [signal.SIGTERM] and p.killed
+            assert slice_kill.read_text() == ""
+            assert not sib_marker.exists()
+
+        # Exiting child must not stall on parent slice's populated=1.
+        monkeypatch.setattr(memrun, "TERM_GRACE", 2.0)
+        p_fast: Any = StubProc(exit_on_term=True)
+        t0 = time.monotonic()
+        assert memrun.wait_child(p_fast, terminated=[True]) == -signal.SIGTERM
+        assert time.monotonic() - t0 < 0.5
+        assert slice_kill.read_text() == ""
+        assert not sib_marker.exists()
+
+        # Empty or traversal units must never read parent slice cgroup files.
+        for bad in ("", ".", "..", "../other"):
+            assert not memrun.cgroup_oom_killed(bad)
+            assert memrun.cgroup_memory_peak(bad) is None
+    finally:
+        if sibling.poll() is None:
+            sibling.kill()
+        sibling.wait()
+
+
+def test_transient_low_mem_available_does_not_refuse_queued_head(
+    tmp_path: Path,
+) -> None:
+    avail = [1000 * M]
+    total = [1000 * M]
+    mono = [100.0]
+    d = memgated.Daemon(
+        "100M",
+        str(tmp_path),
+        lambda: (total[0], avail[0]),
+        mono_clock=lambda: mono[0],
+    )
+
+    def add_client(cid: int, mem: int, u: str) -> tuple[memgated.Client, socket.socket]:
+        srv, cli = socket.socketpair(socket.AF_UNIX)
+        srv.setblocking(False)
+        cli.settimeout(1.0)
+        c = memgated.Client(cid, srv, claim=mem, unit=u, state="queued")
+        d.sel.register(srv, memgated.selectors.EVENT_READ, c)
+        d.queue.append(c)
+        return c, cli
+
+    c1, cli1 = add_client(1, 500 * M, unit(30))
+    c2, cli2 = add_client(2, 100 * M, unit(31))
+    try:
+        # One transient low MemAvailable sample (max_claim=400M < 500M) must not refuse head.
+        avail[0] = 500 * M
+        d.schedule()
+        assert d.queue == [c1, c2]
+        assert c1.state == "queued" and not c1.closing
+
+        # Memory recovers shortly afterward -> head is admitted instead of permanently refused.
+        mono[0] = 101.0
+        avail[0] = 700 * M
+        d.schedule()
+        assert c1.state == "running"
+        assert c2.state == "running"
+        assert json.loads(cli1.recv(4096).decode()) == {"event": "admitted"}
+        assert json.loads(cli2.recv(4096).decode()) == {"event": "admitted"}
+    finally:
+        d.disconnect(c1, reschedule=False)
+        d.disconnect(c2, reschedule=False)
+        cli1.close()
+        cli2.close()
+
+    # Sustained low MemAvailable still refuses the head and unblocks a smaller waiter.
+    d.dying.clear()
+    c3, cli3 = add_client(3, 500 * M, unit(32))
+    c4, cli4 = add_client(4, 100 * M, unit(33))
+    try:
+        avail[0] = 500 * M
+        mono[0] = 200.0
+        d.schedule()
+        assert d.queue == [c3, c4] and c3.state == "queued"
+
+        mono[0] = 201.0
+        d.schedule()
+        assert d.queue == [c3, c4] and c3.state == "queued"
+
+        mono[0] = 220.0
+        d.schedule()
+        assert json.loads(cli3.recv(4096).decode())["event"] == "refused"
+        assert json.loads(cli4.recv(4096).decode()) == {"event": "admitted"}
+        assert c4.state == "running"
+    finally:
+        d.disconnect(c3, reschedule=False)
+        d.disconnect(c4, reschedule=False)
+        cli3.close()
+        cli4.close()
+
+    # Claim exceeding mem_total - reserve can never fit and is refused immediately.
+    d.dying.clear()
+    c5, cli5 = add_client(5, 500 * M, unit(34))
+    try:
+        total[0] = 500 * M
+        avail[0] = 500 * M
+        mono[0] = 300.0
+        d.schedule()
+        assert json.loads(cli5.recv(4096).decode())["event"] == "refused"
+    finally:
+        d.disconnect(c5, reschedule=False)
+        cli5.close()

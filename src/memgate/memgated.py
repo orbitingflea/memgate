@@ -52,6 +52,7 @@ class Client:
     buf: bytes = b""
     out: bytearray = dataclasses.field(default_factory=bytearray)
     closing: bool = False
+    status_reply: bool = False
     close_deadline: float | None = None
     claim: int = 0
     name: str = ""
@@ -84,6 +85,8 @@ class Client:
 KILL_WINDOW = 2.0
 WRITE_TIMEOUT = 5.0
 REFUSE_GRACE = 5.0
+MAX_STATUS_PENDING = 64
+MAX_STATUS_BYTES = 8 << 20
 
 
 class Daemon:
@@ -120,14 +123,18 @@ class Daemon:
 
     def budget(self) -> Budget:
         running = list(self.running.values())
+        dying = list(self.dying)
         before = [self.usage(c) for c in running]
+        dying_before = [self._unit_usage(u) for u in dying]
         total, avail = self.limits()
         after = [self.usage(c) for c in running]
-        dying_used = sum(self._unit_usage(u) for u in self.dying)
+        dying_after = [self._unit_usage(u) for u in dying]
         unused = sum(
             max(0, c.claim - min(u1, u2)) for c, u1, u2 in zip(running, before, after)
         )
-        max_used = sum(max(u1, u2) for u1, u2 in zip(before, after)) + dying_used
+        max_used = sum(max(u1, u2) for u1, u2 in zip(before, after)) + sum(
+            max(u1, u2) for u1, u2 in zip(dying_before, dying_after)
+        )
         try:
             reserve = parse_reserve(self.reserve, total)
         except ValueError:
@@ -232,10 +239,21 @@ class Daemon:
             if c.close_deadline is not None and now >= c.close_deadline:
                 self.disconnect(c, reschedule=False)
 
+    def _status_pending(self) -> tuple[int, int]:
+        count = 0
+        total_bytes = 0
+        for x in self.closing_clients.values():
+            if x.status_reply:
+                count += 1
+                total_bytes += len(x.out)
+        return count, total_bytes
+
     def disconnect(self, c: Client, reschedule: bool = True) -> None:
         if c.state == "closed":
             return
         c.state = "closed"
+        c.out.clear()
+        c.buf = b""
         self.closing_clients.pop(c.cid, None)
         with contextlib.suppress(KeyError, ValueError):
             self.sel.unregister(c.sock)
@@ -255,14 +273,22 @@ class Daemon:
         except (ValueError, AttributeError, RecursionError):
             return self.disconnect(c, reschedule=False)
         if op == "status":
+            pending_count, pending_bytes = self._status_pending()
+            if pending_count >= MAX_STATUS_PENDING or pending_bytes >= MAX_STATUS_BYTES:
+                return self.disconnect(c, reschedule=False)
             now = self.clock()
             now_mono = self.mono_clock()
             reply: dict[str, Any] = self.budget()._asdict()
             reply["now"] = now
             reply["running"] = [r.info(now, now_mono) for r in self.running.values()]
             reply["queued"] = [q.info(now, now_mono) for q in self.queue]
+            c.status_reply = True
             if not self.send(c, reply, close=True):
-                self.disconnect(c, reschedule=False)
+                return self.disconnect(c, reschedule=False)
+            if c.state != "closed":
+                count, total_bytes = self._status_pending()
+                if count > MAX_STATUS_PENDING or total_bytes > MAX_STATUS_BYTES:
+                    self.disconnect(c, reschedule=False)
             return
         if op != "claim" or type(mem) is not int or mem < MIN_CLAIM:
             return self.disconnect(c, reschedule=False)

@@ -1191,3 +1191,271 @@ def test_transient_low_mem_available_does_not_refuse_queued_head(
     finally:
         d.disconnect(c5, reschedule=False)
         cli5.close()
+
+
+def test_launch_stats_exec_failure_not_started_and_zero_fd_leak(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    slice_dir = tmp_path / "memgate.slice"
+    slice_dir.mkdir()
+    monkeypatch.setattr(memrun, "SLICE", str(slice_dir))
+    monkeypatch.setattr(memrun, "systemctl", lambda *_a: "success\n")
+
+    real_popen = subprocess.Popen
+
+    def make_fake_popen(u: str) -> Any:
+        scope = slice_dir / u
+        scope.mkdir(exist_ok=True)
+        proc_cg = tmp_path / f"{u}.cgroup"
+        proc_cg.write_text(f"0::/memgate.slice/{u}\n")
+
+        def fake_popen(cmd: Any, **kw: Any) -> subprocess.Popen[bytes]:
+            idx = list(cmd).index("--")
+            guard_cmd = [
+                (
+                    arg.replace("/proc/self/cgroup", str(proc_cg)).replace(
+                        "/sys/fs/cgroup", str(tmp_path)
+                    )
+                    if isinstance(arg, str)
+                    else arg
+                )
+                for arg in cmd[idx + 1 :]
+            ]
+            return real_popen(guard_cmd, **kw)
+
+        return fake_popen
+
+    # Missing executable (ENOENT): preserves 127 and does not write stats_file.
+    u1 = unit(40)
+    monkeypatch.setattr(subprocess, "Popen", make_fake_popen(u1))
+    stats1 = tmp_path / "missing-stats.json"
+    rc1 = memrun.launch(
+        64 * M,
+        u1,
+        ["/nonexistent/memgate-missing-binary"],
+        stats_file=str(stats1),
+    )
+    assert rc1 == 127
+    assert not stats1.exists()
+
+    # Non-executable file (EACCES): preserves 126 and does not write stats_file.
+    u2 = unit(41)
+    monkeypatch.setattr(subprocess, "Popen", make_fake_popen(u2))
+    non_exec = tmp_path / "not-executable"
+    non_exec.write_text("plain text\n")
+    non_exec.chmod(0o644)
+    stats2 = tmp_path / "noexec-stats.json"
+    rc2 = memrun.launch(64 * M, u2, [str(non_exec)], stats_file=str(stats2))
+    assert rc2 == 126
+    assert not stats2.exists()
+
+    # Command that starts and exits 127 still writes stats_file with returncode 127.
+    u3 = unit(42)
+    monkeypatch.setattr(subprocess, "Popen", make_fake_popen(u3))
+    stats3 = tmp_path / "started-127-stats.json"
+    rc3 = memrun.launch(
+        64 * M,
+        u3,
+        [sys.executable, "-c", "import sys; sys.exit(127)"],
+        stats_file=str(stats3),
+    )
+    assert rc3 == 127
+    assert json.loads(stats3.read_text())["returncode"] == 127
+
+    # Exec'd command sees zero leaked guard FDs (only 0, 1, 2, and pass_fds).
+    u4 = unit(43)
+    monkeypatch.setattr(subprocess, "Popen", make_fake_popen(u4))
+    stats4 = tmp_path / "fd-leak-stats.json"
+    fd_out = tmp_path / "child-fds.json"
+    extra_r, extra_w = os.pipe()
+    try:
+        fd_probe = (
+            "import json, os, sys; "
+            "fds = []; "
+            "max_fd = int(sys.argv[2]); "
+            "\nfor fd in range(max_fd + 1):\n"
+            "    try:\n"
+            "        os.fstat(fd)\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "    else:\n"
+            "        fds.append(fd)\n"
+            "open(sys.argv[1], 'w').write(json.dumps(fds))"
+        )
+        rc4 = memrun.launch(
+            64 * M,
+            u4,
+            [sys.executable, "-c", fd_probe, str(fd_out), str(max(extra_r, 64))],
+            stats_file=str(stats4),
+            pass_fds=(extra_r,),
+        )
+        assert rc4 == 0
+        assert json.loads(fd_out.read_text()) == [0, 1, 2, extra_r]
+        assert json.loads(stats4.read_text())["returncode"] == 0
+    finally:
+        os.close(extra_r)
+        os.close(extra_w)
+
+
+def test_budget_brackets_dying_unit_usage_across_limits(tmp_path: Path) -> None:
+    u_dying = unit(50)
+    write_stat(tmp_path / u_dying, 400 * M)
+
+    def fake_limits() -> tuple[int, int]:
+        # Dying unit depresses mem_available during limits(), then disappears before post-sample.
+        (tmp_path / u_dying / "memory.stat").unlink(missing_ok=True)
+        return (1000 * M, 400 * M)
+
+    d = memgated.Daemon("100M", str(tmp_path), fake_limits)
+    d.dying[u_dying] = time.monotonic() + 2.0
+    b = d.budget()
+    assert b.max_claim == 700 * M
+
+    # Incoming claim within true max_claim must be queued, not falsely refused.
+    write_stat(tmp_path / u_dying, 400 * M)
+    srv, cli = socket.socketpair(socket.AF_UNIX)
+    try:
+        srv.setblocking(False)
+        cli.settimeout(1.0)
+        c = memgated.Client(1, srv)
+        d.sel.register(srv, memgated.selectors.EVENT_READ, c)
+        line = json.dumps({"op": "claim", "mem": 500 * M, "unit": unit(51)}).encode()
+        d.on_line(c, line)
+        assert json.loads(cli.recv(4096).decode()) == {"event": "queued", "position": 1}
+        assert c.state == "queued"
+    finally:
+        d.disconnect(c, reschedule=False)
+        cli.close()
+
+
+def test_slow_status_readers_bounded_by_aggregate_limit(tmp_path: Path) -> None:
+    d = memgated.Daemon("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
+    # Populate queue with long names so each status reply is ~460 KiB.
+    dummy_socks: list[socket.socket] = []
+    peers: list[socket.socket] = []
+    try:
+        for i in range(1, 225):
+            s = socket.socket(socket.AF_UNIX)
+            dummy_socks.append(s)
+            d.queue.append(
+                memgated.Client(
+                    i,
+                    s,
+                    claim=200 * M,
+                    unit=unit(i),
+                    name=f"job-{i}-" + "z" * 2000,
+                    state="queued",
+                )
+            )
+
+        status_clients: list[tuple[memgated.Client, socket.socket]] = []
+        for cid in range(1000, 1045):
+            srv, cli = socket.socketpair(socket.AF_UNIX)
+            srv.setblocking(False)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            cli.settimeout(2.0)
+            peers.append(cli)
+            c = memgated.Client(cid, srv)
+            d.sel.register(srv, memgated.selectors.EVENT_READ, c)
+            d.on_line(c, b'{"op": "status"}')
+            status_clients.append((c, cli))
+
+        buffered = sum(len(x.out) for x in d.closing_clients.values())
+        closed = [c for c, _ in status_clients if c.state == "closed"]
+        pending = [(c, cli) for c, cli in status_clients if c.state != "closed"]
+
+        assert buffered <= 8 * M
+        assert len(closed) > 0
+        assert len(pending) > 0
+
+        # Admitted slow reader still drains to a valid complete JSON status reply.
+        first_c, first_cli = pending[0]
+        chunks: list[bytes] = []
+        while first_c.state != "closed":
+            data = first_cli.recv(65536)
+            assert data
+            chunks.append(data)
+            d._flush(first_c)
+        while True:
+            try:
+                data = first_cli.recv(65536)
+            except TimeoutError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+        parsed = json.loads(b"".join(chunks).decode())
+        assert len(parsed["queued"]) == 224
+
+        # Claim refusals remain unaffected while status buffer is full.
+        ref_srv, ref_cli = socket.socketpair(socket.AF_UNIX)
+        peers.append(ref_cli)
+        ref_srv.setblocking(False)
+        ref_cli.settimeout(1.0)
+        ref_c = memgated.Client(9999, ref_srv)
+        d.sel.register(ref_srv, memgated.selectors.EVENT_READ, ref_c)
+        ref_line = json.dumps(
+            {"op": "claim", "mem": 950 * M, "unit": unit(999)}
+        ).encode()
+        d.on_line(ref_c, ref_line)
+        assert json.loads(ref_cli.recv(4096).decode())["event"] == "refused"
+    finally:
+        for c in list(d.closing_clients.values()):
+            d.disconnect(c, reschedule=False)
+        for s in dummy_socks:
+            s.close()
+        for p in peers:
+            p.close()
+
+
+def test_launch_sigterm_during_teardown_overrides_exit_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(memrun, "SLICE", str(tmp_path))
+
+    class FakeProc:
+        def poll(self) -> int:
+            return 0
+
+    def fake_popen(_cmd: Any, **kw: Any) -> FakeProc:
+        pass_fds = kw.get("pass_fds", ())
+        if pass_fds:
+            os.write(pass_fds[-1], b"1")
+        return FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(memrun, "wait_child", lambda _p, *_a, **_kw: 0)
+
+    def fake_systemctl(*args: str) -> str:
+        if args[:1] == ("stop",):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return ""
+        if args[:1] == ("show",):
+            return "success\n"
+        return ""
+
+    monkeypatch.setattr(memrun, "systemctl", fake_systemctl)
+
+    # Started job with stats_file: SIGTERM during teardown must exit 143 and record 143.
+    u1 = unit(60)
+    (tmp_path / u1 / "job").mkdir(parents=True)
+    (tmp_path / u1 / "job" / "memory.peak").write_text("2097152\n")
+    stats1 = tmp_path / "teardown-term.json"
+    rc1 = memrun.launch(64 * M, u1, ["true"], stats_file=str(stats1))
+    assert rc1 == 143
+    assert json.loads(stats1.read_text())["returncode"] == 143
+
+    # Started job without stats_file: SIGTERM during teardown must also exit 143.
+    u2 = unit(61)
+    rc2 = memrun.launch(64 * M, u2, ["true"])
+    assert rc2 == 143
+
+    # OOM still takes precedence over teardown SIGTERM (exit 99, oom_killed=True).
+    u3 = unit(62)
+    (tmp_path / u3 / "job").mkdir(parents=True)
+    (tmp_path / u3 / "job" / "memory.events").write_text("oom_kill 1\n")
+    stats3 = tmp_path / "teardown-oom-term.json"
+    rc3 = memrun.launch(64 * M, u3, ["true"], stats_file=str(stats3))
+    assert rc3 == 99
+    data3 = json.loads(stats3.read_text())
+    assert data3["returncode"] == 99 and data3["oom_killed"] is True

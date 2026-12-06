@@ -772,6 +772,7 @@ def test_shrinking_mem_available_refuses_impossible_head(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(memgated, "KILL_WINDOW", 0.05)
+    monkeypatch.setattr(memgated, "REFUSE_GRACE", 0.05)
     avail = [1000 * M]
     d = memgated.Daemon("100M", str(tmp_path), lambda: (1000 * M, avail[0]))
     path = str(tmp_path / "shrink.sock")

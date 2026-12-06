@@ -59,6 +59,7 @@ class Client:
     state: Literal["init", "queued", "running", "closed"] = "init"
     queued_mono: float | None = None
     started_mono: float | None = None
+    unfit_since: float | None = None
 
     def info(self, now: float, now_mono: float) -> dict[str, Any]:
         queued_at = (
@@ -82,6 +83,7 @@ class Client:
 
 KILL_WINDOW = 2.0
 WRITE_TIMEOUT = 5.0
+REFUSE_GRACE = 5.0
 
 
 class Daemon:
@@ -163,11 +165,15 @@ class Daemon:
     def schedule(self) -> None:
         while self.queue:
             b = self.budget()
-            if (
-                not self.running
-                and not self.dying
-                and self.queue[0].claim > b.max_claim
-            ):
+            head = self.queue[0]
+            if not self.running and not self.dying and head.claim > b.max_claim:
+                if head.claim <= max(0, b.mem_total - b.reserve):
+                    now = self.mono_clock()
+                    if head.unfit_since is None:
+                        head.unfit_since = now
+                        return
+                    if now - head.unfit_since < REFUSE_GRACE:
+                        return
                 c = self.queue.pop(0)
                 refused = {
                     "event": "refused",
@@ -177,8 +183,9 @@ class Daemon:
                 if not self.send(c, refused, close=True):
                     self.disconnect(c, reschedule=False)
                 continue
+            head.unfit_since = None
             free = b.mem_available - b.unused_claims - b.reserve
-            if self.queue[0].claim > free:
+            if head.claim > free:
                 return
             c = self.queue.pop(0)
             admitted_mono = self.mono_clock()
@@ -295,7 +302,10 @@ class Daemon:
     def loop(self, lsock: socket.socket) -> None:
         self.sel.register(lsock, selectors.EVENT_READ)
         while True:
-            timeout = 0.05 if self.dying else 1
+            timeout = 0.05 if self.dying else 1.0
+            if self.queue and self.queue[0].unfit_since is not None:
+                remaining = self.queue[0].unfit_since + REFUSE_GRACE - self.mono_clock()
+                timeout = min(timeout, max(0.01, remaining))
             for key, mask in self.sel.select(timeout):
                 if key.data:
                     c = key.data

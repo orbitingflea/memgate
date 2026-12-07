@@ -57,6 +57,8 @@ KEEP_CAP = 8 << 20
 TERM_GRACE = 1.0
 MAX_FD = (1 << 31) - 1
 
+GUARD_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_guard.py")
+
 CAP_GUARD = """die() { echo "memrun-guard: $1" >&2; exit 125; }
 cg=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)
 case "$cg" in */memgate.slice/"$2") ;; *) die "expected scope $2" ;; esac
@@ -65,105 +67,6 @@ ppid=; while read -r k v; do [ "$k" = "PPid:" ] && ppid=$v && break; done < /pro
 [ "$ppid" = "$3" ] || die "parent memrun exited"
 shift 3
 exec "$@" """
-
-CAP_GUARD_STATS = """import errno, os, signal, sys
-
-def err(msg):
-    try:
-        os.write(2, f"memrun-guard: {msg}\\n".encode("utf-8", "replace"))
-    except OSError:
-        pass
-
-def die(msg):
-    err(msg)
-    os._exit(125)
-
-def write_text(path, text):
-    with open(path, "w") as f:
-        f.write(text)
-
-claim, unit, ppid, keep_cap, keep_r, start_w, fds_s, *argv = sys.argv[1:]
-if not argv:
-    die("missing command")
-keep_r, start_w = int(keep_r), int(start_w)
-pass_fds = [int(x) for x in fds_s.split()]
-step = "read /proc/self/cgroup"
-try:
-    with open("/proc/self/cgroup") as f:
-        rel = next((s[3:].strip() for s in f if s.startswith("0::")), "")
-    cg = f"/sys/fs/cgroup{rel}"
-    if not cg.endswith(f"/memgate.slice/{unit}"):
-        die(f"expected scope {unit}")
-    if str(os.getppid()) != ppid:
-        die("parent memrun exited")
-    step = "mkdir sub-cgroups"
-    os.mkdir(f"{cg}/job")
-    os.mkdir(f"{cg}/keep")
-    for path, val, step in (
-        (f"{cg}/job/cgroup.procs", f"{os.getpid()}\\n", "enter job cgroup"),
-        (f"{cg}/cgroup.subtree_control", "+memory\\n", "enable memory subtree"),
-        (f"{cg}/job/memory.max", f"{claim}\\n", "set job memory.max"),
-        (f"{cg}/job/memory.swap.max", "0\\n", "set job memory.swap.max"),
-        (f"{cg}/job/memory.oom.group", "1\\n", "set job memory.oom.group"),
-        (f"{cg}/keep/memory.max", f"{keep_cap}\\n", "set keep memory.max"),
-    ):
-        write_text(path, val)
-    step = "verify job memory.max"
-    with open(f"{cg}/job/memory.max") as f:
-        if f.read().strip() != claim:
-            die(f"job memory.max != {claim}")
-    step = "start scope keeper"
-    pid = os.fork()
-except OSError:
-    die(f"{step} failed")
-if pid == 0:
-    try:
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            signal.signal(sig, signal.SIG_IGN)
-        write_text(f"{cg}/keep/cgroup.procs", f"{os.getpid()}\\n")
-        if keep_r != 0:
-            os.dup2(keep_r, 0)
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull, 1)
-        os.dup2(devnull, 2)
-        if devnull > 2:
-            os.close(devnull)
-        for fd in {keep_r, start_w, *pass_fds}:
-            if fd > 2:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-        if os.fork() == 0:
-            os.execv("/bin/sh", ["/bin/sh", "-c", "read -r _"])
-            os._exit(1)
-        os._exit(0)
-    except BaseException:
-        os._exit(1)
-_, st = os.waitpid(pid, 0)
-if not os.WIFEXITED(st) or os.WEXITSTATUS(st) != 0:
-    die("start scope keeper failed")
-os.close(keep_r)
-os.set_inheritable(start_w, False)
-try:
-    os.write(start_w, b"1")
-except OSError:
-    die("signal start failed")
-signal.signal(signal.SIGPIPE, signal.SIG_DFL)
-if hasattr(signal, "SIGXFSZ"):
-    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-try:
-    os.execvp(argv[0], argv)
-except OSError as e:
-    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
-    try:
-        os.write(start_w, b"0")
-    except OSError:
-        pass
-    os.close(start_w)
-    err(f"{argv[0]}: {e.strerror}")
-    os._exit(127 if e.errno == errno.ENOENT else 126)
-"""
 
 
 def connect(path: str) -> socket.socket:
@@ -351,8 +254,7 @@ def launch(
             sys.executable,
             "-I",
             "-S",
-            "-c",
-            CAP_GUARD_STATS,
+            GUARD_PATH,
             str(claim),
             unit,
             str(os.getpid()),

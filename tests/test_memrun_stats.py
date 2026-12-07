@@ -15,6 +15,15 @@ from memgate import _cgroup, memrun
 
 M = 1 << 20
 
+_GUARD_RUNNER = (
+    "import importlib.util, sys; "
+    "spec = importlib.util.spec_from_file_location('_guard', sys.argv[1]); "
+    "assert spec and spec.loader; "
+    "mod = importlib.util.module_from_spec(spec); "
+    "spec.loader.exec_module(mod); "
+    "mod.run(sys.argv[4:], proc_cgroup=sys.argv[2], cgroup_root=sys.argv[3])"
+)
+
 
 def unit(n: int) -> str:
     return f"memrun-{n}-{n:08x}.scope"
@@ -101,17 +110,20 @@ def test_launch_stats_exec_failure_not_started_and_zero_fd_leak(
 
         def fake_popen(cmd: Any, **kw: Any) -> subprocess.Popen[bytes]:
             idx = list(cmd).index("--")
-            guard_cmd = [
-                (
-                    arg.replace("/proc/self/cgroup", str(proc_cg)).replace(
-                        "/sys/fs/cgroup", str(tmp_path)
-                    )
-                    if isinstance(arg, str)
-                    else arg
-                )
-                for arg in cmd[idx + 1 :]
+            guard_cmd = list(cmd[idx + 1 :])
+            assert guard_cmd[:4] == [sys.executable, "-I", "-S", memrun.GUARD_PATH]
+            harness_cmd = [
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                _GUARD_RUNNER,
+                memrun.GUARD_PATH,
+                str(proc_cg),
+                str(tmp_path),
+                *guard_cmd[4:],
             ]
-            return real_popen(guard_cmd, **kw)
+            return real_popen(harness_cmd, **kw)
 
         return fake_popen
 

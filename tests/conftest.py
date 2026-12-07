@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -22,6 +23,32 @@ SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
 class _CompletedProc:
     def poll(self) -> int:
         return 0
+
+
+class _TermStubProc:
+    def __init__(self, *, exit_on_term: bool = False) -> None:
+        self.alive = True
+        self.exit_on_term = exit_on_term
+        self.sent: list[int] = []
+        self.killed = False
+        self.waited = False
+
+    def poll(self) -> int | None:
+        return None if self.alive else -signal.SIGKILL
+
+    def send_signal(self, sig: int) -> None:
+        self.sent.append(sig)
+        if self.exit_on_term:
+            self.alive = False
+
+    def kill(self) -> None:
+        self.killed = True
+        self.alive = False
+
+    def wait(self) -> int:
+        self.waited = True
+        self.alive = False
+        return -signal.SIGKILL
 
 
 def _unit(n: int) -> str:
@@ -150,3 +177,8 @@ def wait_until() -> Callable[..., None]:
 @pytest.fixture
 def signal_start_popen() -> Callable[..., Any]:
     return _signal_start_popen
+
+
+@pytest.fixture
+def term_stub_proc() -> Callable[..., _TermStubProc]:
+    return _TermStubProc

@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from memgate import _cgroup, _launch, _wait
+from memgate import _cgroup, _launch
 
 M = 1 << 20
 
@@ -65,7 +65,7 @@ def test_sigterm_signals_cgroup_descendants_before_kill(
     wait_until: Callable[..., None],
 ) -> None:
     monkeypatch.setattr(_cgroup, "SLICE", str(tmp_path))
-    monkeypatch.setattr(_wait, "TERM_GRACE", 0.5)
+    monkeypatch.setattr(_launch, "TERM_GRACE", 0.5)
 
     u1 = unit(20)
     scope1 = tmp_path / u1
@@ -94,7 +94,7 @@ def test_sigterm_signals_cgroup_descendants_before_kill(
         wait_until(d1_ready.exists)
         wait_until(c1_ready.exists)
         (scope1 / "cgroup.procs").write_text(f"{child1.pid}\n{desc1.pid}\n")
-        rc = _wait.wait_child(child1, u1, terminated=[True], job_only=False)
+        rc = _launch.wait_child(child1, u1, terminated=[True], job_only=False)
         assert rc == -signal.SIGTERM
         assert desc1.wait(timeout=2) == 0
         assert d1_marker.read_text() == "term\n"
@@ -142,7 +142,7 @@ def test_sigterm_signals_cgroup_descendants_before_kill(
         wait_until(k2_ready.exists)
         (job2 / "cgroup.procs").write_text(f"{child2.pid}\n{desc2.pid}\n")
         (keep2 / "cgroup.procs").write_text(f"{keeper2.pid}\n")
-        rc = _wait.wait_child(child2, u2, terminated=[True], job_only=True)
+        rc = _launch.wait_child(child2, u2, terminated=[True], job_only=True)
         assert rc == -signal.SIGTERM
         assert desc2.wait(timeout=2) == 0
         assert d2_marker.read_text() == "term\n"
@@ -181,21 +181,21 @@ def test_wait_child_empty_unit_never_targets_slice(
         (tmp_path / "cgroup.procs").write_text(f"{sibling.pid}\n")
 
         monkeypatch.setattr(signal, "sigtimedwait", lambda _s, _t: None)
-        monkeypatch.setattr(_wait, "TERM_GRACE", 0.02)
+        monkeypatch.setattr(_launch, "TERM_GRACE", 0.02)
         for job_only in (False, True):
             p: Any = term_stub_proc(exit_on_term=False)
             assert (
-                _wait.wait_child(p, terminated=[True], job_only=job_only)
+                _launch.wait_child(p, terminated=[True], job_only=job_only)
                 == -signal.SIGTERM
             )
             assert p.sent == [signal.SIGTERM] and p.killed
             assert slice_kill.read_text() == ""
             assert not sib_marker.exists()
 
-        monkeypatch.setattr(_wait, "TERM_GRACE", 2.0)
+        monkeypatch.setattr(_launch, "TERM_GRACE", 2.0)
         p_fast: Any = term_stub_proc(exit_on_term=True)
         t0 = time.monotonic()
-        assert _wait.wait_child(p_fast, terminated=[True]) == -signal.SIGTERM
+        assert _launch.wait_child(p_fast, terminated=[True]) == -signal.SIGTERM
         assert time.monotonic() - t0 < 0.5
         assert slice_kill.read_text() == ""
         assert not sib_marker.exists()
@@ -241,10 +241,10 @@ def test_wait_child_and_launch_handle_inherited_sigchld_ign(tmp_path: Path) -> N
     src_dir = str(Path(__file__).resolve().parents[1] / "src")
     script = (
         "import signal, subprocess, sys\n"
-        "from memgate import _cgroup, _launch, _wait\n"
+        "from memgate import _cgroup, _launch\n"
         "signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
         "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.05)'])\n"
-        "assert _wait.wait_child(p) == 0\n"
+        "assert _launch.wait_child(p) == 0\n"
         "signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
         "_cgroup.SLICE = sys.argv[1]\n"
         "_launch.systemctl = lambda *_a: 'success\\n'\n"

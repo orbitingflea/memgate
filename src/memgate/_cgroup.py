@@ -35,8 +35,7 @@ class Scope:
             f"{self.base}/memory.events",
         ):
             try:
-                if read_kv(path).get("oom_kill", 0) > 0:
-                    return True
+                return read_kv(path).get("oom_kill", 0) > 0
             except (OSError, ValueError):
                 continue
         return False

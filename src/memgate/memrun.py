@@ -44,6 +44,8 @@ SYSTEMD_RUN_BASE = [
     "--slice=memgate.slice",
     "-p",
     "MemorySwapMax=0",
+    "-p",
+    "TimeoutStopSec=2s",
 ]
 SYSTEMD_RUN = [*SYSTEMD_RUN_BASE, "-p", "OOMPolicy=kill"]
 SYSTEMD_RUN_STATS = [
@@ -186,6 +188,7 @@ def wait_child(
 ) -> int:
     scope = Scope.parse(unit)
     sigs = {signal.SIGINT, signal.SIGTERM, signal.SIGCHLD}
+    prev_chld = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
     try:
         if terminated and terminated[0]:
@@ -203,9 +206,12 @@ def wait_child(
                 return -signal.SIGTERM
         return rc
     finally:
-        while signal.sigtimedwait(sigs, 0) is not None:
-            pass
+        while (pending := signal.sigtimedwait(sigs, 0)) is not None:
+            if pending.si_signo == signal.SIGTERM and terminated is not None:
+                terminated[0] = True
         signal.pthread_sigmask(signal.SIG_UNBLOCK, sigs)
+        if prev_chld is not None:
+            signal.signal(signal.SIGCHLD, prev_chld)
 
 
 def _read_start_state(
@@ -243,8 +249,15 @@ def launch(
     start_w: int | None = None
     popen_fds = tuple(pass_fds)
     if stats_file:
-        keep_r, keep_w = os.pipe()
-        start_r, start_w = os.pipe()
+        try:
+            keep_r, keep_w = os.pipe()
+            start_r, start_w = os.pipe()
+        except OSError as e:
+            for fd in (keep_r, keep_w):
+                if fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+            fail(125, f"cannot create stats pipes: {e.strerror}")
         popen_fds = (*popen_fds, keep_r, start_w)
         cmd = SYSTEMD_RUN_STATS + [
             f"--unit={stem}",
@@ -284,7 +297,14 @@ def launch(
     def _on_sigterm(_signum: int, _frame: object) -> None:
         terminated[0] = True
 
+    def _ignore_sigint(_signum: int, _frame: object) -> None:
+        pass
+
     prev_term = signal.signal(signal.SIGTERM, _on_sigterm)
+    prev_chld = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    prev_int = signal.getsignal(signal.SIGINT)
+    if prev_int != signal.SIG_IGN:
+        signal.signal(signal.SIGINT, _ignore_sigint)
     try:
         start_state: Literal["started", "guard_failed", "exec_failed"] = "started"
         try:
@@ -307,6 +327,7 @@ def launch(
                 terminated=terminated,
                 job_only=bool(stats_file),
             )
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
             if start_r is not None:
                 start_state = _read_start_state(start_r)
             scope = Scope.parse(unit)
@@ -349,7 +370,12 @@ def launch(
             warn(f"job hit MemoryMax={claim}; retry with a larger --mem")
         return rc
     finally:
-        signal.signal(signal.SIGTERM, prev_term)
+        if prev_int is not None:
+            signal.signal(signal.SIGINT, prev_int)
+        if prev_chld is not None:
+            signal.signal(signal.SIGCHLD, prev_chld)
+        if prev_term is not None:
+            signal.signal(signal.SIGTERM, prev_term)
 
 
 def run(
@@ -374,8 +400,9 @@ def run(
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
         try:
             os.execvp(argv[0], list(argv))
-        except OSError as e:
-            fail(127 if e.errno == errno.ENOENT else 126, f"{argv[0]}: {e}")
+        except (OSError, ValueError) as e:
+            code = 127 if isinstance(e, OSError) and e.errno == errno.ENOENT else 126
+            fail(code, f"{argv[0]}: {e}")
     unit = f"memrun-{os.getpid()}-{secrets.token_hex(4)}.scope"
     name = name or argv[0]
     msg = {"op": "claim", "mem": claim, "unit": unit, "name": name}

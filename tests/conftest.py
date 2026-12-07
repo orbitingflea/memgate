@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -13,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from memgate import common, memgated
+from memgate import _daemon, common, memgated
 
 M = 1 << 20
 SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
@@ -22,6 +23,32 @@ SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
 class _CompletedProc:
     def poll(self) -> int:
         return 0
+
+
+class _TermStubProc:
+    def __init__(self, *, exit_on_term: bool = False) -> None:
+        self.alive = True
+        self.exit_on_term = exit_on_term
+        self.sent: list[int] = []
+        self.killed = False
+        self.waited = False
+
+    def poll(self) -> int | None:
+        return None if self.alive else -signal.SIGKILL
+
+    def send_signal(self, sig: int) -> None:
+        self.sent.append(sig)
+        if self.exit_on_term:
+            self.alive = False
+
+    def kill(self) -> None:
+        self.killed = True
+        self.alive = False
+
+    def wait(self) -> int:
+        self.waited = True
+        self.alive = False
+        return -signal.SIGKILL
 
 
 def _unit(n: int) -> str:
@@ -88,7 +115,7 @@ def _clear_memrun_job(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def start_daemon(tmp_path: Path) -> Callable[..., tuple[memgated.Daemon, str]]:
+def start_daemon(tmp_path: Path) -> Callable[..., tuple[_daemon.Daemon, str]]:
     bounds: list[memgated.BoundSocket] = []
 
     def _start(
@@ -98,8 +125,8 @@ def start_daemon(tmp_path: Path) -> Callable[..., tuple[memgated.Daemon, str]]:
         clock: Callable[[], float] = time.time,
         mono_clock: Callable[[], float] | None = None,
         sock_name: str = "s",
-    ) -> tuple[memgated.Daemon, str]:
-        d = memgated.Daemon(
+    ) -> tuple[_daemon.Daemon, str]:
+        d = _daemon.Daemon(
             reserve,
             str(tmp_path),
             limits or (lambda: (1000 * M, 1000 * M)),
@@ -117,8 +144,8 @@ def start_daemon(tmp_path: Path) -> Callable[..., tuple[memgated.Daemon, str]]:
 
 @pytest.fixture
 def daemon(
-    start_daemon: Callable[..., tuple[memgated.Daemon, str]],
-) -> tuple[memgated.Daemon, str]:
+    start_daemon: Callable[..., tuple[_daemon.Daemon, str]],
+) -> tuple[_daemon.Daemon, str]:
     return start_daemon()
 
 
@@ -150,3 +177,8 @@ def wait_until() -> Callable[..., None]:
 @pytest.fixture
 def signal_start_popen() -> Callable[..., Any]:
     return _signal_start_popen
+
+
+@pytest.fixture
+def term_stub_proc() -> Callable[..., _TermStubProc]:
+    return _TermStubProc

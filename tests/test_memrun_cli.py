@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from memgate import _cgroup, memgated, memrun
+from memgate import _cgroup, _daemon, _launch, memrun
 
 M = 1 << 20
 
@@ -123,11 +123,11 @@ def test_pass_fd_validation_and_forwarding(
         return FakeProc()
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(memrun, "wait_child", lambda _p, *_a, **_kw: 0)
-    monkeypatch.setattr(memrun, "systemctl", lambda *_a: "success\n")
+    monkeypatch.setattr(_launch, "wait_child", lambda _p, *_a, **_kw: 0)
+    monkeypatch.setattr(_launch, "systemctl", lambda *_a: "success\n")
     monkeypatch.setattr(_cgroup, "SLICE", str(tmp_path))
 
-    rc = memrun.launch(64 * M, unit(13), ["true"], pass_fds=(4, 5))
+    rc = _launch.launch(64 * M, unit(13), ["true"], pass_fds=(4, 5))
     assert rc == 0
     assert seen_kw["pass_fds"] == (4, 5)
 
@@ -175,7 +175,7 @@ def test_pass_fd_validation_and_forwarding(
 
 
 def test_run_rejects_daemon_socket_fd_collision(
-    daemon: tuple[memgated.Daemon, str],
+    daemon: tuple[_daemon.Daemon, str],
 ) -> None:
     _, path = daemon
     probe = socket.socket(socket.AF_UNIX)

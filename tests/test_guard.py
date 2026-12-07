@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from memgate import _guard, memrun
+from memgate import _guard, _launch
 
 M = 1 << 20
 
@@ -33,7 +33,7 @@ def test_guard_cli_isolated_mode_exits_125_without_command() -> None:
             sys.executable,
             "-I",
             "-S",
-            memrun.GUARD_PATH,
+            _launch.GUARD_PATH,
             str(64 * M),
             "memrun-1-00000001.scope",
             "1",

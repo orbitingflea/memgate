@@ -25,14 +25,12 @@ import time
 from collections.abc import Sequence
 from typing import Literal
 
+from memgate._cgroup import Scope, in_job, systemctl
 from memgate.common import (
-    SLICE,
     UID,
-    UNIT_RE,
     fail,
     parse_claim,
     peer_uid,
-    read_kv,
     socket_path,
     warn,
 )
@@ -179,91 +177,6 @@ def connect(path: str) -> socket.socket:
     return sock
 
 
-def in_job() -> bool:
-    unit = os.environ.get("MEMRUN_JOB", "")
-    if not UNIT_RE.fullmatch(unit):
-        return False
-    try:
-        with open("/proc/self/cgroup") as f:
-            rel = next((s[3:].strip() for s in f if s.startswith("0::")), "")
-        if not rel.endswith((f"/memgate.slice/{unit}", f"/memgate.slice/{unit}/job")):
-            return False
-        with open(f"/sys/fs/cgroup{rel}/memory.max") as f:
-            return int(f.read()) > 0
-    except (OSError, ValueError):
-        return False
-
-
-def systemctl(*args: str) -> str | None:
-    cmd = ["systemctl", "--user", *args]
-    with contextlib.suppress(OSError):
-        out = subprocess.run(
-            cmd, check=False, stdin=subprocess.DEVNULL, capture_output=True
-        )
-        return out.stdout.decode()
-    return None
-
-
-def _unit_cgroup(unit: str) -> str | None:
-    if not UNIT_RE.fullmatch(unit):
-        return None
-    return f"{SLICE}/{unit}"
-
-
-def cgroup_oom_killed(unit: str) -> bool:
-    base = _unit_cgroup(unit)
-    if base is None:
-        return False
-    for path in (
-        f"{base}/job/memory.events",
-        f"{base}/memory.events",
-    ):
-        try:
-            if read_kv(path).get("oom_kill", 0) > 0:
-                return True
-        except (OSError, ValueError):
-            continue
-    return False
-
-
-def cgroup_memory_peak(unit: str) -> int | None:
-    base = _unit_cgroup(unit)
-    if base is None:
-        return None
-    for path in (
-        f"{base}/job/memory.peak",
-        f"{base}/memory.peak",
-    ):
-        try:
-            with open(path) as f:
-                return int(f.read())
-        except (OSError, ValueError):
-            continue
-    return None
-
-
-def _kill_cgroup(unit: str, *, job_only: bool = False) -> bool:
-    base = _unit_cgroup(unit)
-    if base is None:
-        return False
-    paths = (
-        (f"{base}/job/cgroup.kill", f"{base}/cgroup.kill")
-        if job_only
-        else (f"{base}/cgroup.kill",)
-    )
-    for path in paths:
-        try:
-            fd = os.open(path, os.O_WRONLY)
-            try:
-                os.write(fd, b"1")
-            finally:
-                os.close(fd)
-            return True
-        except OSError:
-            continue
-    return False
-
-
 def write_stats(
     path: str,
     unit: str,
@@ -315,47 +228,8 @@ def _validate_pass_fds(fds: Sequence[int]) -> None:
 SI_KERNEL = 0x80
 
 
-def _cgroup_populated(unit: str, *, job_only: bool) -> bool:
-    base = _unit_cgroup(unit)
-    if base is None:
-        return False
-    path = f"{base}/job/cgroup.events" if job_only else f"{base}/cgroup.events"
-    try:
-        return read_kv(path).get("populated", 0) > 0
-    except (OSError, ValueError):
-        return False
-
-
-def _term_cgroup(unit: str, *, job_only: bool, signaled: set[int]) -> None:
-    base = _unit_cgroup(unit)
-    if base is None:
-        return
-    job_dir = f"{base}/job"
-    use_job = job_only and os.path.isdir(job_dir)
-    target = job_dir if use_job else base
-    self_pid = os.getpid()
-    for root, dirs, _files in os.walk(target):
-        if job_only and not use_job and root == base and "keep" in dirs:
-            dirs.remove("keep")
-        try:
-            with open(f"{root}/cgroup.procs") as f:
-                lines = f.read().splitlines()
-        except OSError:
-            continue
-        for line in lines:
-            try:
-                pid = int(line)
-            except ValueError:
-                continue
-            if pid <= 0 or pid == self_pid or pid in signaled:
-                continue
-            signaled.add(pid)
-            with contextlib.suppress(OSError):
-                os.kill(pid, signal.SIGTERM)
-
-
 def _reap_after_sigterm(
-    proc: subprocess.Popen[bytes], unit: str, *, job_only: bool
+    proc: subprocess.Popen[bytes], scope: Scope | None, *, job_only: bool
 ) -> None:
     signaled: set[int] = set()
     pid = getattr(proc, "pid", None)
@@ -363,12 +237,16 @@ def _reap_after_sigterm(
         proc.send_signal(signal.SIGTERM)
     if isinstance(pid, int):
         signaled.add(pid)
-    _term_cgroup(unit, job_only=job_only, signaled=signaled)
+    if scope is not None:
+        scope.term_procs(job_only=job_only, signaled=signaled)
     deadline = time.monotonic() + TERM_GRACE
     rechecked_after_exit = False
-    while (alive := proc.poll() is None) or _cgroup_populated(unit, job_only=job_only):
+    while (alive := proc.poll() is None) or (
+        scope is not None and scope.populated(job_only=job_only)
+    ):
         if not alive and not rechecked_after_exit:
-            _term_cgroup(unit, job_only=job_only, signaled=signaled)
+            if scope is not None:
+                scope.term_procs(job_only=job_only, signaled=signaled)
             rechecked_after_exit = True
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -377,8 +255,11 @@ def _reap_after_sigterm(
             signal.sigtimedwait({signal.SIGCHLD}, min(remaining, 0.05))
         else:
             time.sleep(min(remaining, 0.02))
-    if proc.poll() is None or _cgroup_populated(unit, job_only=job_only):
-        _kill_cgroup(unit, job_only=job_only)
+    if proc.poll() is None or (
+        scope is not None and scope.populated(job_only=job_only)
+    ):
+        if scope is not None:
+            scope.kill(job_only=job_only)
         if proc.poll() is None:
             with contextlib.suppress(OSError):
                 proc.kill()
@@ -386,7 +267,8 @@ def _reap_after_sigterm(
                 proc.wait()
         drain_deadline = time.monotonic() + 0.5
         while (
-            _cgroup_populated(unit, job_only=job_only)
+            scope is not None
+            and scope.populated(job_only=job_only)
             and time.monotonic() < drain_deadline
         ):
             time.sleep(0.01)
@@ -399,11 +281,12 @@ def wait_child(
     terminated: list[bool] | None = None,
     job_only: bool = False,
 ) -> int:
+    scope = Scope.parse(unit)
     sigs = {signal.SIGINT, signal.SIGTERM, signal.SIGCHLD}
     signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
     try:
         if terminated and terminated[0]:
-            _reap_after_sigterm(proc, unit, job_only=job_only)
+            _reap_after_sigterm(proc, scope, job_only=job_only)
             return -signal.SIGTERM
         while (rc := proc.poll()) is None:
             info = signal.sigwaitinfo(sigs)
@@ -413,7 +296,7 @@ def wait_child(
             elif info.si_signo == signal.SIGTERM:
                 if terminated is not None:
                     terminated[0] = True
-                _reap_after_sigterm(proc, unit, job_only=job_only)
+                _reap_after_sigterm(proc, scope, job_only=job_only)
                 return -signal.SIGTERM
         return rc
     finally:
@@ -524,12 +407,13 @@ def launch(
             )
             if start_r is not None:
                 start_state = _read_start_state(start_r)
+            scope = Scope.parse(unit)
             peak = (
-                cgroup_memory_peak(unit)
-                if stats_file and start_state == "started"
+                scope.memory_peak()
+                if stats_file and start_state == "started" and scope is not None
                 else None
             )
-            oom = cgroup_oom_killed(unit)
+            oom = scope.oom_killed() if scope is not None else False
         finally:
             if keep_w is not None:
                 os.close(keep_w)

@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from memgate import memgated, memrun
+from memgate import _cgroup, memgated, memrun
 
 M = 1 << 20
 
@@ -40,34 +40,6 @@ def test_cli(
         ).returncode
         == 97
     )
-
-
-def test_in_job_accepts_generic_scope(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    u = "worker-42-0123abcd.scope"
-    rel = f"/user.slice/memgate.slice/{u}"
-    (tmp_path / "cgroup").write_text(f"0::{rel}\n")
-    (tmp_path / "max").write_text(f"{64 * M}\n")
-    files = {
-        "/proc/self/cgroup": tmp_path / "cgroup",
-        f"/sys/fs/cgroup{rel}/memory.max": tmp_path / "max",
-    }
-
-    def fake_open(path: str) -> Any:
-        return open(files[path])
-
-    monkeypatch.setattr(memrun, "open", fake_open, raising=False)
-    monkeypatch.setenv("MEMRUN_JOB", u)
-    assert memrun.in_job()
-
-    rel_job = f"/user.slice/memgate.slice/{u}/job"
-    (tmp_path / "cgroup").write_text(f"0::{rel_job}\n")
-    files[f"/sys/fs/cgroup{rel_job}/memory.max"] = tmp_path / "max"
-    assert memrun.in_job()
-
-    (tmp_path / "max").write_text("max\n")
-    assert not memrun.in_job()
 
 
 def test_in_job_skips_stats_file(
@@ -142,7 +114,7 @@ def test_pass_fd_validation_and_forwarding(
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     monkeypatch.setattr(memrun, "wait_child", lambda _p, *_a, **_kw: 0)
     monkeypatch.setattr(memrun, "systemctl", lambda *_a: "success\n")
-    monkeypatch.setattr(memrun, "SLICE", str(tmp_path))
+    monkeypatch.setattr(_cgroup, "SLICE", str(tmp_path))
 
     rc = memrun.launch(64 * M, unit(13), ["true"], pass_fds=(4, 5))
     assert rc == 0

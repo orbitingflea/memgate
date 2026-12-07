@@ -23,16 +23,15 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any, Literal, NamedTuple
 
+from memgate._cgroup import Scope
 from memgate.common import (
     MIN_CLAIM,
     SLICE,
     UID,
-    UNIT_RE,
     fail,
     mem_limits,
     parse_reserve,
     peer_uid,
-    read_non_reclaimable,
     socket_path,
 )
 
@@ -112,23 +111,15 @@ class Daemon:
         self.sel = selectors.DefaultSelector()
         self.ids = itertools.count(1)
 
-    def _unit_usage(self, unit: str) -> int:
-        try:
-            return read_non_reclaimable(f"{self.slice_dir}/{unit}")
-        except (OSError, ValueError):
-            return 0
-
-    def usage(self, c: Client) -> int:
-        return self._unit_usage(c.unit)
-
     def budget(self) -> Budget:
         running = list(self.running.values())
-        dying = list(self.dying)
-        before = [self.usage(c) for c in running]
-        dying_before = [self._unit_usage(u) for u in dying]
+        running_scopes = [Scope.parse(c.unit, self.slice_dir) for c in running]
+        dying_scopes = [Scope.parse(u, self.slice_dir) for u in list(self.dying)]
+        before = [s.non_reclaimable() if s else 0 for s in running_scopes]
+        dying_before = [s.non_reclaimable() if s else 0 for s in dying_scopes]
         total, avail = self.limits()
-        after = [self.usage(c) for c in running]
-        dying_after = [self._unit_usage(u) for u in dying]
+        after = [s.non_reclaimable() if s else 0 for s in running_scopes]
+        dying_after = [s.non_reclaimable() if s else 0 for s in dying_scopes]
         unused = sum(
             max(0, c.claim - min(u1, u2)) for c, u1, u2 in zip(running, before, after)
         )
@@ -217,19 +208,11 @@ class Daemon:
             or any(x.unit == unit for x in self.running.values())
         )
 
-    def _kill_unit(self, unit: str) -> None:
-        kill = f"{self.slice_dir}/{unit}/cgroup.kill"
-        with contextlib.suppress(OSError):
-            fd = os.open(kill, os.O_WRONLY | os.O_CREAT, 0o600)
-            try:
-                os.write(fd, b"1")
-            finally:
-                os.close(fd)
-
     def reap_dying(self) -> None:
         now = time.monotonic()
         for unit, deadline in list(self.dying.items()):
-            self._kill_unit(unit)
+            if scope := Scope.parse(unit, self.slice_dir):
+                scope.kill()
             if now >= deadline:
                 del self.dying[unit]
 
@@ -261,7 +244,8 @@ class Daemon:
         if c in self.queue:
             self.queue.remove(c)
         if self.running.pop(c.cid, None):
-            self._kill_unit(c.unit)
+            if scope := Scope.parse(c.unit, self.slice_dir):
+                scope.kill()
             self.dying[c.unit] = time.monotonic() + KILL_WINDOW
         if reschedule:
             self.schedule()
@@ -292,7 +276,7 @@ class Daemon:
             return
         if op != "claim" or type(mem) is not int or mem < MIN_CLAIM:
             return self.disconnect(c, reschedule=False)
-        if not UNIT_RE.fullmatch(unit) or self._unit_active(unit):
+        if Scope.parse(unit, self.slice_dir) is None or self._unit_active(unit):
             return self.disconnect(c, reschedule=False)
         if mem > (b := self.budget()).max_claim:
             refused = {

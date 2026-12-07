@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from memgate import memrun
+from memgate import _cgroup, memrun
 
 M = 1 << 20
 
@@ -20,31 +20,13 @@ def unit(n: int) -> str:
     return f"memrun-{n}-{n:08x}.scope"
 
 
-def test_cgroup_memory_peak(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(memrun, "SLICE", str(tmp_path))
-    u = unit(10)
-    assert memrun.cgroup_memory_peak(u) is None
-    scope = tmp_path / u
-    scope.mkdir()
-    (scope / "memory.peak").write_text("12345678\n")
-    assert memrun.cgroup_memory_peak(u) == 12345678
-    job = scope / "job"
-    job.mkdir()
-    (job / "memory.peak").write_text("87654321\n")
-    assert memrun.cgroup_memory_peak(u) == 87654321
-    (job / "memory.peak").write_text("not-a-number\n")
-    assert memrun.cgroup_memory_peak(u) == 12345678
-    (scope / "memory.peak").write_text("not-a-number\n")
-    assert memrun.cgroup_memory_peak(u) is None
-
-
 def test_launch_stats_file_normal_and_oom(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     signal_start_popen: Callable[..., Any],
 ) -> None:
-    monkeypatch.setattr(memrun, "SLICE", str(tmp_path))
+    monkeypatch.setattr(_cgroup, "SLICE", str(tmp_path))
     monkeypatch.setattr(subprocess, "Popen", signal_start_popen())
 
     def fake_systemctl(*args: str) -> str:
@@ -106,7 +88,7 @@ def test_launch_stats_exec_failure_not_started_and_zero_fd_leak(
 ) -> None:
     slice_dir = tmp_path / "memgate.slice"
     slice_dir.mkdir()
-    monkeypatch.setattr(memrun, "SLICE", str(slice_dir))
+    monkeypatch.setattr(_cgroup, "SLICE", str(slice_dir))
     monkeypatch.setattr(memrun, "systemctl", lambda *_a: "success\n")
 
     real_popen = subprocess.Popen

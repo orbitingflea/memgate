@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from memgate import memrun
+from memgate import _cgroup, memrun
 
 M = 1 << 20
 
@@ -120,7 +120,7 @@ def test_launch_detects_oom_and_sigint_forwarding(
     )
     monkeypatch.setattr(signal, "sigwaitinfo", lambda _s: next(events))
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: PollProc(-signal.SIGINT))
-    monkeypatch.setattr(memrun, "SLICE", str(tmp_path))
+    monkeypatch.setattr(_cgroup, "SLICE", str(tmp_path))
 
     def fake_systemctl(*args: str) -> str:
         calls.append(args)
@@ -158,7 +158,7 @@ def test_launch_sigterm_teardown_and_stats(
     monkeypatch.setattr(signal, "sigwaitinfo", lambda _s: _SignalInfo(signal.SIGTERM))
     monkeypatch.setattr(signal, "sigtimedwait", lambda _s, _t: None)
     monkeypatch.setattr(subprocess, "Popen", signal_start_popen(lambda: proc))
-    monkeypatch.setattr(memrun, "SLICE", str(tmp_path))
+    monkeypatch.setattr(_cgroup, "SLICE", str(tmp_path))
 
     scope = tmp_path / unit(14) / "job"
     scope.mkdir(parents=True)
@@ -198,7 +198,7 @@ def test_sigterm_signals_cgroup_descendants_before_kill(
     tmp_path: Path,
     wait_until: Callable[..., None],
 ) -> None:
-    monkeypatch.setattr(memrun, "SLICE", str(tmp_path))
+    monkeypatch.setattr(_cgroup, "SLICE", str(tmp_path))
     monkeypatch.setattr(memrun, "TERM_GRACE", 0.5)
 
     u1 = unit(20)
@@ -296,7 +296,7 @@ def test_wait_child_empty_unit_never_targets_slice(
     tmp_path: Path,
     wait_until: Callable[..., None],
 ) -> None:
-    monkeypatch.setattr(memrun, "SLICE", str(tmp_path))
+    monkeypatch.setattr(_cgroup, "SLICE", str(tmp_path))
     slice_events = tmp_path / "cgroup.events"
     slice_kill = tmp_path / "cgroup.kill"
     slice_events.write_text("populated 1\n")
@@ -334,8 +334,7 @@ def test_wait_child_empty_unit_never_targets_slice(
         assert not sib_marker.exists()
 
         for bad in ("", ".", "..", "../other"):
-            assert not memrun.cgroup_oom_killed(bad)
-            assert memrun.cgroup_memory_peak(bad) is None
+            assert _cgroup.Scope.parse(bad) is None
     finally:
         if sibling.poll() is None:
             sibling.kill()
@@ -347,7 +346,7 @@ def test_launch_sigterm_during_teardown_overrides_exit_status(
     tmp_path: Path,
     signal_start_popen: Callable[..., Any],
 ) -> None:
-    monkeypatch.setattr(memrun, "SLICE", str(tmp_path))
+    monkeypatch.setattr(_cgroup, "SLICE", str(tmp_path))
     monkeypatch.setattr(subprocess, "Popen", signal_start_popen())
     monkeypatch.setattr(memrun, "wait_child", lambda _p, *_a, **_kw: 0)
 

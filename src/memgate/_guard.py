@@ -25,6 +25,15 @@ def _write_text(path: str, text: str) -> None:
         f.write(text)
 
 
+def _write_optional_text(path: str, text: str) -> None:
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_TRUNC)
+    except FileNotFoundError:
+        return
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
 def _start_keeper(cg: str, keep_r: int, start_w: int, pass_fds: list[int]) -> None:
     try:
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -81,11 +90,12 @@ def run(
             (f"{cg}/job/cgroup.procs", f"{os.getpid()}\n", "enter job cgroup"),
             (f"{cg}/cgroup.subtree_control", "+memory\n", "enable memory subtree"),
             (f"{cg}/job/memory.max", f"{claim}\n", "set job memory.max"),
-            (f"{cg}/job/memory.swap.max", "0\n", "set job memory.swap.max"),
             (f"{cg}/job/memory.oom.group", "1\n", "set job memory.oom.group"),
             (f"{cg}/keep/memory.max", f"{keep_cap}\n", "set keep memory.max"),
         ):
             _write_text(path, val)
+        step = "set job memory.swap.max"
+        _write_optional_text(f"{cg}/job/memory.swap.max", "0\n")
         step = "verify job memory.max"
         with open(f"{cg}/job/memory.max") as f:
             if f.read().strip() != claim:
@@ -114,15 +124,17 @@ def run(
         signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
     try:
         os.execvp(argv[0], argv)
-    except OSError as e:
+    except (OSError, ValueError) as e:
         signal.signal(signal.SIGPIPE, signal.SIG_IGN)
         try:
             os.write(start_w, b"0")
         except OSError:
             pass
         os.close(start_w)
-        _err(f"{argv[0]}: {e.strerror}")
-        os._exit(127 if e.errno == errno.ENOENT else 126)
+        msg = e.strerror if isinstance(e, OSError) and e.strerror else str(e)
+        _err(f"{argv[0]}: {msg}")
+        code = 127 if isinstance(e, OSError) and e.errno == errno.ENOENT else 126
+        os._exit(code)
 
 
 if __name__ == "__main__":

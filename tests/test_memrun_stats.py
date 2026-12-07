@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import signal
@@ -193,3 +194,77 @@ def test_launch_stats_exec_failure_not_started_and_zero_fd_leak(
     finally:
         os.close(extra_r)
         os.close(extra_w)
+
+    u5 = unit(44)
+    monkeypatch.setattr(subprocess, "Popen", make_fake_popen(u5))
+    stats5 = tmp_path / "empty-argv0-stats.json"
+    rc5 = memrun.launch(64 * M, u5, [""], stats_file=str(stats5))
+    assert rc5 == 126
+    assert not stats5.exists()
+
+
+def test_launch_stats_ignores_keep_oom_when_job_oom_is_zero(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    signal_start_popen: Callable[..., Any],
+) -> None:
+    monkeypatch.setattr(_cgroup, "SLICE", str(tmp_path))
+    monkeypatch.setattr(subprocess, "Popen", signal_start_popen())
+    monkeypatch.setattr(memrun, "wait_child", lambda _p, *_a, **_kw: 0)
+    monkeypatch.setattr(memrun, "systemctl", lambda *_a: "success\n")
+
+    u = unit(45)
+    scope_dir = tmp_path / u
+    job_dir = scope_dir / "job"
+    job_dir.mkdir(parents=True)
+    (scope_dir / "memory.events").write_text("oom_kill 1\n")
+    (job_dir / "memory.events").write_text("oom_kill 0\n")
+    (job_dir / "memory.peak").write_text("1048576\n")
+    stats = tmp_path / "keep-oom-stats.json"
+
+    rc = memrun.launch(64 * M, u, ["true"], stats_file=str(stats))
+    assert rc == 0
+    assert json.loads(stats.read_text()) == {
+        "unit": u,
+        "claim_bytes": 64 * M,
+        "peak_bytes": 1048576,
+        "oom_killed": False,
+        "returncode": 0,
+    }
+
+
+def test_launch_closes_first_pipe_when_second_pipe_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    real_pipe = os.pipe
+    opened: list[tuple[int, int]] = []
+
+    def flaky_pipe() -> tuple[int, int]:
+        if not opened:
+            pair = real_pipe()
+            opened.append(pair)
+            return pair
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(os, "pipe", flaky_pipe)
+    try:
+        with pytest.raises(SystemExit) as exc:
+            memrun.launch(
+                64 * M,
+                unit(46),
+                ["true"],
+                stats_file=str(tmp_path / "pipe-fail.json"),
+            )
+        assert exc.value.code == 125
+        assert len(opened) == 1
+        for fd in opened[0]:
+            with pytest.raises(OSError) as fd_exc:
+                os.fstat(fd)
+            assert fd_exc.value.errno == errno.EBADF
+    finally:
+        for pair in opened:
+            for fd in pair:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass

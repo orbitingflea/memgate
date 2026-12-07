@@ -380,3 +380,160 @@ def test_launch_sigterm_during_teardown_overrides_exit_status(
     assert rc3 == 99
     data3 = json.loads(stats3.read_text())
     assert data3["returncode"] == 99 and data3["oom_killed"] is True
+
+
+def test_launch_passes_bounded_timeout_stop_sec(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    signal_start_popen: Callable[..., Any],
+) -> None:
+    seen_cmds: list[list[str]] = []
+    base_popen = signal_start_popen()
+
+    def record_popen(cmd: Any, **kw: Any) -> Any:
+        seen_cmds.append(list(cmd))
+        return base_popen(cmd, **kw)
+
+    monkeypatch.setattr(_cgroup, "SLICE", str(tmp_path))
+    monkeypatch.setattr(subprocess, "Popen", record_popen)
+    monkeypatch.setattr(memrun, "wait_child", lambda _p, *_a, **_kw: 0)
+    monkeypatch.setattr(memrun, "systemctl", lambda *_a: "success\n")
+
+    assert memrun.launch(64 * M, unit(63), ["true"]) == 0
+    assert (
+        memrun.launch(
+            64 * M, unit(64), ["true"], stats_file=str(tmp_path / "tstop.json")
+        )
+        == 0
+    )
+    for cmd in seen_cmds:
+        idx = cmd.index("TimeoutStopSec=2s")
+        assert idx > 0 and cmd[idx - 1] == "-p"
+
+
+def test_wait_child_preserves_pending_sigterm_in_finally_drain(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    signal_start_popen: Callable[..., Any],
+) -> None:
+    class RaceExitProc:
+        def __init__(self) -> None:
+            self.sent = False
+
+        def poll(self) -> int:
+            if not self.sent:
+                self.sent = True
+                os.kill(os.getpid(), signal.SIGTERM)
+            return 0
+
+    monkeypatch.setattr(_cgroup, "SLICE", str(tmp_path))
+    monkeypatch.setattr(subprocess, "Popen", signal_start_popen(RaceExitProc))
+    monkeypatch.setattr(memrun, "systemctl", lambda *_a: "success\n")
+
+    u = unit(65)
+    (tmp_path / u / "job").mkdir(parents=True)
+    (tmp_path / u / "job" / "memory.peak").write_text("1048576\n")
+    stats = tmp_path / "pending-term.json"
+
+    rc = memrun.launch(64 * M, u, ["true"], stats_file=str(stats))
+    assert rc == 143
+    assert json.loads(stats.read_text())["returncode"] == 143
+
+
+def test_wait_child_and_launch_handle_inherited_sigchld_ign(tmp_path: Path) -> None:
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    script = (
+        "import signal, subprocess, sys\n"
+        "from memgate import _cgroup, memrun\n"
+        "signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.05)'])\n"
+        "assert memrun.wait_child(p) == 0\n"
+        "signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
+        "_cgroup.SLICE = sys.argv[1]\n"
+        "memrun.systemctl = lambda *_a: 'success\\n'\n"
+        "real_popen = subprocess.Popen\n"
+        "subprocess.Popen = lambda _cmd, **kw: real_popen("
+        "[sys.executable, '-c', 'import sys; sys.exit(7)'])\n"
+        "assert memrun.launch(64 << 20, 'memrun-66-00000042.scope', ['true']) == 7\n"
+    )
+    env = {**os.environ, "PYTHONPATH": src_dir}
+    res = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        check=False,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=3,
+    )
+    assert res.returncode == 0, res.stderr
+
+
+def test_launch_protects_teardown_and_stats_from_second_sigint(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    signal_start_popen: Callable[..., Any],
+) -> None:
+    monkeypatch.setattr(_cgroup, "SLICE", str(tmp_path))
+    monkeypatch.setattr(subprocess, "Popen", signal_start_popen())
+    monkeypatch.setattr(memrun, "wait_child", lambda _p, *_a, **_kw: -signal.SIGINT)
+
+    calls: list[tuple[str, ...]] = []
+
+    def fake_systemctl(*args: str) -> str:
+        calls.append(args)
+        if args[:1] == ("stop",):
+            os.kill(os.getpid(), signal.SIGINT)
+            return ""
+        if args[:1] == ("show",):
+            return "success\n"
+        return ""
+
+    real_write_stats = memrun.write_stats
+
+    def interrupt_write_stats(*args: Any, **kw: Any) -> None:
+        os.kill(os.getpid(), signal.SIGINT)
+        real_write_stats(*args, **kw)
+
+    monkeypatch.setattr(memrun, "systemctl", fake_systemctl)
+    monkeypatch.setattr(memrun, "write_stats", interrupt_write_stats)
+
+    u = unit(67)
+    (tmp_path / u / "job").mkdir(parents=True)
+    (tmp_path / u / "job" / "memory.peak").write_text("2097152\n")
+    stats = tmp_path / "sigint-teardown.json"
+    prev_int = signal.getsignal(signal.SIGINT)
+
+    rc = memrun.launch(64 * M, u, ["sleep", "10"], stats_file=str(stats))
+    assert rc == 130
+    assert calls == [
+        ("stop", u),
+        ("show", "-p", "Result", "--value", u),
+        ("reset-failed", u),
+    ]
+    assert json.loads(stats.read_text())["returncode"] == 130
+    assert signal.getsignal(signal.SIGINT) == prev_int
+
+
+def test_launch_preserves_default_sigint_in_child(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(_cgroup, "SLICE", str(tmp_path))
+    monkeypatch.setattr(memrun, "systemctl", lambda *_a: "success\n")
+    out = tmp_path / "child-sigint.txt"
+    real_popen = subprocess.Popen
+
+    def spawn_probe(_cmd: Any, **kw: Any) -> subprocess.Popen[bytes]:
+        probe = (
+            "import pathlib, signal, sys; "
+            "h = signal.getsignal(signal.SIGINT); "
+            "pathlib.Path(sys.argv[1]).write_text("
+            "'ign' if h == signal.SIG_IGN else 'ok')"
+        )
+        return real_popen(
+            [sys.executable, "-c", probe, str(out)],
+            env=kw.get("env"),
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", spawn_probe)
+    assert memrun.launch(64 * M, unit(68), ["true"]) == 0
+    assert out.read_text() == "ok"

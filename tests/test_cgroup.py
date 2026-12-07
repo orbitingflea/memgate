@@ -40,6 +40,25 @@ def test_scope_memory_peak(tmp_path: Path) -> None:
     assert scope.memory_peak() is None
 
 
+def test_scope_oom_killed_does_not_fall_through_from_job(tmp_path: Path) -> None:
+    u = unit(12)
+    scope = _cgroup.Scope.parse(u, str(tmp_path))
+    assert scope is not None
+    scope_dir = tmp_path / u
+    job_dir = scope_dir / "job"
+    job_dir.mkdir(parents=True)
+
+    (scope_dir / "memory.events").write_text("low 0\noom_kill 1\n")
+    (job_dir / "memory.events").write_text("low 0\noom_kill 0\n")
+    assert not scope.oom_killed()
+
+    (job_dir / "memory.events").write_text("low 0\noom_kill 1\n")
+    assert scope.oom_killed()
+
+    (job_dir / "memory.events").unlink()
+    assert scope.oom_killed()
+
+
 def test_scope_kill_requires_existing_control_file(tmp_path: Path) -> None:
     u = unit(11)
     scope_dir = tmp_path / u

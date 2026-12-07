@@ -89,11 +89,13 @@ def test_fifo_admission_and_kill_on_disconnect(
     _, fd, ev = claim(path, 901 * M, 4)
     assert ev == {"event": "refused", "max_claim": 900 * M, "reserve": 100 * M}
     assert fd.readline() == ""
-    (tmp_path / unit(1)).mkdir()
+    scope1 = tmp_path / unit(1)
+    scope1.mkdir()
+    (scope1 / "cgroup.kill").write_text("")
     a.close()
     assert json.loads(fb.readline()) == {"event": "admitted"}
     assert json.loads(fc.readline()) == {"event": "admitted"}
-    assert (tmp_path / unit(1) / "cgroup.kill").read_text() == "1"
+    assert (scope1 / "cgroup.kill").read_text() == "1"
     _, f = send(path, {"op": "status"})
     st = json.loads(f.readline())
     assert [j["unit"] for j in st["running"]] == [unit(2), unit(3)]
@@ -112,6 +114,8 @@ def test_generic_scope_unit_is_accounted_and_killed(
     s, f = send(path, {"op": "claim", "mem": 300 * M, "unit": u, "name": "w"})
     assert json.loads(f.readline()) == {"event": "admitted"}
     write_stat(tmp_path / u, 100 * M)
+    kill = tmp_path / u / "cgroup.kill"
+    kill.write_text("")
     _, fs = send(path, {"op": "status"})
     st = json.loads(fs.readline())
     assert len(st["running"]) == 1
@@ -124,8 +128,7 @@ def test_generic_scope_unit_is_accounted_and_killed(
     assert st["unused_claims"] == 200 * M
     f.close()
     s.close()
-    kill = tmp_path / u / "cgroup.kill"
-    wait_until(lambda: kill.exists() and kill.read_text() == "1", timeout=1.0)
+    wait_until(lambda: kill.read_text() == "1", timeout=1.0)
     assert kill.read_text() == "1"
 
 
@@ -144,5 +147,6 @@ def test_late_scope_is_killed_after_disconnect(
     scope = tmp_path / unit(1)
     scope.mkdir()
     kill = scope / "cgroup.kill"
-    wait_until(lambda: kill.exists() and kill.read_text() == "1", timeout=1.0)
+    kill.write_text("")
+    wait_until(lambda: kill.read_text() == "1", timeout=1.0)
     assert kill.read_text() == "1"

@@ -11,31 +11,22 @@ from typing import Any
 
 import pytest
 
-from memgate import memrun
+from memgate import _cgroup, memrun
 
 M = 1 << 20
+
+_GUARD_RUNNER = (
+    "import importlib.util, sys; "
+    "spec = importlib.util.spec_from_file_location('_guard', sys.argv[1]); "
+    "assert spec and spec.loader; "
+    "mod = importlib.util.module_from_spec(spec); "
+    "spec.loader.exec_module(mod); "
+    "mod.run(sys.argv[4:], proc_cgroup=sys.argv[2], cgroup_root=sys.argv[3])"
+)
 
 
 def unit(n: int) -> str:
     return f"memrun-{n}-{n:08x}.scope"
-
-
-def test_cgroup_memory_peak(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(memrun, "SLICE", str(tmp_path))
-    u = unit(10)
-    assert memrun.cgroup_memory_peak(u) is None
-    scope = tmp_path / u
-    scope.mkdir()
-    (scope / "memory.peak").write_text("12345678\n")
-    assert memrun.cgroup_memory_peak(u) == 12345678
-    job = scope / "job"
-    job.mkdir()
-    (job / "memory.peak").write_text("87654321\n")
-    assert memrun.cgroup_memory_peak(u) == 87654321
-    (job / "memory.peak").write_text("not-a-number\n")
-    assert memrun.cgroup_memory_peak(u) == 12345678
-    (scope / "memory.peak").write_text("not-a-number\n")
-    assert memrun.cgroup_memory_peak(u) is None
 
 
 def test_launch_stats_file_normal_and_oom(
@@ -44,7 +35,7 @@ def test_launch_stats_file_normal_and_oom(
     capsys: pytest.CaptureFixture[str],
     signal_start_popen: Callable[..., Any],
 ) -> None:
-    monkeypatch.setattr(memrun, "SLICE", str(tmp_path))
+    monkeypatch.setattr(_cgroup, "SLICE", str(tmp_path))
     monkeypatch.setattr(subprocess, "Popen", signal_start_popen())
 
     def fake_systemctl(*args: str) -> str:
@@ -106,7 +97,7 @@ def test_launch_stats_exec_failure_not_started_and_zero_fd_leak(
 ) -> None:
     slice_dir = tmp_path / "memgate.slice"
     slice_dir.mkdir()
-    monkeypatch.setattr(memrun, "SLICE", str(slice_dir))
+    monkeypatch.setattr(_cgroup, "SLICE", str(slice_dir))
     monkeypatch.setattr(memrun, "systemctl", lambda *_a: "success\n")
 
     real_popen = subprocess.Popen
@@ -119,17 +110,20 @@ def test_launch_stats_exec_failure_not_started_and_zero_fd_leak(
 
         def fake_popen(cmd: Any, **kw: Any) -> subprocess.Popen[bytes]:
             idx = list(cmd).index("--")
-            guard_cmd = [
-                (
-                    arg.replace("/proc/self/cgroup", str(proc_cg)).replace(
-                        "/sys/fs/cgroup", str(tmp_path)
-                    )
-                    if isinstance(arg, str)
-                    else arg
-                )
-                for arg in cmd[idx + 1 :]
+            guard_cmd = list(cmd[idx + 1 :])
+            assert guard_cmd[:4] == [sys.executable, "-I", "-S", memrun.GUARD_PATH]
+            harness_cmd = [
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                _GUARD_RUNNER,
+                memrun.GUARD_PATH,
+                str(proc_cg),
+                str(tmp_path),
+                *guard_cmd[4:],
             ]
-            return real_popen(guard_cmd, **kw)
+            return real_popen(harness_cmd, **kw)
 
         return fake_popen
 

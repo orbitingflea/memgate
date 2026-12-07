@@ -11,9 +11,12 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import errno
+import fcntl
 import itertools
 import json
 import os
+import resource
 import selectors
 import signal
 import socket
@@ -51,6 +54,7 @@ class Client:
     buf: bytes = b""
     out: bytearray = dataclasses.field(default_factory=bytearray)
     status_reply: bool = False
+    init_deadline: float | None = None
     close_deadline: float | None = None
     claim: int = 0
     name: str = ""
@@ -81,10 +85,32 @@ class Client:
 
 
 KILL_WINDOW = 2.0
+INIT_TIMEOUT = 5.0
 WRITE_TIMEOUT = 5.0
 REFUSE_GRACE = 5.0
+ACCEPT_BACKOFF = 0.1
+MAX_NOFILE = 65536
 MAX_STATUS_PENDING = 64
 MAX_STATUS_BYTES = 8 << 20
+
+
+class BoundSocket:
+    def __init__(self, sock: socket.socket, lock_fd: int, path: str) -> None:
+        self.sock = sock
+        self._lock_fd: int | None = lock_fd
+        self.path = path
+
+    def close(self, *, unlink: bool = False) -> None:
+        try:
+            self.sock.close()
+            if unlink:
+                with contextlib.suppress(OSError):
+                    os.unlink(self.path)
+        finally:
+            if self._lock_fd is not None:
+                fd, self._lock_fd = self._lock_fd, None
+                with contextlib.suppress(OSError):
+                    os.close(fd)
 
 
 class Daemon:
@@ -106,23 +132,33 @@ class Daemon:
         self.queue: list[Client] = []
         self.running: dict[int, Client] = {}
         self.dying: dict[str, float] = {}
+        self.init_clients: dict[int, Client] = {}
         self.closing_clients: dict[int, Client] = {}
         self.sel = selectors.DefaultSelector()
         self.ids = itertools.count(1)
+        self._lsock: socket.socket | None = None
+        self._accept_resume: float | None = None
 
     def budget(self) -> Budget:
         running = list(self.running.values())
         running_scopes = [Scope.parse(c.unit, self.slice_dir) for c in running]
         dying_scopes = [Scope.parse(u, self.slice_dir) for u in list(self.dying)]
-        before = [s.non_reclaimable() if s else 0 for s in running_scopes]
+        before_job = [
+            s.non_reclaimable(job_only=True) if s else 0 for s in running_scopes
+        ]
+        before_scope = [s.non_reclaimable() if s else 0 for s in running_scopes]
         dying_before = [s.non_reclaimable() if s else 0 for s in dying_scopes]
         total, avail = self.limits()
-        after = [s.non_reclaimable() if s else 0 for s in running_scopes]
+        after_job = [
+            s.non_reclaimable(job_only=True) if s else 0 for s in running_scopes
+        ]
+        after_scope = [s.non_reclaimable() if s else 0 for s in running_scopes]
         dying_after = [s.non_reclaimable() if s else 0 for s in dying_scopes]
         unused = sum(
-            max(0, c.claim - min(u1, u2)) for c, u1, u2 in zip(running, before, after)
+            max(0, c.claim - min(u1, u2))
+            for c, u1, u2 in zip(running, before_job, after_job)
         )
-        max_used = sum(max(u1, u2) for u1, u2 in zip(before, after)) + sum(
+        max_used = sum(max(u1, u2) for u1, u2 in zip(before_scope, after_scope)) + sum(
             max(u1, u2) for u1, u2 in zip(dying_before, dying_after)
         )
         try:
@@ -159,11 +195,20 @@ class Daemon:
         self._set_events(c)
         return True
 
+    def _refuse(self, c: Client, b: Budget) -> None:
+        refused = {
+            "event": "refused",
+            "max_claim": b.max_claim,
+            "reserve": b.reserve,
+        }
+        if not self.send(c, refused, close=True):
+            self.disconnect(c, reschedule=False)
+
     def schedule(self) -> None:
         while self.queue:
             b = self.budget()
             head = self.queue[0]
-            if not self.running and not self.dying and head.claim > b.max_claim:
+            if head.claim > b.max_claim:
                 if head.claim <= max(0, b.mem_total - b.reserve):
                     now = self.mono_clock()
                     if head.unfit_since is None:
@@ -171,14 +216,7 @@ class Daemon:
                         return
                     if now - head.unfit_since < REFUSE_GRACE:
                         return
-                c = self.queue.pop(0)
-                refused = {
-                    "event": "refused",
-                    "max_claim": b.max_claim,
-                    "reserve": b.reserve,
-                }
-                if not self.send(c, refused, close=True):
-                    self.disconnect(c, reschedule=False)
+                self._refuse(self.queue.pop(0), b)
                 continue
             head.unfit_since = None
             free = b.mem_available - b.unused_claims - b.reserve
@@ -192,13 +230,16 @@ class Daemon:
             else:
                 self.disconnect(c, reschedule=False)
 
-    def send(self, c: Client, msg: dict[str, Any], *, close: bool = False) -> bool:
-        c.out.extend(json.dumps(msg).encode() + b"\n")
+    def _send_bytes(self, c: Client, data: bytes, *, close: bool = False) -> bool:
+        c.out.extend(data)
         if close:
             c.state = "closing"
             c.close_deadline = self.mono_clock() + WRITE_TIMEOUT
             self.closing_clients[c.cid] = c
         return self._flush(c)
+
+    def send(self, c: Client, msg: dict[str, Any], *, close: bool = False) -> bool:
+        return self._send_bytes(c, json.dumps(msg).encode() + b"\n", close=close)
 
     def _unit_active(self, unit: str) -> bool:
         return (
@@ -215,11 +256,23 @@ class Daemon:
             if now >= deadline:
                 del self.dying[unit]
 
+    def reap_init(self) -> None:
+        now = self.mono_clock()
+        for c in list(self.init_clients.values()):
+            if c.init_deadline is not None and now >= c.init_deadline:
+                self.disconnect(c, reschedule=False)
+
     def reap_closing(self) -> None:
         now = self.mono_clock()
         for c in list(self.closing_clients.values()):
             if c.close_deadline is not None and now >= c.close_deadline:
                 self.disconnect(c, reschedule=False)
+
+    def _resume_accept(self) -> None:
+        if self._accept_resume is not None and self._lsock is not None:
+            self._accept_resume = None
+            with contextlib.suppress(KeyError, ValueError):
+                self.sel.register(self._lsock, selectors.EVENT_READ)
 
     def _status_pending(self) -> tuple[int, int]:
         count = 0
@@ -236,10 +289,12 @@ class Daemon:
         c.state = "closed"
         c.out.clear()
         c.buf = b""
+        self.init_clients.pop(c.cid, None)
         self.closing_clients.pop(c.cid, None)
         with contextlib.suppress(KeyError, ValueError):
             self.sel.unregister(c.sock)
         c.sock.close()
+        self._resume_accept()
         if c in self.queue:
             self.queue.remove(c)
         if self.running.pop(c.cid, None):
@@ -250,6 +305,8 @@ class Daemon:
             self.schedule()
 
     def on_line(self, c: Client, line: bytes) -> None:
+        self.init_clients.pop(c.cid, None)
+        c.init_deadline = None
         try:
             msg = json.loads(line)
             op, mem, unit = msg.get("op"), msg.get("mem"), str(msg.get("unit"))
@@ -265,27 +322,20 @@ class Daemon:
             reply["now"] = now
             reply["running"] = [r.info(now, now_mono) for r in self.running.values()]
             reply["queued"] = [q.info(now, now_mono) for q in self.queue]
-            c.status_reply = True
-            if not self.send(c, reply, close=True):
+            payload = json.dumps(reply).encode() + b"\n"
+            if pending_bytes + len(payload) > MAX_STATUS_BYTES:
                 return self.disconnect(c, reschedule=False)
-            if c.state != "closed":
-                count, total_bytes = self._status_pending()
-                if count > MAX_STATUS_PENDING or total_bytes > MAX_STATUS_BYTES:
-                    self.disconnect(c, reschedule=False)
+            c.status_reply = True
+            if not self._send_bytes(c, payload, close=True):
+                self.disconnect(c, reschedule=False)
             return
         if op != "claim" or type(mem) is not int or mem < MIN_CLAIM:
             return self.disconnect(c, reschedule=False)
         if Scope.parse(unit, self.slice_dir) is None or self._unit_active(unit):
             return self.disconnect(c, reschedule=False)
-        if mem > (b := self.budget()).max_claim:
-            refused = {
-                "event": "refused",
-                "max_claim": b.max_claim,
-                "reserve": b.reserve,
-            }
-            if not self.send(c, refused, close=True):
-                self.disconnect(c, reschedule=False)
-            return
+        b = self.budget()
+        if mem > max(0, b.mem_total - b.reserve):
+            return self._refuse(c, b)
         c.claim, c.unit, c.name = mem, unit, str(msg.get("name") or "")
         c.queued_mono = self.mono_clock()
         c.state = "queued"
@@ -309,12 +359,29 @@ class Daemon:
             self.on_line(c, c.buf.split(b"\n")[0])
 
     def loop(self, lsock: socket.socket) -> None:
+        self._lsock = lsock
         self.sel.register(lsock, selectors.EVENT_READ)
         while True:
+            now = self.mono_clock()
+            if self._accept_resume is not None and now >= self._accept_resume:
+                self._resume_accept()
             timeout = 0.05 if self.dying else 1.0
+            if self._accept_resume is not None:
+                timeout = min(timeout, max(0.01, self._accept_resume - now))
             if self.queue and self.queue[0].unfit_since is not None:
-                remaining = self.queue[0].unfit_since + REFUSE_GRACE - self.mono_clock()
+                remaining = self.queue[0].unfit_since + REFUSE_GRACE - now
                 timeout = min(timeout, max(0.01, remaining))
+            if self.init_clients:
+                soonest = min(
+                    (
+                        c.init_deadline
+                        for c in self.init_clients.values()
+                        if c.init_deadline is not None
+                    ),
+                    default=None,
+                )
+                if soonest is not None:
+                    timeout = min(timeout, max(0.01, soonest - now))
             for key, mask in self.sel.select(timeout):
                 if key.data:
                     c = key.data
@@ -328,6 +395,8 @@ class Daemon:
                         self.read(c)
                 else:
                     self.accept(lsock)
+            if self.init_clients:
+                self.reap_init()
             if self.dying:
                 self.reap_dying()
             if self.closing_clients:
@@ -337,43 +406,70 @@ class Daemon:
     def accept(self, lsock: socket.socket) -> None:
         try:
             conn = lsock.accept()[0]
-        except OSError:
+        except OSError as e:
+            if e.errno in (errno.EMFILE, errno.ENFILE):
+                with contextlib.suppress(KeyError, ValueError):
+                    self.sel.unregister(lsock)
+                self._accept_resume = self.mono_clock() + ACCEPT_BACKOFF
             return
         try:
             if peer_uid(conn) == UID:
                 conn.setblocking(False)
-                c = Client(next(self.ids), conn)
+                c = Client(
+                    next(self.ids),
+                    conn,
+                    init_deadline=self.mono_clock() + INIT_TIMEOUT,
+                )
                 self.sel.register(conn, selectors.EVENT_READ, c)
+                self.init_clients[c.cid] = c
                 return
         except OSError:
             pass
         conn.close()
 
 
-def bind(path: str) -> socket.socket:
-    if os.path.lexists(path):
-        if not stat.S_ISSOCK(os.lstat(path).st_mode):
-            fail(1, f"{path} exists and is not a socket")
-        with socket.socket(socket.AF_UNIX) as probe:
-            probe.settimeout(1)
-            try:
-                probe.connect(path)
-            except ConnectionRefusedError:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(path)
-            except OSError as e:
-                fail(1, f"cannot probe {path}: {e}")
-            else:
-                fail(1, f"already running on {path}")
-    lsock = socket.socket(socket.AF_UNIX)
-    old_umask = os.umask(0o077)
+def _raise_nofile() -> None:
+    with contextlib.suppress(OSError, ValueError):
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target = MAX_NOFILE if hard == resource.RLIM_INFINITY else min(hard, MAX_NOFILE)
+        if target > soft:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+
+
+def bind(path: str) -> BoundSocket:
+    lock_path = f"{path}.lock"
     try:
-        lsock.bind(path)
-    finally:
-        os.umask(old_umask)
-    lsock.listen(64)
-    lsock.setblocking(False)
-    return lsock
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    except OSError as e:
+        fail(1, f"cannot open lock {lock_path}: {e}")
+    lsock: socket.socket | None = None
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fail(1, f"already running on {path}")
+        except OSError as e:
+            fail(1, f"cannot lock {lock_path}: {e}")
+        if os.path.lexists(path):
+            if not stat.S_ISSOCK(os.lstat(path).st_mode):
+                fail(1, f"{path} exists and is not a socket")
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+        lsock = socket.socket(socket.AF_UNIX)
+        old_umask = os.umask(0o077)
+        try:
+            lsock.bind(path)
+        finally:
+            os.umask(old_umask)
+        lsock.listen(64)
+        lsock.setblocking(False)
+        return BoundSocket(lsock, lock_fd, path)
+    except BaseException:
+        if lsock is not None:
+            lsock.close()
+        with contextlib.suppress(OSError):
+            os.close(lock_fd)
+        raise
 
 
 def main(argv: Sequence[str]) -> int:
@@ -387,19 +483,16 @@ def main(argv: Sequence[str]) -> int:
         parse_reserve(a.reserve, mem_limits()[0])
     except ValueError as e:
         fail(2, e)
-    lsock = bind(path)
-    bound_ino = os.lstat(path).st_ino
+    _raise_nofile()
+    bound = bind(path)
     print(f"memgated listening on {path}", flush=True)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
-        Daemon(a.reserve).loop(lsock)
+        Daemon(a.reserve).loop(bound.sock)
     except KeyboardInterrupt:
         pass
     finally:
-        lsock.close()
-        with contextlib.suppress(OSError):
-            if os.lstat(path).st_ino == bound_ino:
-                os.unlink(path)
+        bound.close(unlink=True)
     return 0
 
 

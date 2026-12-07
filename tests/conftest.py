@@ -89,6 +89,8 @@ def _clear_memrun_job(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def start_daemon(tmp_path: Path) -> Callable[..., tuple[memgated.Daemon, str]]:
+    bounds: list[memgated.BoundSocket] = []
+
     def _start(
         *,
         reserve: str = "100M",
@@ -105,8 +107,9 @@ def start_daemon(tmp_path: Path) -> Callable[..., tuple[memgated.Daemon, str]]:
             mono_clock=mono_clock,
         )
         path = str(tmp_path / sock_name)
-        lsock = memgated.bind(path)
-        threading.Thread(target=d.loop, args=(lsock,), daemon=True).start()
+        bound = memgated.bind(path)
+        bounds.append(bound)
+        threading.Thread(target=d.loop, args=(bound.sock,), daemon=True).start()
         return d, path
 
     return _start

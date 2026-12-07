@@ -220,6 +220,9 @@ def test_slow_status_readers_bounded_by_aggregate_limit(tmp_path: Path) -> None:
         assert buffered <= 8 * M
         assert len(closed) > 0
         assert len(pending) > 0
+        for c, cli in status_clients:
+            if c.state == "closed":
+                assert cli.recv(4096) == b""
 
         first_c, first_cli = pending[0]
         chunks: list[bytes] = []

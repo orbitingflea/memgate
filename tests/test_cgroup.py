@@ -59,6 +59,23 @@ def test_scope_oom_killed_does_not_fall_through_from_job(tmp_path: Path) -> None
     assert scope.oom_killed()
 
 
+def test_scope_non_reclaimable_job_only(tmp_path: Path) -> None:
+    u = unit(13)
+    scope = _cgroup.Scope.parse(u, str(tmp_path))
+    assert scope is not None
+    scope_dir = tmp_path / u
+    job_dir = scope_dir / "job"
+    job_dir.mkdir(parents=True)
+    (scope_dir / "memory.stat").write_text(f"anon {208 * M}\nfile {9 * M}\n")
+    (job_dir / "memory.stat").write_text(f"anon {200 * M}\nfile {5 * M}\n")
+
+    assert scope.non_reclaimable() == 208 * M
+    assert scope.non_reclaimable(job_only=True) == 200 * M
+
+    (job_dir / "memory.stat").unlink()
+    assert scope.non_reclaimable(job_only=True) == 208 * M
+
+
 def test_scope_kill_requires_existing_control_file(tmp_path: Path) -> None:
     u = unit(11)
     scope_dir = tmp_path / u

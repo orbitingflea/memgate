@@ -71,10 +71,14 @@ def mem_limits(cg: str = "/sys/fs/cgroup") -> tuple[int, int]:
     try:
         with open(f"{cg}/memory.max") as f:
             cap = int(f.read())
-        used = read_non_reclaimable(cg)
     except (OSError, ValueError):
         return total, avail
-    return min(total, cap), min(avail, max(0, cap - used))
+    cap_total = min(total, max(0, cap))
+    try:
+        used = read_non_reclaimable(cg)
+    except (OSError, ValueError):
+        return cap_total, 0
+    return cap_total, min(avail, max(0, cap - used))
 
 
 def peer_uid(sock: socket.socket) -> int:

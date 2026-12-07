@@ -50,13 +50,12 @@ class Client:
     sock: socket.socket
     buf: bytes = b""
     out: bytearray = dataclasses.field(default_factory=bytearray)
-    closing: bool = False
     status_reply: bool = False
     close_deadline: float | None = None
     claim: int = 0
     name: str = ""
     unit: str = ""
-    state: Literal["init", "queued", "running", "closed"] = "init"
+    state: Literal["init", "queued", "running", "closing", "closed"] = "init"
     queued_mono: float | None = None
     started_mono: float | None = None
     unfit_since: float | None = None
@@ -136,7 +135,7 @@ class Daemon:
     def _set_events(self, c: Client) -> None:
         if c.state == "closed":
             return
-        events = selectors.EVENT_WRITE if c.closing else selectors.EVENT_READ
+        events = selectors.EVENT_WRITE if c.state == "closing" else selectors.EVENT_READ
         if c.out:
             events |= selectors.EVENT_WRITE
         self.sel.modify(c.sock, events, c)
@@ -152,9 +151,9 @@ class Daemon:
             if sent == 0:
                 return False
             del c.out[:sent]
-            if c.closing:
-                c.close_deadline = time.monotonic() + WRITE_TIMEOUT
-        if c.closing and not c.out:
+            if c.state == "closing":
+                c.close_deadline = self.mono_clock() + WRITE_TIMEOUT
+        if c.state == "closing" and not c.out:
             self.disconnect(c, reschedule=False)
             return True
         self._set_events(c)
@@ -196,8 +195,8 @@ class Daemon:
     def send(self, c: Client, msg: dict[str, Any], *, close: bool = False) -> bool:
         c.out.extend(json.dumps(msg).encode() + b"\n")
         if close:
-            c.closing = True
-            c.close_deadline = time.monotonic() + WRITE_TIMEOUT
+            c.state = "closing"
+            c.close_deadline = self.mono_clock() + WRITE_TIMEOUT
             self.closing_clients[c.cid] = c
         return self._flush(c)
 
@@ -209,7 +208,7 @@ class Daemon:
         )
 
     def reap_dying(self) -> None:
-        now = time.monotonic()
+        now = self.mono_clock()
         for unit, deadline in list(self.dying.items()):
             if scope := Scope.parse(unit, self.slice_dir):
                 scope.kill()
@@ -217,7 +216,7 @@ class Daemon:
                 del self.dying[unit]
 
     def reap_closing(self) -> None:
-        now = time.monotonic()
+        now = self.mono_clock()
         for c in list(self.closing_clients.values()):
             if c.close_deadline is not None and now >= c.close_deadline:
                 self.disconnect(c, reschedule=False)
@@ -246,7 +245,7 @@ class Daemon:
         if self.running.pop(c.cid, None):
             if scope := Scope.parse(c.unit, self.slice_dir):
                 scope.kill()
-            self.dying[c.unit] = time.monotonic() + KILL_WINDOW
+            self.dying[c.unit] = self.mono_clock() + KILL_WINDOW
         if reschedule:
             self.schedule()
 
@@ -293,7 +292,7 @@ class Daemon:
         self.queue.append(c)
         self.schedule()
         queued = {"event": "queued", "position": len(self.queue)}
-        if c.state == "queued" and not c.closing and not self.send(c, queued):
+        if c.state == "queued" and not self.send(c, queued):
             self.disconnect(c)
 
     def read(self, c: Client) -> None:
@@ -320,12 +319,11 @@ class Daemon:
                 if key.data:
                     c = key.data
                     if mask & selectors.EVENT_WRITE and not self._flush(c):
-                        self.disconnect(c, reschedule=not c.closing)
+                        self.disconnect(c, reschedule=c.state != "closing")
                         continue
-                    if (
-                        mask & selectors.EVENT_READ
-                        and c.state != "closed"
-                        and not c.closing
+                    if mask & selectors.EVENT_READ and c.state not in (
+                        "closing",
+                        "closed",
                     ):
                         self.read(c)
                 else:

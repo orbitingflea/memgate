@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from memgate import _cgroup, memgated, memrun
+from memgate import _cgroup, _daemon, memrun
 
 M = 1 << 20
 
@@ -175,7 +175,7 @@ def test_pass_fd_validation_and_forwarding(
 
 
 def test_run_rejects_daemon_socket_fd_collision(
-    daemon: tuple[memgated.Daemon, str],
+    daemon: tuple[_daemon.Daemon, str],
 ) -> None:
     _, path = daemon
     probe = socket.socket(socket.AF_UNIX)

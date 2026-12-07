@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from memgate import common, memgated
+from memgate import _daemon, common, memgated
 
 M = 1 << 20
 SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
@@ -88,7 +88,7 @@ def _clear_memrun_job(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def start_daemon(tmp_path: Path) -> Callable[..., tuple[memgated.Daemon, str]]:
+def start_daemon(tmp_path: Path) -> Callable[..., tuple[_daemon.Daemon, str]]:
     bounds: list[memgated.BoundSocket] = []
 
     def _start(
@@ -98,8 +98,8 @@ def start_daemon(tmp_path: Path) -> Callable[..., tuple[memgated.Daemon, str]]:
         clock: Callable[[], float] = time.time,
         mono_clock: Callable[[], float] | None = None,
         sock_name: str = "s",
-    ) -> tuple[memgated.Daemon, str]:
-        d = memgated.Daemon(
+    ) -> tuple[_daemon.Daemon, str]:
+        d = _daemon.Daemon(
             reserve,
             str(tmp_path),
             limits or (lambda: (1000 * M, 1000 * M)),
@@ -117,8 +117,8 @@ def start_daemon(tmp_path: Path) -> Callable[..., tuple[memgated.Daemon, str]]:
 
 @pytest.fixture
 def daemon(
-    start_daemon: Callable[..., tuple[memgated.Daemon, str]],
-) -> tuple[memgated.Daemon, str]:
+    start_daemon: Callable[..., tuple[_daemon.Daemon, str]],
+) -> tuple[_daemon.Daemon, str]:
     return start_daemon()
 
 

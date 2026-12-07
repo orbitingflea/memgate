@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import selectors
 import socket
 import subprocess
 import threading
@@ -8,7 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from memgate import memgated
+from memgate import _admission, _daemon
 
 M = 1 << 20
 
@@ -18,7 +19,7 @@ def unit(n: int) -> str:
 
 
 def test_status_lifecycle_timestamps(
-    start_daemon: Callable[..., tuple[memgated.Daemon, str]],
+    start_daemon: Callable[..., tuple[_daemon.Daemon, str]],
     send: Callable[[str, Any], tuple[socket.socket, Any]],
     run_cli: Callable[..., subprocess.CompletedProcess[str]],
 ) -> None:
@@ -105,7 +106,7 @@ def test_status_lifecycle_timestamps(
 
 
 def test_status_timestamps_resist_backward_wall_clock_jump(
-    start_daemon: Callable[..., tuple[memgated.Daemon, str]],
+    start_daemon: Callable[..., tuple[_daemon.Daemon, str]],
     send: Callable[[str, Any], tuple[socket.socket, Any]],
 ) -> None:
     wall = [2000.0]
@@ -143,7 +144,7 @@ def test_status_timestamps_resist_backward_wall_clock_jump(
 
 
 def test_large_status_reply_is_not_truncated(
-    start_daemon: Callable[..., tuple[memgated.Daemon, str]],
+    start_daemon: Callable[..., tuple[_daemon.Daemon, str]],
     send: Callable[[str, Any], tuple[socket.socket, Any]],
     run_cli: Callable[..., subprocess.CompletedProcess[str]],
 ) -> None:
@@ -183,7 +184,7 @@ def test_large_status_reply_is_not_truncated(
 
 
 def test_slow_status_readers_bounded_by_aggregate_limit(tmp_path: Path) -> None:
-    d = memgated.Daemon("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
+    d = _daemon.Daemon("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
     dummy_socks: list[socket.socket] = []
     peers: list[socket.socket] = []
     try:
@@ -191,7 +192,7 @@ def test_slow_status_readers_bounded_by_aggregate_limit(tmp_path: Path) -> None:
             s = socket.socket(socket.AF_UNIX)
             dummy_socks.append(s)
             d.queue.append(
-                memgated.Client(
+                _admission.Client(
                     i,
                     s,
                     claim=200 * M,
@@ -201,15 +202,15 @@ def test_slow_status_readers_bounded_by_aggregate_limit(tmp_path: Path) -> None:
                 )
             )
 
-        status_clients: list[tuple[memgated.Client, socket.socket]] = []
+        status_clients: list[tuple[_admission.Client, socket.socket]] = []
         for cid in range(1000, 1045):
             srv, cli = socket.socketpair(socket.AF_UNIX)
             srv.setblocking(False)
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
             cli.settimeout(2.0)
             peers.append(cli)
-            c = memgated.Client(cid, srv)
-            d.sel.register(srv, memgated.selectors.EVENT_READ, c)
+            c = _admission.Client(cid, srv)
+            d.sel.register(srv, selectors.EVENT_READ, c)
             d.on_line(c, b'{"op": "status"}')
             status_clients.append((c, cli))
 
@@ -246,8 +247,8 @@ def test_slow_status_readers_bounded_by_aggregate_limit(tmp_path: Path) -> None:
         peers.append(ref_cli)
         ref_srv.setblocking(False)
         ref_cli.settimeout(1.0)
-        ref_c = memgated.Client(9999, ref_srv)
-        d.sel.register(ref_srv, memgated.selectors.EVENT_READ, ref_c)
+        ref_c = _admission.Client(9999, ref_srv)
+        d.sel.register(ref_srv, selectors.EVENT_READ, ref_c)
         ref_line = json.dumps(
             {"op": "claim", "mem": 950 * M, "unit": unit(999)}
         ).encode()

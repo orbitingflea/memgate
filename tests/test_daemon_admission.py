@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from memgate import memgated
+from memgate import _daemon, memgated
 
 M = 1 << 20
 
@@ -38,7 +38,7 @@ def test_bind_refuses_live_and_replaces_stale(tmp_path: Path) -> None:
 
 
 def test_bad_claims_are_dropped(
-    daemon: tuple[memgated.Daemon, str],
+    daemon: tuple[_daemon.Daemon, str],
     send: Callable[[str, Any], tuple[socket.socket, Any]],
 ) -> None:
     d, path = daemon
@@ -61,7 +61,7 @@ def test_bad_claims_are_dropped(
 
 
 def test_duplicate_active_unit_is_rejected(
-    daemon: tuple[memgated.Daemon, str],
+    daemon: tuple[_daemon.Daemon, str],
     send: Callable[[str, Any], tuple[socket.socket, Any]],
     claim: Callable[[str, int, int], tuple[socket.socket, Any, Any]],
 ) -> None:
@@ -77,7 +77,7 @@ def test_duplicate_active_unit_is_rejected(
 
 
 def test_fifo_admission_and_kill_on_disconnect(
-    daemon: tuple[memgated.Daemon, str],
+    daemon: tuple[_daemon.Daemon, str],
     tmp_path: Path,
     send: Callable[[str, Any], tuple[socket.socket, Any]],
     claim: Callable[[str, int, int], tuple[socket.socket, Any, Any]],
@@ -106,7 +106,7 @@ def test_fifo_admission_and_kill_on_disconnect(
 
 
 def test_generic_scope_unit_is_accounted_and_killed(
-    daemon: tuple[memgated.Daemon, str],
+    daemon: tuple[_daemon.Daemon, str],
     tmp_path: Path,
     send: Callable[[str, Any], tuple[socket.socket, Any]],
     write_stat: Callable[[Path, int], None],
@@ -136,7 +136,7 @@ def test_generic_scope_unit_is_accounted_and_killed(
 
 
 def test_late_scope_is_killed_after_disconnect(
-    daemon: tuple[memgated.Daemon, str],
+    daemon: tuple[_daemon.Daemon, str],
     tmp_path: Path,
     claim: Callable[[str, int, int], tuple[socket.socket, Any, Any]],
     wait_until: Callable[..., None],
@@ -200,9 +200,9 @@ def test_bind_uses_flock_to_prevent_shutdown_and_startup_races(
 
 def test_idle_init_client_is_reaped_after_timeout(
     monkeypatch: pytest.MonkeyPatch,
-    start_daemon: Callable[..., tuple[memgated.Daemon, str]],
+    start_daemon: Callable[..., tuple[_daemon.Daemon, str]],
 ) -> None:
-    monkeypatch.setattr(memgated, "INIT_TIMEOUT", 0.05)
+    monkeypatch.setattr(_daemon, "INIT_TIMEOUT", 0.05)
     _, path = start_daemon(sock_name="init-timeout.sock")
     with socket.socket(socket.AF_UNIX) as s:
         s.settimeout(1.0)
@@ -213,7 +213,7 @@ def test_idle_init_client_is_reaped_after_timeout(
 def test_emfile_on_accept_pauses_listener_without_spinning(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(memgated, "ACCEPT_BACKOFF", 0.05)
+    monkeypatch.setattr(_daemon, "ACCEPT_BACKOFF", 0.05)
     path = str(tmp_path / "emfile.sock")
     raw = socket.socket(socket.AF_UNIX)
     raw.bind(path)
@@ -232,7 +232,7 @@ def test_emfile_on_accept_pauses_listener_without_spinning(
                 raise OSError(errno.EMFILE, "Too many open files")
             return raw.accept()
 
-    d = memgated.Daemon("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
+    d = _daemon.Daemon("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
     proxy: Any = _EmfileSocket()
     threading.Thread(target=d.loop, args=(proxy,), daemon=True).start()
 

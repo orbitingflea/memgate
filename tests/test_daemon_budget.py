@@ -210,3 +210,129 @@ def test_transient_low_mem_available_does_not_refuse_queued_head(
     finally:
         d.disconnect(c5, reschedule=False)
         cli5.close()
+
+
+def test_budget_excludes_keep_usage_from_unused_claims_but_not_max_claim(
+    tmp_path: Path, write_stat: Callable[[Path, int], None]
+) -> None:
+    d = memgated.Daemon("100M", str(tmp_path), lambda: (1000 * M, 300 * M))
+    u = unit(60)
+    write_stat(tmp_path / u, 208 * M)
+    write_stat(tmp_path / u / "job", 200 * M)
+    with socket.socket(socket.AF_UNIX) as sock:
+        d.running[1] = memgated.Client(1, sock, claim=500 * M, unit=u)
+        b = d.budget()
+        assert b.unused_claims == 300 * M
+        assert b.max_claim == 408 * M
+
+
+def test_enqueue_honors_refuse_grace_on_transient_dip(tmp_path: Path) -> None:
+    avail = [500 * M]
+    mono = [100.0]
+    d = memgated.Daemon(
+        "100M",
+        str(tmp_path),
+        lambda: (1000 * M, avail[0]),
+        mono_clock=lambda: mono[0],
+    )
+
+    srv1, cli1 = socket.socketpair(socket.AF_UNIX)
+    srv2, cli2 = socket.socketpair(socket.AF_UNIX)
+    try:
+        for s in (srv1, srv2):
+            s.setblocking(False)
+        for s in (cli1, cli2):
+            s.settimeout(1.0)
+
+        c1 = memgated.Client(1, srv1)
+        d.sel.register(srv1, memgated.selectors.EVENT_READ, c1)
+        d.on_line(
+            c1,
+            json.dumps({"op": "claim", "mem": 500 * M, "unit": unit(61)}).encode(),
+        )
+        assert json.loads(cli1.recv(4096).decode()) == {
+            "event": "queued",
+            "position": 1,
+        }
+        assert c1.state == "queued"
+
+        mono[0] = 101.0
+        avail[0] = 700 * M
+        d.schedule()
+        assert json.loads(cli1.recv(4096).decode()) == {"event": "admitted"}
+        assert c1.state == "running"
+        d.disconnect(c1, reschedule=False)
+        d.dying.clear()
+
+        avail[0] = 500 * M
+        mono[0] = 200.0
+        c2 = memgated.Client(2, srv2)
+        d.sel.register(srv2, memgated.selectors.EVENT_READ, c2)
+        d.on_line(
+            c2,
+            json.dumps({"op": "claim", "mem": 500 * M, "unit": unit(62)}).encode(),
+        )
+        assert json.loads(cli2.recv(4096).decode()) == {
+            "event": "queued",
+            "position": 1,
+        }
+        mono[0] = 204.0
+        d.schedule()
+        assert c2.state == "queued"
+        mono[0] = 206.0
+        d.schedule()
+        assert json.loads(cli2.recv(4096).decode())["event"] == "refused"
+    finally:
+        d.disconnect(c1, reschedule=False)
+        if "c2" in locals():
+            d.disconnect(c2, reschedule=False)
+        cli1.close()
+        cli2.close()
+
+
+def test_schedule_refuses_impossible_head_while_other_job_running(
+    tmp_path: Path, write_stat: Callable[[Path, int], None]
+) -> None:
+    mono = [100.0]
+    d = memgated.Daemon(
+        "100M",
+        str(tmp_path),
+        lambda: (1000 * M, 400 * M),
+        mono_clock=lambda: mono[0],
+    )
+    run_srv, run_cli = socket.socketpair(socket.AF_UNIX)
+    srv1, cli1 = socket.socketpair(socket.AF_UNIX)
+    srv2, cli2 = socket.socketpair(socket.AF_UNIX)
+    try:
+        for s in (run_srv, srv1, srv2):
+            s.setblocking(False)
+        for s in (cli1, cli2):
+            s.settimeout(1.0)
+        write_stat(tmp_path / unit(63), 100 * M)
+        running = memgated.Client(
+            1, run_srv, claim=200 * M, unit=unit(63), state="running"
+        )
+        d.running[1] = running
+        c1 = memgated.Client(2, srv1, claim=500 * M, unit=unit(64), state="queued")
+        c2 = memgated.Client(3, srv2, claim=100 * M, unit=unit(65), state="queued")
+        d.sel.register(srv1, memgated.selectors.EVENT_READ, c1)
+        d.sel.register(srv2, memgated.selectors.EVENT_READ, c2)
+        d.queue.extend([c1, c2])
+
+        d.schedule()
+        assert d.queue == [c1, c2]
+        assert c1.state == "queued"
+
+        mono[0] = 106.0
+        d.schedule()
+        assert json.loads(cli1.recv(4096).decode())["event"] == "refused"
+        assert json.loads(cli2.recv(4096).decode()) == {"event": "admitted"}
+        assert c2.state == "running"
+        assert 1 in d.running
+    finally:
+        d.disconnect(c1, reschedule=False)
+        d.disconnect(c2, reschedule=False)
+        run_srv.close()
+        run_cli.close()
+        cli1.close()
+        cli2.close()

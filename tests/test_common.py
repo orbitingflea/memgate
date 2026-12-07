@@ -36,8 +36,10 @@ def test_mem_limits_cgroup_cap(
     assert common.mem_limits(str(tmp_path))[0] == total
 
 
-def test_mem_limits_handles_missing_memory_stat(tmp_path: Path) -> None:
-    total, _ = common.mem_limits(str(tmp_path))
+def test_mem_limits_preserves_cap_when_memory_stat_unreadable(
+    tmp_path: Path,
+) -> None:
     (tmp_path / "memory.max").write_text("1024\n")
-    cap_total, cap_avail = common.mem_limits(str(tmp_path))
-    assert cap_total == total and cap_avail > 1024
+    assert common.mem_limits(str(tmp_path)) == (1024, 0)
+    (tmp_path / "memory.stat").write_text("anon not-a-number\n")
+    assert common.mem_limits(str(tmp_path)) == (1024, 0)

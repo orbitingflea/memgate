@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from memgate import _admission, _daemon
+from memgate import memgated
 
 M = 1 << 20
 
@@ -22,16 +22,16 @@ def unit(n: int) -> str:
 def test_usage_reduces_unused_claims(
     tmp_path: Path, write_stat: Callable[[Path, int], None]
 ) -> None:
-    d = _daemon.Daemon("100M", str(tmp_path), lambda: (1000 * M, 300 * M))
+    d = memgated.Daemon("100M", str(tmp_path), lambda: (1000 * M, 300 * M))
     with socket.socket(socket.AF_UNIX) as sock:
-        d.running[1] = _admission.Client(1, sock, claim=500 * M, unit=unit(1))
+        d.running[1] = memgated.Client(1, sock, claim=500 * M, unit=unit(1))
         write_stat(tmp_path / unit(1), 200 * M)
         b = d.budget()
         assert (b.unused_claims, b.max_claim) == (300 * M, 400 * M)
 
 
 def test_reserve_above_shrunk_total_admits_nothing(tmp_path: Path) -> None:
-    d = _daemon.Daemon("500M", str(tmp_path), lambda: (400 * M, 400 * M))
+    d = memgated.Daemon("500M", str(tmp_path), lambda: (400 * M, 400 * M))
     b = d.budget()
     assert (b.reserve, b.max_claim) == (400 * M, 0)
 
@@ -39,7 +39,7 @@ def test_reserve_above_shrunk_total_admits_nothing(tmp_path: Path) -> None:
 def test_dying_unit_usage_preserves_max_claim_and_queue(
     tmp_path: Path, write_stat: Callable[[Path, int], None]
 ) -> None:
-    d = _daemon.Daemon("100M", str(tmp_path), lambda: (1000 * M, 400 * M))
+    d = memgated.Daemon("100M", str(tmp_path), lambda: (1000 * M, 400 * M))
     write_stat(tmp_path / unit(1), 400 * M)
     d.dying[unit(1)] = time.monotonic() + 2.0
     b = d.budget()
@@ -47,7 +47,7 @@ def test_dying_unit_usage_preserves_max_claim_and_queue(
     s_a, s_b = socket.socketpair(socket.AF_UNIX)
     try:
         s_a.setblocking(False)
-        c = _admission.Client(1, s_a, claim=500 * M, unit=unit(2), state="queued")
+        c = memgated.Client(1, s_a, claim=500 * M, unit=unit(2), state="queued")
         d.sel.register(s_a, selectors.EVENT_READ, c)
         d.queue.append(c)
         d.schedule()
@@ -66,9 +66,9 @@ def test_budget_prevents_mixed_sample_double_credit(
         write_stat(tmp_path / u, 400 * M)
         return (1000 * M, 600 * M)
 
-    d = _daemon.Daemon("100M", str(tmp_path), fake_limits)
+    d = memgated.Daemon("100M", str(tmp_path), fake_limits)
     with socket.socket(socket.AF_UNIX) as sock:
-        d.running[1] = _admission.Client(1, sock, claim=600 * M, unit=u)
+        d.running[1] = memgated.Client(1, sock, claim=600 * M, unit=u)
         b = d.budget()
         assert b.unused_claims == 600 * M
         assert b.max_claim == 900 * M
@@ -84,7 +84,7 @@ def test_budget_brackets_dying_unit_usage_across_limits(
         (tmp_path / u_dying / "memory.stat").unlink(missing_ok=True)
         return (1000 * M, 400 * M)
 
-    d = _daemon.Daemon("100M", str(tmp_path), fake_limits)
+    d = memgated.Daemon("100M", str(tmp_path), fake_limits)
     d.dying[u_dying] = time.monotonic() + 2.0
     b = d.budget()
     assert b.max_claim == 700 * M
@@ -94,7 +94,7 @@ def test_budget_brackets_dying_unit_usage_across_limits(
     try:
         srv.setblocking(False)
         cli.settimeout(1.0)
-        c = _admission.Client(1, srv)
+        c = memgated.Client(1, srv)
         d.sel.register(srv, selectors.EVENT_READ, c)
         line = json.dumps({"op": "claim", "mem": 500 * M, "unit": unit(51)}).encode()
         d.on_line(c, line)
@@ -107,11 +107,11 @@ def test_budget_brackets_dying_unit_usage_across_limits(
 
 def test_shrinking_mem_available_refuses_impossible_head(
     monkeypatch: pytest.MonkeyPatch,
-    start_daemon: Callable[..., tuple[_daemon.Daemon, str]],
+    start_daemon: Callable[..., tuple[memgated.Daemon, str]],
     claim: Callable[[str, int, int], tuple[socket.socket, Any, Any]],
 ) -> None:
-    monkeypatch.setattr(_daemon, "KILL_WINDOW", 0.05)
-    monkeypatch.setattr(_daemon, "REFUSE_GRACE", 0.05)
+    monkeypatch.setattr(memgated, "KILL_WINDOW", 0.05)
+    monkeypatch.setattr(memgated, "REFUSE_GRACE", 0.05)
     avail = [1000 * M]
     _, path = start_daemon(limits=lambda: (1000 * M, avail[0]), sock_name="shrink.sock")
 
@@ -139,20 +139,18 @@ def test_transient_low_mem_available_does_not_refuse_queued_head(
     avail = [1000 * M]
     total = [1000 * M]
     mono = [100.0]
-    d = _daemon.Daemon(
+    d = memgated.Daemon(
         "100M",
         str(tmp_path),
         lambda: (total[0], avail[0]),
         mono_clock=lambda: mono[0],
     )
 
-    def add_client(
-        cid: int, mem: int, u: str
-    ) -> tuple[_admission.Client, socket.socket]:
+    def add_client(cid: int, mem: int, u: str) -> tuple[memgated.Client, socket.socket]:
         srv, cli = socket.socketpair(socket.AF_UNIX)
         srv.setblocking(False)
         cli.settimeout(1.0)
-        c = _admission.Client(cid, srv, claim=mem, unit=u, state="queued")
+        c = memgated.Client(cid, srv, claim=mem, unit=u, state="queued")
         d.sel.register(srv, selectors.EVENT_READ, c)
         d.queue.append(c)
         return c, cli
@@ -218,12 +216,12 @@ def test_transient_low_mem_available_does_not_refuse_queued_head(
 def test_budget_excludes_keep_usage_from_unused_claims_but_not_max_claim(
     tmp_path: Path, write_stat: Callable[[Path, int], None]
 ) -> None:
-    d = _daemon.Daemon("100M", str(tmp_path), lambda: (1000 * M, 300 * M))
+    d = memgated.Daemon("100M", str(tmp_path), lambda: (1000 * M, 300 * M))
     u = unit(60)
     write_stat(tmp_path / u, 208 * M)
     write_stat(tmp_path / u / "job", 200 * M)
     with socket.socket(socket.AF_UNIX) as sock:
-        d.running[1] = _admission.Client(1, sock, claim=500 * M, unit=u)
+        d.running[1] = memgated.Client(1, sock, claim=500 * M, unit=u)
         b = d.budget()
         assert b.unused_claims == 300 * M
         assert b.max_claim == 408 * M
@@ -232,7 +230,7 @@ def test_budget_excludes_keep_usage_from_unused_claims_but_not_max_claim(
 def test_enqueue_honors_refuse_grace_on_transient_dip(tmp_path: Path) -> None:
     avail = [500 * M]
     mono = [100.0]
-    d = _daemon.Daemon(
+    d = memgated.Daemon(
         "100M",
         str(tmp_path),
         lambda: (1000 * M, avail[0]),
@@ -247,7 +245,7 @@ def test_enqueue_honors_refuse_grace_on_transient_dip(tmp_path: Path) -> None:
         for s in (cli1, cli2):
             s.settimeout(1.0)
 
-        c1 = _admission.Client(1, srv1)
+        c1 = memgated.Client(1, srv1)
         d.sel.register(srv1, selectors.EVENT_READ, c1)
         d.on_line(
             c1,
@@ -269,7 +267,7 @@ def test_enqueue_honors_refuse_grace_on_transient_dip(tmp_path: Path) -> None:
 
         avail[0] = 500 * M
         mono[0] = 200.0
-        c2 = _admission.Client(2, srv2)
+        c2 = memgated.Client(2, srv2)
         d.sel.register(srv2, selectors.EVENT_READ, c2)
         d.on_line(
             c2,
@@ -297,7 +295,7 @@ def test_schedule_refuses_impossible_head_while_other_job_running(
     tmp_path: Path, write_stat: Callable[[Path, int], None]
 ) -> None:
     mono = [100.0]
-    d = _daemon.Daemon(
+    d = memgated.Daemon(
         "100M",
         str(tmp_path),
         lambda: (1000 * M, 400 * M),
@@ -312,12 +310,12 @@ def test_schedule_refuses_impossible_head_while_other_job_running(
         for s in (cli1, cli2):
             s.settimeout(1.0)
         write_stat(tmp_path / unit(63), 100 * M)
-        running = _admission.Client(
+        running = memgated.Client(
             1, run_srv, claim=200 * M, unit=unit(63), state="running"
         )
         d.running[1] = running
-        c1 = _admission.Client(2, srv1, claim=500 * M, unit=unit(64), state="queued")
-        c2 = _admission.Client(3, srv2, claim=100 * M, unit=unit(65), state="queued")
+        c1 = memgated.Client(2, srv1, claim=500 * M, unit=unit(64), state="queued")
+        c2 = memgated.Client(3, srv2, claim=100 * M, unit=unit(65), state="queued")
         d.sel.register(srv1, selectors.EVENT_READ, c1)
         d.sel.register(srv2, selectors.EVENT_READ, c2)
         d.queue.extend([c1, c2])

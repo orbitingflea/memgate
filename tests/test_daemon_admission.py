@@ -162,8 +162,6 @@ def test_bind_uses_flock_to_prevent_shutdown_and_startup_races(
     live = memgated.bind(path)
     try:
         assert Path(f"{path}.lock").exists()
-        # Closing only the listener simulates the shutdown window before unlink:
-        # the held flock must still block a replacement daemon from binding.
         live.sock.close()
         with pytest.raises(SystemExit):
             memgated.bind(path)

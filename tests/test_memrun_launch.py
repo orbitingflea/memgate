@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from memgate import _cgroup, _launch, _wait
+from memgate import _cgroup, _launch
 
 M = 1 << 20
 
@@ -49,7 +49,7 @@ def test_launch_detects_oom_and_sigint_forwarding(
 
     events = iter(
         [
-            _SignalInfo(signal.SIGINT, _wait.SI_KERNEL),
+            _SignalInfo(signal.SIGINT, _launch.SI_KERNEL),
             _SignalInfo(signal.SIGINT, 0),
         ]
     )
@@ -90,7 +90,7 @@ def test_launch_sigterm_teardown_and_stats(
     calls: list[tuple[str, ...]] = []
     proc = term_stub_proc()
 
-    monkeypatch.setattr(_wait, "TERM_GRACE", 0.01)
+    monkeypatch.setattr(_launch, "TERM_GRACE", 0.01)
     monkeypatch.setattr(signal, "sigwaitinfo", lambda _s: _SignalInfo(signal.SIGTERM))
     monkeypatch.setattr(signal, "sigtimedwait", lambda _s, _t: None)
     monkeypatch.setattr(subprocess, "Popen", signal_start_popen(lambda: proc))

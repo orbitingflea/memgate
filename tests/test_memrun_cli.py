@@ -65,6 +65,17 @@ def test_in_job_skips_stats_file(
     assert not stats.exists()
 
 
+def test_in_job_empty_argv0_fails_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(memrun, "in_job", lambda: True)
+    prev_pipe = signal.getsignal(signal.SIGPIPE)
+    try:
+        with pytest.raises(SystemExit) as exc:
+            memrun.run(None, "64M", "", True, [""])
+        assert exc.value.code == 126
+    finally:
+        signal.signal(signal.SIGPIPE, prev_pipe)
+
+
 def test_pass_fd_validation_and_forwarding(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

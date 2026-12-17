@@ -89,6 +89,7 @@ def test_guard_optional_memory_swap_max(
 
     real_open = builtins.open
     real_mkdir = os.mkdir
+    real_os_open = os.open
 
     def run_case(name: str, swap_mode: str) -> Path:
         unit = f"memrun-{name}-00000001.scope"
@@ -104,16 +105,24 @@ def test_guard_optional_memory_swap_max(
                 raise PermissionError(errno.EACCES, "Permission denied", str(path))
             return real_open(path, mode, *args, **kw)
 
+        def kernfs_os_open(path: Any, flags: int, *args: Any, **kw: Any) -> int:
+            if (
+                swap_mode == "readonly"
+                and str(path) == swap_path
+                and flags & (os.O_WRONLY | os.O_RDWR)
+            ):
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return real_os_open(path, flags, *args, **kw)
+
         def kernfs_mkdir(path: Any, *args: Any, **kw: Any) -> None:
             real_mkdir(path, *args, **kw)
             if str(path) == str(scope / "job") and swap_mode != "absent":
                 p = Path(path) / "memory.swap.max"
                 p.write_text("max\n")
-                if swap_mode == "readonly":
-                    p.chmod(0o444)
 
         monkeypatch.setattr(_guard, "open", kernfs_open, raising=False)
         monkeypatch.setattr(os, "mkdir", kernfs_mkdir)
+        monkeypatch.setattr(os, "open", kernfs_os_open)
         monkeypatch.setattr(os, "_exit", fake_exit)
         monkeypatch.setattr(os, "fork", lambda: 99999)
         monkeypatch.setattr(os, "waitpid", lambda _pid, _opts: (99999, 0))

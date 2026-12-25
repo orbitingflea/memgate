@@ -8,7 +8,14 @@
 
 1. `memgated` listens on a same-user Unix socket (`$XDG_RUNTIME_DIR/memgated.sock` by default) and queues claims in FIFO order.
 2. A claim is admitted when live `MemAvailable` minus running unspent claims stays at or above the configured reserve (15% of total memory by default). Claims larger than the machine can ever fit are refused immediately (exit 98).
-3. `memrun` holds the socket open while running the command inside a `systemd-run --user --scope` under `memgate.slice` with `MemoryMax` set to the claim, swap disabled, and `OOMPolicy=kill` (OOM returns exit 99). If the client disconnects, `memgated` writes `1` to `cgroup.kill`.
+3. `memrun` holds the socket open while running the command inside a `systemd-run --user --scope` under `memgate.slice` with swap disabled. If the client disconnects, `memgated` writes `1` to `cgroup.kill`.
+
+`memrun` has two modes. In both, the command can use at most the claimed memory, and exceeding it kills the whole job and returns exit 99.
+
+- **Plain:** the command runs directly in the scope, which has `MemoryMax` set to the claim and `OOMPolicy=kill`.
+- **`--stats-file PATH`:** the command runs in a `job` child cgroup with `memory.max` set to the claim and `memory.oom.group` enabled. A small helper in a sibling `keep` cgroup keeps the scope alive until `memrun` has read the peak, so the scope uses `OOMPolicy=continue` and a `MemoryMax` of the claim plus 8 MiB. `memrun` then writes the unit, claim, peak memory, OOM result, and exit status to `PATH` as JSON. The file is not written if the limit could not be set up. If the limit was set but the command could not be executed, the file reports exit status 126 or 127.
+
+Inside a running job, a nested `memrun` runs its command directly under the outer limit: it makes no new claim and ignores `--stats-file`.
 
 ## Install and usage
 

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import errno
 import json
 import os
 import secrets
@@ -32,8 +31,6 @@ from memgate.common import (
     warn,
 )
 
-MAX_FD = (1 << 31) - 1
-
 
 def connect(path: str) -> socket.socket:
     sock = socket.socket(socket.AF_UNIX)
@@ -49,21 +46,12 @@ def connect(path: str) -> socket.socket:
 def parse_fd(spec: str) -> int:
     try:
         fd = int(spec)
-    except ValueError as e:
-        raise argparse.ArgumentTypeError(f"invalid fd {spec!r}") from e
-    if fd < 3 or fd > MAX_FD:
-        raise argparse.ArgumentTypeError(f"fd must be between 3 and {MAX_FD}, got {fd}")
-    return fd
-
-
-def _validate_pass_fds(fds: Sequence[int]) -> None:
-    for fd in fds:
-        if fd < 3 or fd > MAX_FD:
-            fail(2, f"--pass-fd requires 3 <= fd <= {MAX_FD}, got {fd}")
-        try:
+        if fd > 2:
             os.fstat(fd)
-        except OSError:
-            fail(2, f"--pass-fd {fd} is not an open inherited fd")
+            return fd
+    except (ValueError, OSError, OverflowError):
+        pass
+    raise argparse.ArgumentTypeError(f"{spec!r} is not an open inherited fd above 2")
 
 
 def run(
@@ -78,19 +66,13 @@ def run(
 ) -> int:
     if not argv:
         fail(2, "missing command after --")
-    fds = tuple(dict.fromkeys(pass_fds))
-    _validate_pass_fds(fds)
     try:
         claim = parse_claim(mem)
     except ValueError as e:
         fail(2, e)
     if in_job():
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
-        try:
-            os.execvp(argv[0], list(argv))
-        except (OSError, ValueError) as e:
-            code = 127 if isinstance(e, OSError) and e.errno == errno.ENOENT else 126
-            fail(code, f"{argv[0]}: {e}")
+        os.execv("/bin/sh", ["/bin/sh", "-c", 'exec "$@"', "memrun", *argv])
     unit = f"memrun-{os.getpid()}-{secrets.token_hex(4)}.scope"
     name = name or argv[0]
     msg = {"op": "claim", "mem": claim, "unit": unit, "name": name}
@@ -109,13 +91,7 @@ def run(
                     fail(97, "daemon stopped")
         except (OSError, ValueError):
             fail(97, "daemon stopped")
-        return launch(
-            claim,
-            unit,
-            argv,
-            stats_file=stats_file,
-            pass_fds=fds,
-        )
+        return launch(claim, unit, argv, stats_file=stats_file, pass_fds=pass_fds)
 
 
 def status(sock_arg: str | None) -> int:

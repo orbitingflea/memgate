@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import os
-import signal
 import subprocess
 
 from memgate.common import SLICE, UNIT_RE, read_kv, read_non_reclaimable
@@ -32,81 +31,61 @@ class Scope:
                 continue
         return 0
 
-    def oom_killed(self) -> bool:
-        for path in (
-            f"{self.base}/job/memory.events",
-            f"{self.base}/memory.events",
-        ):
-            try:
-                return read_kv(path).get("oom_kill", 0) > 0
-            except (OSError, ValueError):
-                continue
-        return False
+    @property
+    def job(self) -> str:
+        job = f"{self.base}/job"
+        return job if os.path.isdir(job) else self.base
 
-    def memory_peak(self) -> int | None:
-        for path in (
-            f"{self.base}/job/memory.peak",
-            f"{self.base}/memory.peak",
-        ):
-            try:
-                with open(path) as f:
-                    return int(f.read())
-            except (OSError, ValueError):
-                continue
-        return None
-
-    def populated(self, *, job_only: bool = False) -> bool:
-        path = (
-            f"{self.base}/job/cgroup.events"
-            if job_only
-            else f"{self.base}/cgroup.events"
-        )
+    def capped_at(self, claim: int) -> bool:
         try:
-            return read_kv(path).get("populated", 0) > 0
+            with open(f"{self.job}/memory.max") as f:
+                return f.read() == f"{claim}\n"
+        except OSError:
+            return False
+
+    def oom_killed(self) -> bool:
+        try:
+            return read_kv(f"{self.job}/memory.events").get("oom_kill", 0) > 0
         except (OSError, ValueError):
             return False
 
-    def term_procs(self, *, job_only: bool, signaled: set[int]) -> None:
-        job_dir = f"{self.base}/job"
-        use_job = job_only and os.path.isdir(job_dir)
-        target = job_dir if use_job else self.base
-        self_pid = os.getpid()
-        for root, dirs, _files in os.walk(target):
-            if job_only and not use_job and root == self.base and "keep" in dirs:
-                dirs.remove("keep")
-            try:
-                with open(f"{root}/cgroup.procs") as f:
-                    lines = f.read().splitlines()
-            except OSError:
-                continue
-            for line in lines:
-                try:
-                    pid = int(line)
-                except ValueError:
-                    continue
-                if pid <= 0 or pid == self_pid or pid in signaled:
-                    continue
-                signaled.add(pid)
-                with contextlib.suppress(OSError):
-                    os.kill(pid, signal.SIGTERM)
+    def memory_peak(self) -> int | None:
+        try:
+            with open(f"{self.job}/memory.peak") as f:
+                return int(f.read())
+        except (OSError, ValueError):
+            return None
 
-    def kill(self, *, job_only: bool = False) -> bool:
-        paths = (
-            (f"{self.base}/job/cgroup.kill", f"{self.base}/cgroup.kill")
-            if job_only
-            else (f"{self.base}/cgroup.kill",)
-        )
-        for path in paths:
-            try:
-                fd = os.open(path, os.O_WRONLY)
-                try:
-                    os.write(fd, b"1")
-                finally:
-                    os.close(fd)
-                return True
-            except OSError:
-                continue
-        return False
+    def job_populated(self) -> bool:
+        try:
+            return read_kv(f"{self.job}/cgroup.events").get("populated", 0) > 0
+        except (OSError, ValueError):
+            return False
+
+    def job_pids(self) -> set[int]:
+        pids: set[int] = set()
+        for root, _dirs, _files in os.walk(self.job):
+            with contextlib.suppress(OSError), open(f"{root}/cgroup.procs") as f:
+                pids.update(map(int, f))
+        return pids
+
+    def kill_job(self) -> None:
+        _write_existing(f"{self.job}/cgroup.kill", b"1")
+
+    def kill_keeper(self) -> None:
+        _write_existing(f"{self.base}/keep/cgroup.kill", b"1")
+
+    def kill(self) -> None:
+        _write_existing(f"{self.base}/cgroup.kill", b"1")
+
+
+def _write_existing(path: str, data: bytes) -> None:
+    with contextlib.suppress(OSError):
+        fd = os.open(path, os.O_WRONLY)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
 
 
 def systemctl(*args: str) -> str | None:

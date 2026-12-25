@@ -96,6 +96,22 @@ def _wait(proc: subprocess.Popen[bytes], scope: Scope) -> int:
     return rc
 
 
+def _retire(unit: str, *, exited: bool) -> bool:
+    """Leave no trace of the scope in systemd; return whether it ran out of memory.
+
+    A signal can end systemd-run before its scope starts, so only a normal exit
+    lets an inactive scope skip the stop.
+    """
+    query = ("show", "-p", "ActiveState", "-p", "Result", unit)
+    state = (systemctl(*query) if exited else None) or ""
+    if "ActiveState=inactive\n" not in state:
+        systemctl("stop", unit)
+        state = systemctl(*query) or ""
+    if "Result=success\n" not in state:
+        systemctl("reset-failed", unit)
+    return "Result=oom-kill\n" in state
+
+
 def launch(
     claim: int,
     unit: str,
@@ -141,9 +157,7 @@ def launch(
     peak = scope.memory_peak()
     oom = scope.oom_killed()
     scope.kill_keeper()
-    systemctl("stop", unit)
-    oom = oom or systemctl("show", "-p", "Result", "--value", unit) == "oom-kill\n"
-    systemctl("reset-failed", unit)
+    oom = _retire(unit, exited=rc >= 0) or oom
     if oom:
         warn(f"job hit MemoryMax={claim}; retry with a larger --mem")
         rc = 99

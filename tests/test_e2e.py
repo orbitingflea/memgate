@@ -129,6 +129,19 @@ def test_oom(memrun: Memrun, stats: Path | None) -> None:
         assert 60 << 20 < data["peak_bytes"] <= 64 << 20
 
 
+@pytest.mark.parametrize("mode", ["plain", "stats"])
+@pytest.mark.parametrize(
+    ("script", "code"),
+    [("exit 0", 0), ("sleep 60 >/dev/null 2>&1 & exit 5", 5), ('exec "$@"', 99)],
+)
+def test_no_unit_left_behind(memrun: Memrun, script: str, code: int) -> None:
+    proc = memrun("sh", "-c", script, "sh", sys.executable, "-c", HOG)
+    assert proc.wait(timeout=20) == code
+    cmd = ["systemctl", "--user", "list-units", "--all", "--plain", "--no-legend"]
+    units = subprocess.check_output([*cmd, f"memrun-{proc.pid}-*"], text=True)
+    assert units == ""
+
+
 def test_exec_matches_shell(memrun: Memrun, tmp_path: Path) -> None:
     script = tmp_path / "no-shebang"
     script.write_text("echo ran $1\n")

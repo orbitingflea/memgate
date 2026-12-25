@@ -149,6 +149,36 @@ def test_sigterm_handler_can_run_commands(memrun: Memrun, tmp_path: Path) -> Non
     assert proc.wait(timeout=20) == 143 and saved.exists()
 
 
+@pytest.mark.skipif(
+    subprocess.run(["sudo", "-n", "true"], check=False, capture_output=True).returncode
+    != 0,
+    reason="needs passwordless sudo",
+)
+def test_sigterm_with_another_users_process(
+    memrun: Memrun, stats: Path | None, tmp_path: Path
+) -> None:
+    ready = tmp_path / "ready"
+    script = f"touch {ready}; exec sleep 60"
+    proc = memrun("sudo", "-n", "sh", "-c", script)
+    _wait_for(ready)
+    proc.terminate()
+    _, err = proc.communicate(timeout=20)
+    assert proc.returncode == 143, err
+    if stats:
+        assert json.loads(stats.read_text())["returncode"] == 143
+
+
+def test_oom_with_a_closed_stderr(memrun: Memrun, stats: Path | None) -> None:
+    r, w = os.pipe()
+    os.close(r)
+    proc = memrun(sys.executable, "-c", HOG, stderr=w)
+    os.close(w)
+    proc.communicate(timeout=20)
+    assert proc.returncode == 99
+    if stats:
+        assert json.loads(stats.read_text())["oom_killed"] is True
+
+
 def test_group_sigterm_keeps_stats(
     memrun: Memrun, stats: Path | None, tmp_path: Path
 ) -> None:

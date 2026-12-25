@@ -7,7 +7,7 @@ import dataclasses
 import os
 import subprocess
 
-from memgate.common import SLICE, UNIT_RE, read_kv, read_non_reclaimable
+from memgate.common import UNIT_RE, read_kv, read_non_reclaimable
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -16,11 +16,10 @@ class Scope:
     base: str
 
     @classmethod
-    def parse(cls, unit: str, slice_dir: str | None = None) -> Scope | None:
+    def parse(cls, unit: str, slice_dir: str) -> Scope | None:
         if not UNIT_RE.fullmatch(unit):
             return None
-        root = SLICE if slice_dir is None else slice_dir
-        return cls(unit, f"{root}/{unit}")
+        return cls(unit, f"{slice_dir}/{unit}")
 
     def non_reclaimable(self, *, job_only: bool = False) -> int:
         dirs = (f"{self.base}/job", self.base) if job_only else (self.base,)
@@ -70,20 +69,20 @@ class Scope:
         return pids
 
     def kill_job(self) -> None:
-        _write_existing(f"{self.job}/cgroup.kill", b"1")
+        _kill_cgroup(self.job)
 
     def kill_keeper(self) -> None:
-        _write_existing(f"{self.base}/keep/cgroup.kill", b"1")
+        _kill_cgroup(f"{self.base}/keep")
 
     def kill(self) -> None:
-        _write_existing(f"{self.base}/cgroup.kill", b"1")
+        _kill_cgroup(self.base)
 
 
-def _write_existing(path: str, data: bytes) -> None:
+def _kill_cgroup(cg_dir: str) -> None:
     with contextlib.suppress(OSError):
-        fd = os.open(path, os.O_WRONLY)
+        fd = os.open(f"{cg_dir}/cgroup.kill", os.O_WRONLY)
         try:
-            os.write(fd, data)
+            os.write(fd, b"1")
         finally:
             os.close(fd)
 

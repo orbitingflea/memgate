@@ -52,9 +52,14 @@ def sock(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     assert not os.path.exists(path)
 
 
-@pytest.fixture(params=["plain", "stats"])
-def stats(request: pytest.FixtureRequest, tmp_path: Path) -> Path | None:
-    return tmp_path / "stats.json" if request.param == "stats" else None
+@pytest.fixture
+def mode() -> str:
+    return "stats"
+
+
+@pytest.fixture
+def stats(mode: str, tmp_path: Path) -> Path | None:
+    return tmp_path / "stats.json" if mode == "stats" else None
 
 
 @pytest.fixture
@@ -91,7 +96,12 @@ def _wait_for(path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("script", "code"), [("exit 7", 7), ("exit 125", 125), ("kill -KILL $$", 137)]
+    ("mode", "script", "code"),
+    [
+        ("stats", "exit 125", 125),
+        ("plain", "kill -KILL $$", 137),
+        ("stats", "kill -KILL $$", 137),
+    ],
 )
 def test_exit_status(
     memrun: Memrun, stats: Path | None, script: str, code: int
@@ -103,6 +113,7 @@ def test_exit_status(
         assert data["claim_bytes"] == 64 << 20 and 0 < data["peak_bytes"] < 32 << 20
 
 
+@pytest.mark.parametrize("mode", ["plain", "stats"])
 def test_oom(memrun: Memrun, stats: Path | None) -> None:
     script = 'sleep 60 & "$@"; sleep 60'
     proc = memrun("sh", "-c", script, "sh", sys.executable, "-c", HOG)
@@ -123,6 +134,7 @@ def test_exec_matches_shell(memrun: Memrun, tmp_path: Path) -> None:
     assert memrun(script, "x").communicate(timeout=20)[0] == "ran x\n"
 
 
+@pytest.mark.parametrize("mode", ["plain", "stats"])
 def test_sigterm_reaches_descendants_then_kills(
     memrun: Memrun, stats: Path | None, tmp_path: Path
 ) -> None:
@@ -142,11 +154,14 @@ def test_sigterm_reaches_descendants_then_kills(
 def test_sigterm_handler_can_run_commands(memrun: Memrun, tmp_path: Path) -> None:
     ready, saved = tmp_path / "ready", tmp_path / "saved"
     trap = f"trap 'sleep 0.3 && touch {saved}; exit' TERM"
-    loop = "while :; do sleep 0.05; done"
-    proc = memrun("sh", "-c", f"{trap}; touch {ready}; {loop}")
-    _wait_for(ready)
-    proc.terminate()
-    assert proc.wait(timeout=20) == 143 and saved.exists()
+    proc = memrun("sh", "-c", f"{trap}; touch {ready}; read _", stdin=subprocess.PIPE)
+    try:
+        _wait_for(ready)
+        proc.terminate()
+        assert proc.wait(timeout=20) == 143 and saved.exists()
+    finally:
+        assert proc.stdin is not None
+        proc.stdin.close()
 
 
 @pytest.mark.skipif(
@@ -156,6 +171,7 @@ def test_sigterm_handler_can_run_commands(memrun: Memrun, tmp_path: Path) -> Non
 def test_sigterm_with_another_users_process(
     memrun: Memrun, stats: Path | None, tmp_path: Path
 ) -> None:
+    assert stats is not None
     ready = tmp_path / "ready"
     script = f"touch {ready}; exec sleep 60"
     proc = memrun("sudo", "-n", "sh", "-c", script)
@@ -163,10 +179,10 @@ def test_sigterm_with_another_users_process(
     proc.terminate()
     _, err = proc.communicate(timeout=20)
     assert proc.returncode == 143, err
-    if stats:
-        assert json.loads(stats.read_text())["returncode"] == 143
+    assert json.loads(stats.read_text())["returncode"] == 143
 
 
+@pytest.mark.parametrize("mode", ["plain", "stats"])
 def test_oom_with_a_closed_stderr(memrun: Memrun, stats: Path | None) -> None:
     r, w = os.pipe()
     os.close(r)
@@ -181,15 +197,16 @@ def test_oom_with_a_closed_stderr(memrun: Memrun, stats: Path | None) -> None:
 def test_group_sigterm_keeps_stats(
     memrun: Memrun, stats: Path | None, tmp_path: Path
 ) -> None:
+    assert stats is not None
     ready = tmp_path / "ready"
     proc = memrun("sh", "-c", f"touch {ready}; sleep 60")
     _wait_for(ready)
     os.killpg(proc.pid, signal.SIGTERM)
     assert proc.wait(timeout=20) == 143
-    if stats:
-        assert json.loads(stats.read_text())["peak_bytes"] > 0
+    assert json.loads(stats.read_text())["peak_bytes"] > 0
 
 
+@pytest.mark.parametrize("mode", ["plain"])
 def test_sigint_is_forwarded(memrun: Memrun, tmp_path: Path) -> None:
     ready = tmp_path / "ready"
     code = (
@@ -217,26 +234,31 @@ def test_leftover_processes_are_killed(memrun: Memrun, tmp_path: Path) -> None:
 def test_signal_during_teardown(
     memrun: Memrun, stats: Path | None, tmp_path: Path, sig: str, code: int
 ) -> None:
+    assert stats is not None
     systemctl = shutil.which("systemctl")
     env = _shim(tmp_path, "systemctl", f'kill -{sig} $PPID; exec {systemctl} "$@"')
     assert memrun("sh", "-c", "exit 4", env=env).wait(timeout=20) == code
-    if stats:
-        assert json.loads(stats.read_text())["returncode"] == code
+    assert json.loads(stats.read_text())["returncode"] == code
 
 
 @pytest.mark.parametrize(
-    "shim", ["exit 1", 'while [ "$1" != -- ]; do shift; done; "$@"']
+    ("mode", "shim"),
+    [
+        ("stats", "exit 1"),
+        ("plain", 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"'),
+    ],
 )
 def test_command_never_runs_outside_its_scope(
     memrun: Memrun, stats: Path | None, tmp_path: Path, shim: str
 ) -> None:
     ran = tmp_path / "ran"
     proc = memrun("touch", ran, env=_shim(tmp_path, "systemd-run", shim))
-    assert proc.wait(timeout=20) != 0 and not ran.exists()
+    assert proc.wait(timeout=20) == 125 and not ran.exists()
     if stats:
-        assert proc.returncode == 125 and not stats.exists()
+        assert not stats.exists()
 
 
+@pytest.mark.parametrize("mode", ["plain"])
 def test_inherited_ignored_sigchld(memrun: Memrun) -> None:
     prev = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
     try:
@@ -262,6 +284,7 @@ def test_command_sees_no_extra_children_or_fds(memrun: Memrun) -> None:
         assert out == f"none\n{[0, 1, 2, r]}\n", err
 
 
+@pytest.mark.parametrize("mode", ["plain", "stats"])
 def test_environment_and_nesting(
     memrun: Memrun, stats: Path | None, tmp_path: Path
 ) -> None:

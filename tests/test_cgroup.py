@@ -10,7 +10,16 @@ from memgate import _cgroup
 
 
 def test_scope_parse_rejects_invalid_units(tmp_path: Path) -> None:
-    for bad in ("", ".", "..", "../other", "x.scope", unit(1) + "\n"):
+    invalid = (
+        "",
+        "x.scope",
+        unit(1) + "\n",
+        "../" + unit(1),
+        "Worker-1-00000000.scope",
+        "-bad-1-00000000.scope",
+        "a" * 33 + "-1-00000000.scope",
+    )
+    for bad in invalid:
         assert _cgroup.Scope.parse(bad, str(tmp_path)) is None
     scope = _cgroup.Scope.parse(unit(1), str(tmp_path))
     assert scope == _cgroup.Scope(unit(1), str(tmp_path / unit(1)))

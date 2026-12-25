@@ -80,13 +80,15 @@ class Server:
             data = client.sock.recv(MAX_REQUEST)
         except OSError:
             data = b""
-        if data and client.job:
+        if client.job:
+            if not data:
+                self._drop(client)
             return None
         client.buf += data
         line, newline, _ = client.buf.partition(b"\n")
         if data and not newline and len(line) < MAX_REQUEST:
             return None
-        if newline:
+        if newline and len(line) < MAX_REQUEST:
             with contextlib.suppress(ValueError, AttributeError, RecursionError):
                 msg = json.loads(line)
                 if msg.get("op") == "claim":

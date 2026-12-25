@@ -24,10 +24,9 @@ def test_parse_sizes() -> None:
 
 def test_mem_limits_cgroup_cap(tmp_path: Path) -> None:
     total, _ = common.mem_limits(str(tmp_path))
-    (tmp_path / "memory.max").write_text(f"{total // 2}\n")
-    write_stat(tmp_path, 1024)
-    cap_total, cap_avail = common.mem_limits(str(tmp_path))
-    assert cap_total == total // 2 and cap_avail <= total // 2 - 1024
+    (tmp_path / "memory.max").write_text(f"{16 * M}\n")
+    write_stat(tmp_path, M)
+    assert common.mem_limits(str(tmp_path)) == (16 * M, 15 * M)
     (tmp_path / "memory.max").write_text("max\n")
     assert common.mem_limits(str(tmp_path))[0] == total
 

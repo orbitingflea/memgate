@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import contextlib
+import subprocess
+from collections.abc import Generator, Sequence
 from pathlib import Path
+from typing import Any
 
 from memgate import common
 
@@ -10,6 +14,16 @@ SRC = str(Path(__file__).resolve().parents[1] / "src")
 
 def unit(n: int) -> str:
     return f"memrun-{n}-{n:08x}.scope"
+
+
+@contextlib.contextmanager
+def running(cmd: Sequence[str], **kw: Any) -> Generator[subprocess.Popen[Any]]:
+    """Kill cmd and close its pipes when the block ends."""
+    with subprocess.Popen(cmd, **kw) as proc:
+        try:
+            yield proc
+        finally:
+            proc.kill()
 
 
 def write_stat(cg: Path, anon: int) -> None:

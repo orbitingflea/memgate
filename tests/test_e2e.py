@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from helpers import SRC
+from helpers import SRC, running
 
 HOG = "b = bytearray(200 << 20)\nfor i in range(0, len(b), 4096): b[i] = 1\n"
 Memrun = Callable[..., "subprocess.Popen[str]"]
@@ -40,15 +41,15 @@ def _env() -> dict[str, str]:
 @pytest.fixture(scope="module")
 def sock(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     path = str(tmp_path_factory.mktemp("e2e") / "s")
-    daemon = subprocess.Popen(
+    with running(
         [sys.executable, "-m", "memgate.memgated", "--reserve", "0%", "--socket", path],
         env=_env(),
         stdout=subprocess.PIPE,
-    )
-    assert daemon.stdout is not None and daemon.stdout.readline()
-    yield path
-    daemon.terminate()
-    assert daemon.wait(timeout=5) == 0
+    ) as daemon:
+        assert daemon.stdout is not None and daemon.stdout.readline()
+        yield path
+        daemon.terminate()
+        assert daemon.wait(timeout=5) == 0
     assert not os.path.exists(path)
 
 
@@ -63,7 +64,9 @@ def stats(mode: str, tmp_path: Path) -> Path | None:
 
 
 @pytest.fixture
-def memrun(sock: str, stats: Path | None) -> Memrun:
+def memrun(sock: str, stats: Path | None) -> Iterator[Memrun]:
+    procs = contextlib.ExitStack()
+
     def _start(*cmd: object, opts: tuple[str, ...] = (), **kw: Any) -> Any:
         stats_opts = ("--stats-file", str(stats)) if stats else ()
         argv = [sys.executable, "-m", "memgate.memrun", "--socket", sock, "--quiet"]
@@ -75,9 +78,10 @@ def memrun(sock: str, stats: Path | None) -> Memrun:
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
         }
-        return subprocess.Popen(argv, **{**defaults, **kw})
+        return procs.enter_context(running(argv, **{**defaults, **kw}))
 
-    return _start
+    with procs:
+        yield _start
 
 
 def _shim(tmp_path: Path, name: str, body: str) -> dict[str, str]:
@@ -138,11 +142,14 @@ def test_exec_matches_shell(memrun: Memrun, tmp_path: Path) -> None:
 def test_sigterm_reaches_descendants_then_kills(
     memrun: Memrun, stats: Path | None, tmp_path: Path
 ) -> None:
-    ready, term = tmp_path / "ready", tmp_path / "term"
+    ready, deaf, term = (tmp_path / name for name in ("ready", "deaf", "term"))
     loop = "while :; do sleep 0.05; done"
     polite = f"trap 'touch {term}; exit' TERM; touch {ready}; {loop}"
-    proc = memrun("sh", "-c", f"({polite}) & (trap '' TERM; {loop}) & wait")
+    proc = memrun(
+        "sh", "-c", f"({polite}) & (trap '' TERM; touch {deaf}; {loop}) & wait"
+    )
     _wait_for(ready)
+    _wait_for(deaf)
     proc.terminate()
     proc.communicate(timeout=20)
     assert proc.returncode == 143 and term.exists()
@@ -155,13 +162,9 @@ def test_sigterm_handler_can_run_commands(memrun: Memrun, tmp_path: Path) -> Non
     ready, saved = tmp_path / "ready", tmp_path / "saved"
     trap = f"trap 'sleep 0.3 && touch {saved}; exit' TERM"
     proc = memrun("sh", "-c", f"{trap}; touch {ready}; read _", stdin=subprocess.PIPE)
-    try:
-        _wait_for(ready)
-        proc.terminate()
-        assert proc.wait(timeout=20) == 143 and saved.exists()
-    finally:
-        assert proc.stdin is not None
-        proc.stdin.close()
+    _wait_for(ready)
+    proc.terminate()
+    assert proc.wait(timeout=20) == 143 and saved.exists()
 
 
 @pytest.mark.skipif(
@@ -223,9 +226,9 @@ def test_sigint_is_forwarded(memrun: Memrun, tmp_path: Path) -> None:
 
 
 def test_leftover_processes_are_killed(memrun: Memrun, tmp_path: Path) -> None:
-    pid = tmp_path / "pid"
-    script = f"(trap '' TERM; echo $$ >{pid}; while :; do sleep 0.1; done) & "
-    script += f"while ! [ -s {pid} ]; do sleep 0.01; done; exit 3"
+    ready = tmp_path / "ready"
+    script = f"(trap '' TERM; touch {ready}; while :; do sleep 0.1; done) & "
+    script += f"while ! [ -e {ready} ]; do sleep 0.01; done; exit 3"
     proc = memrun("setsid", "sh", "-c", script)
     assert proc.communicate(timeout=10)[0] == "" and proc.returncode == 3
 

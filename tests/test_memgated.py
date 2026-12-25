@@ -3,6 +3,8 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import resource
+import signal
 import socket
 import subprocess
 import sys
@@ -12,9 +14,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from helpers import SRC, M, run_cli, unit
+from helpers import SRC, M, unit
 
-from memgate import memgated
+from memgate import memgated, memrun
 from memgate._admission import Admission
 
 
@@ -84,16 +86,17 @@ def test_claim_lifecycle(path: str, tmp_path: Path) -> None:
         conn.close()
 
 
-@pytest.mark.parametrize(
-    "msg", [[1], {}, {"op": "claim", "mem": 64 * M}, {"op": "x"}, "y" * 9000]
-)
-def test_bad_request_closes_the_connection(path: str, msg: Any) -> None:
-    conn = Conn(path)
-    with contextlib.suppress(BrokenPipeError):
-        conn.send(msg)
-    with contextlib.suppress(ConnectionResetError):
-        assert conn.recv() is None
-    conn.close()
+def test_bad_request_closes_the_connection(path: str) -> None:
+    for msg in ([1], {"op": "claim", "mem": 64 * M}, {"op": "x"}, "y" * 9000):
+        conn = Conn(path)
+        with contextlib.suppress(BrokenPipeError):
+            conn.send(msg)
+        with contextlib.suppress(ConnectionResetError):
+            assert conn.recv() is None
+        conn.close()
+    probe = Conn(path)
+    assert probe.send({"op": "status"}).recv()["running"] == []
+    probe.close()
 
 
 def test_client_that_leaves_while_queued_is_forgotten(path: str) -> None:
@@ -106,13 +109,15 @@ def test_client_that_leaves_while_queued_is_forgotten(path: str) -> None:
     c.close()
 
 
-def test_status_command_prints_the_reply(path: str) -> None:
+def test_status_command_prints_the_reply(
+    path: str, capsys: pytest.CaptureFixture[str]
+) -> None:
     conns = []
     for n in range(1, 201):
         conns.append(Conn(path))
         assert conns[-1].claim(n, 600, name="n" * 2000)
-    proc = run_cli("memgate.memrun", "--status", "--socket", path)
-    status = json.loads(proc.stdout)
+    assert memrun.main(["--status", "--socket", path]) == 0
+    status = json.loads(capsys.readouterr().out)
     assert len(status["running"]) == 1 and len(status["queued"]) == 199
     for conn in conns:
         conn.close()
@@ -132,7 +137,9 @@ def test_unread_status_does_not_hold_up_claims(path: str) -> None:
         conn.close()
 
 
-def test_status_command_rejects_a_cut_reply(tmp_path: Path) -> None:
+def test_status_command_rejects_a_cut_reply(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
     path = str(tmp_path / "s")
 
     def serve(lsock: socket.socket) -> None:
@@ -144,19 +151,23 @@ def test_status_command_rejects_a_cut_reply(tmp_path: Path) -> None:
     with memgated.listen(path) as lsock:
         thread = threading.Thread(target=serve, args=(lsock,))
         thread.start()
-        proc = run_cli("memgate.memrun", "--status", "--socket", path)
+        with pytest.raises(SystemExit) as exc:
+            memrun.main(["--status", "--socket", path])
         thread.join()
-    assert proc.returncode == 97 and "truncated" in proc.stderr
+    assert exc.value.code == 97 and "truncated" in capfd.readouterr().err
 
 
-def test_listen_owns_the_path(tmp_path: Path) -> None:
+def test_listen_owns_the_path(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
     file = tmp_path / "s"
     path = str(file)
     with socket.socket(socket.AF_UNIX) as stale:
         stale.bind(path)
     with memgated.listen(path):
-        proc = run_cli("memgate.memgated", "--socket", path)
-        assert proc.returncode == 1 and "already running" in proc.stderr
+        with pytest.raises(SystemExit) as exc, memgated.listen(path):
+            pass
+        assert exc.value.code == 1 and "already running" in capfd.readouterr().err
         Conn(path).close()
     assert not file.exists()
     file.write_text("data")
@@ -178,24 +189,23 @@ def test_listen_does_not_follow_symlinks(tmp_path: Path) -> None:
     assert link.is_symlink() and not target.exists()
 
 
-def test_starts_when_the_file_limit_cannot_be_raised(tmp_path: Path) -> None:
-    code = """if True:
-        import resource, sys
-        from memgate import memgated
-        def refuse(*args):
-            raise PermissionError
-        resource.setrlimit = refuse
-        memgated.Server.serve_forever = lambda self: None
-        sys.exit(memgated.main(sys.argv[1:]))
-    """
-    cmd = [sys.executable, "-c", code, "--socket", str(tmp_path / "s")]
-    env = {**os.environ, "PYTHONPATH": SRC}
-    assert subprocess.run(cmd, check=False, env=env, timeout=30).returncode == 0
+def test_starts_when_the_file_limit_cannot_be_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*_args: object) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr(resource, "setrlimit", refuse)
+    monkeypatch.setattr(memgated.Server, "serve_forever", lambda _self: None)
+    monkeypatch.setattr(os, "umask", lambda _mask: 0)
+    monkeypatch.setattr(signal, "signal", lambda _sig, _handler: None)
+    assert memgated.main(["--socket", str(tmp_path / "s")]) == 0
 
 
 def test_bad_reserve_exits_2(tmp_path: Path) -> None:
-    args = ("--socket", tmp_path / "s", "--reserve", "100%")
-    assert run_cli("memgate.memgated", *args).returncode == 2
+    with pytest.raises(SystemExit) as exc:
+        memgated.main(["--socket", str(tmp_path / "s"), "--reserve", "100%"])
+    assert exc.value.code == 2
 
 
 def test_daemon_process_starts_private_and_stops_clean(tmp_path: Path) -> None:

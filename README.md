@@ -13,7 +13,7 @@
 `memrun` has two modes. In both, the command can use at most the claimed memory, and exceeding it kills the whole job and returns exit 99.
 
 - **Plain:** the command runs directly in the scope, which has `MemoryMax` set to the claim and `OOMPolicy=kill`.
-- **`--stats-file PATH`:** the command runs in a `job` child cgroup with `memory.max` set to the claim and `memory.oom.group` enabled. A small helper in a sibling `keep` cgroup keeps the scope alive until `memrun` has read the peak, so the scope uses `OOMPolicy=continue` and a `MemoryMax` of the claim plus 8 MiB. `memrun` then writes the unit, claim, peak memory, OOM result, and exit status to `PATH` as JSON. The file is not written if the command never started under its limit.
+- **`--stats-file PATH`:** the command runs in a `job` child cgroup with `memory.max` set to the claim and `memory.oom.group` enabled. A small helper in a sibling `keep` cgroup keeps the scope alive until `memrun` has read the peak, so the scope uses `OOMPolicy=continue` and a `MemoryMax` of the claim plus 8 MiB. `memrun` then writes the unit, claim, peak memory, OOM result, and exit status to `PATH` as JSON. The file is not written if the limit could not be set up. If the limit was set but the command could not be executed, the file reports exit status 126 or 127.
 
 Inside a running job, a nested `memrun` runs its command directly under the outer limit: it makes no new claim and ignores `--stats-file`.
 

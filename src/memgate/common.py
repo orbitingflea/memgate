@@ -5,6 +5,7 @@ Targets Linux cgroup v2 with systemd --user >= 254 (Ubuntu 24.04+).
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import re
@@ -24,7 +25,10 @@ NONRECLAIM = ["anon", "shmem", "slab_unreclaimable", "kernel_stack", "pagetables
 
 
 def warn(msg: object) -> None:
-    print(f"memgate: {msg}", file=sys.stderr)
+    if sys.stderr:
+        data = f"memgate: {msg}\n".encode(errors="backslashreplace")
+        with contextlib.suppress(OSError):
+            os.write(sys.stderr.fileno(), data)
 
 
 def fail(code: int, msg: object) -> NoReturn:

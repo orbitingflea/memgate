@@ -71,7 +71,7 @@ def _write_stats(path: str, data: dict[str, object]) -> None:
 
 def _terminate(proc: subprocess.Popen[bytes], scope: Scope) -> None:
     for pid in scope.job_pids() | {proc.pid}:
-        with contextlib.suppress(ProcessLookupError):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.kill(pid, signal.SIGTERM)
     deadline = time.monotonic() + TERM_GRACE
     while time.monotonic() < deadline and (
@@ -79,7 +79,8 @@ def _terminate(proc: subprocess.Popen[bytes], scope: Scope) -> None:
     ):
         time.sleep(0.02)
     scope.kill_job()
-    proc.kill()
+    with contextlib.suppress(PermissionError):
+        proc.kill()
     proc.wait()
 
 
@@ -90,7 +91,8 @@ def _wait(proc: subprocess.Popen[bytes], scope: Scope) -> int:
             _terminate(proc, scope)
             return -signal.SIGTERM
         if info.si_signo == signal.SIGINT and info.si_code != SI_KERNEL:
-            proc.send_signal(signal.SIGINT)
+            with contextlib.suppress(PermissionError):
+                proc.send_signal(signal.SIGINT)
     return rc
 
 

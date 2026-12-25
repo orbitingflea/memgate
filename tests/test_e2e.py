@@ -18,8 +18,7 @@ HOG = "b = bytearray(200 << 20)\nfor i in range(0, len(b), 4096): b[i] = 1\n"
 Memrun = Callable[..., "subprocess.Popen[str]"]
 
 
-def _user_scopes_work() -> bool:
-    probe = ["systemd-run", "--user", "--scope", "--quiet", "true"]
+def _works(*probe: str) -> bool:
     try:
         proc = subprocess.run(probe, check=False, capture_output=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
@@ -28,7 +27,8 @@ def _user_scopes_work() -> bool:
 
 
 pytestmark = pytest.mark.skipif(
-    "CI" not in os.environ and not _user_scopes_work(),
+    "CI" not in os.environ
+    and not _works("systemd-run", "--user", "--scope", "--quiet", "true"),
     reason="needs a systemd user manager",
 )
 
@@ -147,6 +147,35 @@ def test_sigterm_handler_can_run_commands(memrun: Memrun, tmp_path: Path) -> Non
     _wait_for(ready)
     proc.terminate()
     assert proc.wait(timeout=20) == 143 and saved.exists()
+
+
+@pytest.mark.skipif(
+    not _works("sudo", "-n", "true"),
+    reason="needs passwordless sudo",
+)
+def test_sigterm_with_another_users_process(
+    memrun: Memrun, stats: Path | None, tmp_path: Path
+) -> None:
+    ready = tmp_path / "ready"
+    script = f"touch {ready}; exec sleep 60"
+    proc = memrun("sudo", "-n", "sh", "-c", script)
+    _wait_for(ready)
+    proc.terminate()
+    _, err = proc.communicate(timeout=20)
+    assert proc.returncode == 143, err
+    if stats:
+        assert json.loads(stats.read_text())["returncode"] == 143
+
+
+def test_oom_with_a_closed_stderr(memrun: Memrun, stats: Path | None) -> None:
+    r, w = os.pipe()
+    os.close(r)
+    proc = memrun(sys.executable, "-c", HOG, stderr=w)
+    os.close(w)
+    proc.communicate(timeout=20)
+    assert proc.returncode == 99
+    if stats:
+        assert json.loads(stats.read_text())["oom_killed"] is True
 
 
 def test_group_sigterm_keeps_stats(

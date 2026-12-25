@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import os
-import signal
 import subprocess
 
 from memgate.common import SLICE, UNIT_RE, read_kv, read_non_reclaimable
@@ -63,16 +62,12 @@ class Scope:
         except (OSError, ValueError):
             return False
 
-    def terminate_job(self, *, skip: int) -> None:
+    def job_pids(self) -> set[int]:
+        pids: set[int] = set()
         for root, _dirs, _files in os.walk(self.job):
-            try:
-                with open(f"{root}/cgroup.procs") as f:
-                    pids = {int(line) for line in f} - {skip}
-            except OSError:
-                continue
-            for pid in pids:
-                with contextlib.suppress(OSError):
-                    os.kill(pid, signal.SIGTERM)
+            with contextlib.suppress(OSError), open(f"{root}/cgroup.procs") as f:
+                pids.update(map(int, f))
+        return pids
 
     def kill_job(self) -> None:
         _write_existing(f"{self.job}/cgroup.kill", b"1")

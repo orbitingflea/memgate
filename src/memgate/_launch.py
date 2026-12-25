@@ -70,8 +70,9 @@ def _write_stats(path: str, data: dict[str, object]) -> None:
 
 
 def _terminate(proc: subprocess.Popen[bytes], scope: Scope) -> None:
-    proc.terminate()
-    scope.terminate_job(skip=proc.pid)
+    for pid in scope.job_pids() | {proc.pid}:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGTERM)
     deadline = time.monotonic() + TERM_GRACE
     while time.monotonic() < deadline and (
         proc.poll() is None or scope.job_populated()

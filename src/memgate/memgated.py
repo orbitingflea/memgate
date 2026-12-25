@@ -18,7 +18,6 @@ import selectors
 import signal
 import socket
 import sys
-import threading
 from collections.abc import Generator, Sequence
 from pathlib import Path
 from typing import Any
@@ -27,13 +26,13 @@ from memgate._admission import Admission, Job
 from memgate.common import UID, fail, mem_limits, parse_reserve, peer_uid, socket_path
 
 MAX_REQUEST = 4096
-STATUS_TIMEOUT = 5.0
 
 
 @dataclasses.dataclass(eq=False, slots=True)
 class Client:
     sock: socket.socket
     buf: bytes = b""
+    status: bytes = b""
     job: Job | None = None
 
 
@@ -53,6 +52,8 @@ class Server:
         for key, _ in self.sel.select(timeout):
             if key.data is None:
                 self._accept()
+            elif key.data.status:
+                self._write_status(key.data)
             elif job := self._read(key.data):
                 submitted.append(job)
         for job, event in self.admission.step():
@@ -94,21 +95,20 @@ class Server:
                     client.job, self.claimants[job] = job, client
                     return job
                 if msg.get("op") == "status":
-                    self._reply_status(client)
+                    status = json.dumps(self.admission.status()) + "\n"
+                    client.status = status.encode()
+                    self.sel.modify(client.sock, selectors.EVENT_WRITE, client)
                     return None
         self._drop(client)
         return None
 
-    def _reply_status(self, client: Client) -> None:
-        self.sel.unregister(client.sock)
-        data = json.dumps(self.admission.status()).encode() + b"\n"
-
-        def send() -> None:
-            with client.sock, contextlib.suppress(OSError):
-                client.sock.settimeout(STATUS_TIMEOUT)
-                client.sock.sendall(data)
-
-        threading.Thread(target=send, daemon=True).start()
+    def _write_status(self, client: Client) -> None:
+        sent = len(client.status)
+        with contextlib.suppress(OSError):
+            sent = client.sock.send(client.status, socket.MSG_DONTWAIT)
+        client.status = client.status[sent:]
+        if not client.status:
+            self._drop(client)
 
     def _send(self, client: Client, msg: dict[str, Any]) -> bool:
         data = json.dumps(msg).encode() + b"\n"

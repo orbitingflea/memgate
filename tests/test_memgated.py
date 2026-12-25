@@ -118,6 +118,18 @@ def test_status_command_prints_the_reply(path: str) -> None:
         conn.close()
 
 
+def test_unread_status_does_not_hold_up_claims(path: str) -> None:
+    conns = [Conn(path) for _ in range(202)]
+    for n, conn in enumerate(conns[2:], 1):
+        conn.claim(n, 600, name="n" * 2000)
+    conns[0].send({"op": "status"})
+    conns[2].close()
+    assert conns[3].recv() == {"event": "admitted"}
+    assert len(conns[0].recv()["queued"]) == 199
+    for conn in conns:
+        conn.close()
+
+
 def test_status_command_rejects_a_cut_reply(tmp_path: Path) -> None:
     path = str(tmp_path / "s")
 

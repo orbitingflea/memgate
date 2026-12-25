@@ -110,7 +110,7 @@ def test_status_command_prints_the_reply(path: str) -> None:
     conns = []
     for n in range(1, 201):
         conns.append(Conn(path))
-        assert conns[-1].claim(n, 600, name="n" * 200)
+        assert conns[-1].claim(n, 600, name="n" * 2000)
     proc = run_cli("memgate.memrun", "--status", "--socket", path)
     status = json.loads(proc.stdout)
     assert len(status["running"]) == 1 and len(status["queued"]) == 199
@@ -149,6 +149,34 @@ def test_listen_owns_the_path(tmp_path: Path) -> None:
     with pytest.raises(SystemExit), memgated.listen(path):
         pass
     assert file.read_text() == "data"
+
+
+def test_listen_does_not_follow_symlinks(tmp_path: Path) -> None:
+    live, link = tmp_path / "live", tmp_path / "link"
+    target, lock = tmp_path / "target", tmp_path / "other.lock"
+    link.symlink_to(live)
+    lock.symlink_to(target)
+    with memgated.listen(str(live)):
+        for path in link, tmp_path / "other":
+            with pytest.raises(SystemExit), memgated.listen(str(path)):
+                pass
+        Conn(str(live)).close()
+    assert link.is_symlink() and not target.exists()
+
+
+def test_starts_when_the_file_limit_cannot_be_raised(tmp_path: Path) -> None:
+    code = """if True:
+        import resource, sys
+        from memgate import memgated
+        def refuse(*args):
+            raise PermissionError
+        resource.setrlimit = refuse
+        memgated.Server.serve_forever = lambda self: None
+        sys.exit(memgated.main(sys.argv[1:]))
+    """
+    cmd = [sys.executable, "-c", code, "--socket", str(tmp_path / "s")]
+    env = {**os.environ, "PYTHONPATH": SRC}
+    assert subprocess.run(cmd, check=False, env=env, timeout=30).returncode == 0
 
 
 def test_bad_reserve_exits_2(tmp_path: Path) -> None:

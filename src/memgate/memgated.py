@@ -18,6 +18,7 @@ import selectors
 import signal
 import socket
 import sys
+import threading
 from collections.abc import Generator, Sequence
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from memgate._admission import Admission, Job
 from memgate.common import UID, fail, mem_limits, parse_reserve, peer_uid, socket_path
 
 MAX_REQUEST = 4096
+STATUS_TIMEOUT = 5.0
 
 
 @dataclasses.dataclass(eq=False, slots=True)
@@ -92,9 +94,21 @@ class Server:
                     client.job, self.claimants[job] = job, client
                     return job
                 if msg.get("op") == "status":
-                    self._send(client, self.admission.status())
+                    self._reply_status(client)
+                    return None
         self._drop(client)
         return None
+
+    def _reply_status(self, client: Client) -> None:
+        self.sel.unregister(client.sock)
+        data = json.dumps(self.admission.status()).encode() + b"\n"
+
+        def send() -> None:
+            with client.sock, contextlib.suppress(OSError):
+                client.sock.settimeout(STATUS_TIMEOUT)
+                client.sock.sendall(data)
+
+        threading.Thread(target=send, daemon=True).start()
 
     def _send(self, client: Client, msg: dict[str, Any]) -> bool:
         data = json.dumps(msg).encode() + b"\n"
@@ -117,9 +131,11 @@ def listen(path: str) -> Generator[socket.socket]:
     socket_file = Path(path)
     with contextlib.ExitStack() as stack:
         try:
-            lock = stack.enter_context(open(f"{path}.lock", "a"))
+            flags = os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW
+            lock = os.open(f"{path}.lock", flags, 0o600)
+            stack.callback(os.close, lock)
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if socket_file.is_socket():
+            if socket_file.is_socket() and not socket_file.is_symlink():
                 socket_file.unlink()
             lsock = stack.enter_context(socket.socket(socket.AF_UNIX))
             lsock.bind(path)
@@ -144,7 +160,8 @@ def main(argv: Sequence[str]) -> int:
     except ValueError as e:
         fail(2, e)
     _, max_files = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (max_files, max_files))
+    with contextlib.suppress(ValueError, OSError):
+        resource.setrlimit(resource.RLIMIT_NOFILE, (max_files, max_files))
     os.umask(0o077)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     with contextlib.suppress(KeyboardInterrupt), listen(path) as lsock:

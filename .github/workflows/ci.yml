@@ -28,6 +28,4 @@ jobs:
           sudo loginctl enable-linger "$USER"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
       - name: Tests (pytest)
-        env:
-          PYTHONHASHSEED: "0"
         run: pytest -q -n 4

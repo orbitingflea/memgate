@@ -154,10 +154,14 @@ def test_sigterm_reaches_descendants_then_kills(
 def test_sigterm_handler_can_run_commands(memrun: Memrun, tmp_path: Path) -> None:
     ready, saved = tmp_path / "ready", tmp_path / "saved"
     trap = f"trap 'sleep 0.3 && touch {saved}; exit' TERM"
-    proc = memrun("sh", "-c", f"{trap}; sleep 60 & touch {ready}; wait")
-    _wait_for(ready)
-    proc.terminate()
-    assert proc.wait(timeout=20) == 143 and saved.exists()
+    proc = memrun("sh", "-c", f"{trap}; touch {ready}; read _", stdin=subprocess.PIPE)
+    try:
+        _wait_for(ready)
+        proc.terminate()
+        assert proc.wait(timeout=20) == 143 and saved.exists()
+    finally:
+        assert proc.stdin is not None
+        proc.stdin.close()
 
 
 @pytest.mark.skipif(

@@ -25,8 +25,10 @@ NONRECLAIM = ["anon", "shmem", "slab_unreclaimable", "kernel_stack", "pagetables
 
 
 def warn(msg: object) -> None:
-    with contextlib.suppress(OSError):
-        os.write(2, f"memgate: {msg}\n".encode(errors="backslashreplace"))
+    if sys.stderr:
+        data = f"memgate: {msg}\n".encode(errors="backslashreplace")
+        with contextlib.suppress(OSError):
+            os.write(sys.stderr.fileno(), data)
 
 
 def fail(code: int, msg: object) -> NoReturn:

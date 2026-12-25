@@ -18,8 +18,7 @@ HOG = "b = bytearray(200 << 20)\nfor i in range(0, len(b), 4096): b[i] = 1\n"
 Memrun = Callable[..., "subprocess.Popen[str]"]
 
 
-def _user_scopes_work() -> bool:
-    probe = ["systemd-run", "--user", "--scope", "--quiet", "true"]
+def _works(*probe: str) -> bool:
     try:
         proc = subprocess.run(probe, check=False, capture_output=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
@@ -28,7 +27,8 @@ def _user_scopes_work() -> bool:
 
 
 pytestmark = pytest.mark.skipif(
-    "CI" not in os.environ and not _user_scopes_work(),
+    "CI" not in os.environ
+    and not _works("systemd-run", "--user", "--scope", "--quiet", "true"),
     reason="needs a systemd user manager",
 )
 
@@ -150,8 +150,7 @@ def test_sigterm_handler_can_run_commands(memrun: Memrun, tmp_path: Path) -> Non
 
 
 @pytest.mark.skipif(
-    subprocess.run(["sudo", "-n", "true"], check=False, capture_output=True).returncode
-    != 0,
+    not _works("sudo", "-n", "true"),
     reason="needs passwordless sudo",
 )
 def test_sigterm_with_another_users_process(

@@ -124,6 +124,7 @@ def test_status_command_rejects_a_cut_reply(tmp_path: Path) -> None:
     def serve(lsock: socket.socket) -> None:
         conn, _ = lsock.accept()
         with conn:
+            conn.recv(4096)
             conn.sendall(b'{"mem_total": 123')
 
     with memgated.listen(path) as lsock:
@@ -131,7 +132,7 @@ def test_status_command_rejects_a_cut_reply(tmp_path: Path) -> None:
         thread.start()
         proc = run_cli("memgate.memrun", "--status", "--socket", path)
         thread.join()
-    assert proc.returncode == 97
+    assert proc.returncode == 97 and "truncated" in proc.stderr
 
 
 def test_listen_owns_the_path(tmp_path: Path) -> None:

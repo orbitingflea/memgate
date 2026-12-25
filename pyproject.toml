@@ -21,7 +21,7 @@ memgated = "memgate.memgated:entrypoint"
 memrun = "memgate.memrun:entrypoint"
 
 [project.optional-dependencies]
-dev = ["black", "pyrefly", "pytest", "ruff"]
+dev = ["black", "pyrefly", "pytest", "pytest-xdist", "ruff"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

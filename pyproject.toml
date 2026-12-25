@@ -31,4 +31,4 @@ testpaths = ["tests"]
 
 [tool.pyrefly]
 project-includes = ["src", "tests"]
-search-path = ["src"]
+search-path = ["src", "tests"]

@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import subprocess
-from collections.abc import Callable
-
 import pytest
+from helpers import run_cli
 
 STATUS = ("--status",)
 RUN = ("--mem", "64M")
@@ -30,7 +28,6 @@ CMD = ("--", "true")
     ],
 )
 def test_exit_codes_without_daemon(
-    run_cli: Callable[..., subprocess.CompletedProcess[str]],
     args: tuple[str, ...],
     code: int,
 ) -> None:
@@ -39,7 +36,5 @@ def test_exit_codes_without_daemon(
 
 
 @pytest.mark.parametrize("args", [STATUS, (*RUN, *CMD)])
-def test_socket_must_be_configured(
-    run_cli: Callable[..., subprocess.CompletedProcess[str]], args: tuple[str, ...]
-) -> None:
-    assert run_cli("memgate.memrun", *args, strip_socket_env=True).returncode == 2
+def test_socket_must_be_configured(args: tuple[str, ...]) -> None:
+    assert run_cli("memgate.memrun", *args).returncode == 2

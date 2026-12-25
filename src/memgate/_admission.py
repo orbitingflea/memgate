@@ -1,0 +1,142 @@
+"""FIFO memory admission: who may run, who must wait, who can never fit."""
+
+from __future__ import annotations
+
+import dataclasses
+import time
+from collections.abc import Callable
+from typing import Any, NamedTuple
+
+from memgate._cgroup import Scope
+from memgate.common import MIN_CLAIM, SLICE, mem_limits, parse_reserve
+
+KILL_WINDOW = 2.0
+REFUSE_GRACE = 5.0
+
+
+class Budget(NamedTuple):
+    mem_total: int
+    mem_available: int
+    reserve: int
+    max_claim: int
+    unused_claims: int
+
+
+@dataclasses.dataclass(eq=False, slots=True)
+class Job:
+    name: str
+    mem: int
+    scope: Scope
+    queued: float
+    started: float | None = None
+    unfit_since: float | None = None
+
+
+class Admission:
+    def __init__(
+        self,
+        reserve: str,
+        slice_dir: str = SLICE,
+        limits: Callable[[], tuple[int, int]] = mem_limits,
+        clock: Callable[[], float] = time.time,
+        mono_clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.reserve, self.slice_dir, self.limits = reserve, slice_dir, limits
+        self.clock, self.mono_clock = clock, mono_clock
+        self.queue: list[Job] = []
+        self.running: list[Job] = []
+        self.dying: dict[Scope, float] = {}
+
+    def submit(self, name: str, mem: Any, unit: str) -> Job:
+        """Append a claim to the queue; step() decides it."""
+        if type(mem) is not int or mem < MIN_CLAIM:
+            raise ValueError(f"bad claim {mem!r}")
+        scope = Scope.parse(unit, self.slice_dir)
+        active = {job.scope for job in self.queue + self.running} | set(self.dying)
+        if scope is None or scope in active:
+            raise ValueError(f"bad or active unit {unit!r}")
+        job = Job(name, mem, scope, self.mono_clock())
+        self.queue.append(job)
+        return job
+
+    def release(self, job: Job) -> None:
+        """Forget a job whose client left; step() kills its scope if it ran."""
+        if job in self.queue:
+            self.queue.remove(job)
+        elif job in self.running:
+            self.running.remove(job)
+            self.dying[job.scope] = self.mono_clock() + KILL_WINDOW
+
+    def step(self) -> list[tuple[Job, dict[str, Any]]]:
+        """Admit or refuse what can be decided now, in order."""
+        now = self.mono_clock()
+        for scope, deadline in list(self.dying.items()):
+            scope.kill()
+            if now >= deadline:
+                del self.dying[scope]
+        decided: list[tuple[Job, dict[str, Any]]] = []
+        while self.queue:
+            b = self.budget()
+            head = self.queue[0]
+            refused = [j for j in self.queue if j.mem > b.mem_total - b.reserve]
+            if not refused and head.mem > b.max_claim:
+                if head.unfit_since is None:
+                    head.unfit_since = now
+                if now - head.unfit_since < REFUSE_GRACE:
+                    break
+                refused = [head]
+            if refused:
+                event = {"max_claim": b.max_claim, "reserve": b.reserve}
+                for job in refused:
+                    self.queue.remove(job)
+                    decided.append((job, {"event": "refused", **event}))
+                continue
+            head.unfit_since = None
+            if head.mem > b.mem_available - b.unused_claims - b.reserve:
+                break
+            self.queue.remove(head)
+            head.started = now
+            self.running.append(head)
+            decided.append((head, {"event": "admitted"}))
+        return decided
+
+    def budget(self) -> Budget:
+        running = [job.scope for job in self.running]
+        occupied = running + list(self.dying)
+
+        def sample() -> tuple[list[int], list[int]]:
+            jobs = [scope.non_reclaimable(job_only=True) for scope in running]
+            return jobs, [scope.non_reclaimable() for scope in occupied]
+
+        jobs_before, scopes_before = sample()
+        total, avail = self.limits()
+        jobs_after, scopes_after = sample()
+        used = map(min, jobs_before, jobs_after)
+        unused = sum(max(0, j.mem - u) for j, u in zip(self.running, used))
+        occupied_bytes = sum(map(max, scopes_before, scopes_after))
+        try:
+            reserve = parse_reserve(self.reserve, total)
+        except ValueError:
+            reserve = total
+        max_claim = max(0, min(total, avail + occupied_bytes) - reserve)
+        return Budget(total, avail, reserve, max_claim, unused)
+
+    def status(self) -> dict[str, Any]:
+        now, mono = self.clock(), self.mono_clock()
+
+        def info(job: Job) -> dict[str, Any]:
+            started = job.started
+            return {
+                "name": job.name,
+                "mem": job.mem,
+                "unit": job.scope.unit,
+                "queued_at": now - (mono - job.queued),
+                "started_at": None if started is None else now - (mono - started),
+            }
+
+        return {
+            **self.budget()._asdict(),
+            "now": now,
+            "running": [info(job) for job in self.running],
+            "queued": [info(job) for job in self.queue],
+        }

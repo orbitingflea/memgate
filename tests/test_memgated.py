@@ -1,0 +1,168 @@
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from helpers import SRC, M, run_cli, unit
+
+from memgate import memgated
+from memgate._admission import Admission
+
+
+@pytest.fixture
+def path(tmp_path: Path) -> Iterator[str]:
+    path = str(tmp_path / "s")
+    stop = threading.Event()
+    admission = Admission("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
+
+    def serve(server: memgated.Server) -> None:
+        while not stop.is_set():
+            server.serve_once(0.01)
+
+    with memgated.listen(path) as lsock:
+        thread = threading.Thread(
+            target=serve, args=(memgated.Server(lsock, admission),)
+        )
+        thread.start()
+        yield path
+        stop.set()
+        thread.join()
+
+
+class Conn:
+    def __init__(self, path: str) -> None:
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(5)
+        self.sock.connect(path)
+        self.file = self.sock.makefile()
+
+    def send(self, msg: Any) -> Conn:
+        self.sock.sendall(json.dumps(msg).encode() + b"\n")
+        return self
+
+    def recv(self) -> Any:
+        line = self.file.readline()
+        return json.loads(line) if line else None
+
+    def claim(self, n: int, mem: int, **extra: Any) -> Any:
+        msg = {"op": "claim", "mem": mem * M, "unit": unit(n), **extra}
+        return self.send(msg).recv()
+
+    def close(self) -> None:
+        self.file.close()
+        self.sock.close()
+
+
+def test_claim_lifecycle(path: str, tmp_path: Path) -> None:
+    conns = [Conn(path) for _ in range(5)]
+    a, b, c, d, st = conns
+    assert a.claim(1, 600, name="a") == {"event": "admitted"}
+    assert b.claim(2, 400) == {"event": "queued", "position": 1}
+    assert c.claim(3, 16) == {"event": "queued", "position": 2}
+    refused = {"event": "refused", "max_claim": 900 * M, "reserve": 100 * M}
+    assert d.claim(4, 1 << 40) == refused and d.recv() is None
+    kill = tmp_path / unit(1) / "cgroup.kill"
+    kill.parent.mkdir()
+    kill.touch()
+    a.close()
+    assert b.recv() == {"event": "admitted"}
+    assert c.recv() == {"event": "admitted"}
+    assert kill.read_text() == "1"
+    status = st.send({"op": "status"}).recv()
+    assert [job["unit"] for job in status["running"]] == [unit(2), unit(3)]
+    assert status["queued"] == [] and status["unused_claims"] == 416 * M
+    for conn in conns:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "msg", [[1], {}, {"op": "claim", "mem": 64 * M}, {"op": "x"}, "y" * 9000]
+)
+def test_bad_request_closes_the_connection(path: str, msg: Any) -> None:
+    conn = Conn(path)
+    with contextlib.suppress(BrokenPipeError):
+        conn.send(msg)
+    with contextlib.suppress(ConnectionResetError):
+        assert conn.recv() is None
+    conn.close()
+
+
+def test_client_that_leaves_while_queued_is_forgotten(path: str) -> None:
+    a, b, c = Conn(path), Conn(path), Conn(path)
+    a.claim(1, 600)
+    b.claim(2, 400)
+    b.close()
+    assert c.claim(3, 200) == {"event": "admitted"}
+    a.close()
+    c.close()
+
+
+def test_status_command_prints_the_reply(path: str) -> None:
+    conns = []
+    for n in range(1, 201):
+        conns.append(Conn(path))
+        assert conns[-1].claim(n, 600, name="n" * 200)
+    proc = run_cli("memgate.memrun", "--status", "--socket", path)
+    status = json.loads(proc.stdout)
+    assert len(status["running"]) == 1 and len(status["queued"]) == 199
+    for conn in conns:
+        conn.close()
+
+
+def test_status_command_rejects_a_cut_reply(tmp_path: Path) -> None:
+    path = str(tmp_path / "s")
+
+    def serve(lsock: socket.socket) -> None:
+        conn, _ = lsock.accept()
+        with conn:
+            conn.recv(4096)
+            conn.sendall(b'{"mem_total": 123')
+
+    with memgated.listen(path) as lsock:
+        thread = threading.Thread(target=serve, args=(lsock,))
+        thread.start()
+        proc = run_cli("memgate.memrun", "--status", "--socket", path)
+        thread.join()
+    assert proc.returncode == 97 and "truncated" in proc.stderr
+
+
+def test_listen_owns_the_path(tmp_path: Path) -> None:
+    file = tmp_path / "s"
+    path = str(file)
+    with socket.socket(socket.AF_UNIX) as stale:
+        stale.bind(path)
+    with memgated.listen(path):
+        proc = run_cli("memgate.memgated", "--socket", path)
+        assert proc.returncode == 1 and "already running" in proc.stderr
+        Conn(path).close()
+    assert not file.exists()
+    file.write_text("data")
+    with pytest.raises(SystemExit), memgated.listen(path):
+        pass
+    assert file.read_text() == "data"
+
+
+def test_bad_reserve_exits_2(tmp_path: Path) -> None:
+    args = ("--socket", tmp_path / "s", "--reserve", "100%")
+    assert run_cli("memgate.memgated", *args).returncode == 2
+
+
+def test_daemon_process_starts_private_and_stops_clean(tmp_path: Path) -> None:
+    file = tmp_path / "s"
+    cmd = [sys.executable, "-m", "memgate.memgated", "--socket", str(file)]
+    env = {**os.environ, "PYTHONPATH": SRC}
+    daemon = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE)
+    assert daemon.stdout is not None and daemon.stdout.readline()
+    assert file.stat().st_mode & 0o077 == 0
+    daemon.terminate()
+    assert daemon.wait(timeout=10) == 0 and not file.exists()
+    daemon.stdout.close()

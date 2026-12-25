@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from helpers import M, write_stat
 
 from memgate import common
-
-M = 1 << 20
 
 
 def test_parse_sizes() -> None:
@@ -24,9 +22,7 @@ def test_parse_sizes() -> None:
             common.parse_reserve(spec, 2 * M)
 
 
-def test_mem_limits_cgroup_cap(
-    tmp_path: Path, write_stat: Callable[[Path, int], None]
-) -> None:
+def test_mem_limits_cgroup_cap(tmp_path: Path) -> None:
     total, _ = common.mem_limits(str(tmp_path))
     (tmp_path / "memory.max").write_text(f"{total // 2}\n")
     write_stat(tmp_path, 1024)

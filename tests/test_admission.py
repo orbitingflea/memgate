@@ -1,0 +1,202 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from helpers import M, unit, write_stat
+
+from memgate._admission import KILL_WINDOW, REFUSE_GRACE, Admission, Job
+
+
+class Host:
+    """An Admission over a fake machine with 1000M total and a 100M reserve."""
+
+    def __init__(self, slice_dir: Path) -> None:
+        self.slice_dir = slice_dir
+        self.total = self.avail = 1000 * M
+        self.wall, self.mono = 5000.0, 100.0
+        self.on_limits: Callable[[], None] = lambda: None
+        self.admission = Admission(
+            "100M",
+            str(slice_dir),
+            self._limits,
+            clock=lambda: self.wall,
+            mono_clock=lambda: self.mono,
+        )
+
+    def _limits(self) -> tuple[int, int]:
+        self.on_limits()
+        return self.total, self.avail
+
+    def submit(self, n: int, mem: int) -> Job:
+        return self.admission.submit(f"j{n}", mem * M, unit(n))
+
+    def step(self) -> list[tuple[str, str]]:
+        return [(job.name, ev["event"]) for job, ev in self.admission.step()]
+
+    def run(self, n: int, mem: int) -> Job:
+        job = self.submit(n, mem)
+        assert self.step() == [(f"j{n}", "admitted")]
+        return job
+
+    def scope(self, n: int) -> Path:
+        return self.slice_dir / unit(n)
+
+
+@pytest.fixture
+def host(tmp_path: Path) -> Host:
+    return Host(tmp_path)
+
+
+def test_admits_in_fifo_order(host: Host) -> None:
+    first = host.run(1, 600)
+    host.submit(2, 400)
+    host.submit(3, 16)
+    assert host.step() == []
+    host.admission.release(first)
+    assert host.step() == [("j2", "admitted"), ("j3", "admitted")]
+
+
+def test_impossible_claim_is_refused_from_anywhere_in_the_queue(host: Host) -> None:
+    host.run(1, 600)
+    host.submit(2, 400)
+    host.submit(3, 901)
+    [(job, event)] = host.admission.step()
+    assert job.name == "j3"
+    assert event == {"event": "refused", "max_claim": 900 * M, "reserve": 100 * M}
+    assert [job.name for job in host.admission.queue] == ["j2"]
+
+
+@pytest.mark.parametrize("mem", [True, None, 1.5, 16 * M - 1, -1])
+def test_bad_size_is_rejected(host: Host, mem: Any) -> None:
+    with pytest.raises(ValueError):
+        host.admission.submit("", mem, unit(1))
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "x.scope",
+        unit(1) + "\n",
+        "../" + unit(1),
+        "Worker-1-00000000.scope",
+        "-bad-1-00000000.scope",
+        "a" * 33 + "-1-00000000.scope",
+    ],
+)
+def test_bad_unit_is_rejected(host: Host, bad: str) -> None:
+    with pytest.raises(ValueError):
+        host.admission.submit("", 64 * M, bad)
+
+
+def test_unit_is_reusable_only_after_its_kill_window(host: Host) -> None:
+    job = host.run(1, 64)
+    with pytest.raises(ValueError):
+        host.submit(1, 64)
+    host.admission.release(job)
+    with pytest.raises(ValueError):
+        host.submit(1, 64)
+    host.mono += KILL_WINDOW
+    host.step()
+    host.run(1, 64)
+
+
+def test_released_scope_is_killed_even_if_it_appears_late(host: Host) -> None:
+    host.admission.release(host.run(1, 64))
+    host.scope(1).mkdir()
+    kill = host.scope(1) / "cgroup.kill"
+    host.step()
+    assert not kill.exists()
+    kill.touch()
+    host.step()
+    assert kill.read_text() == "1"
+
+
+def test_queued_release_kills_nothing(host: Host) -> None:
+    host.run(1, 600)
+    waiting = host.submit(2, 400)
+    host.step()
+    host.admission.release(waiting)
+    assert not host.admission.queue and not host.admission.dying
+
+
+def test_used_memory_is_not_counted_twice(host: Host) -> None:
+    host.run(1, 500)
+    host.avail = 300 * M
+    write_stat(host.scope(1), 200 * M)
+    b = host.admission.budget()
+    assert (b.unused_claims, b.max_claim) == (300 * M, 400 * M)
+
+
+def test_keeper_memory_counts_for_max_claim_only(host: Host) -> None:
+    host.run(1, 500)
+    host.avail = 300 * M
+    write_stat(host.scope(1), 208 * M)
+    write_stat(host.scope(1) / "job", 200 * M)
+    b = host.admission.budget()
+    assert (b.unused_claims, b.max_claim) == (300 * M, 408 * M)
+
+
+def test_job_growing_while_memory_is_read_gets_no_credit(host: Host) -> None:
+    host.run(1, 600)
+    host.avail = 600 * M
+    host.on_limits = lambda: write_stat(host.scope(1), 400 * M)
+    b = host.admission.budget()
+    assert (b.unused_claims, b.max_claim) == (600 * M, 900 * M)
+
+
+def test_dying_memory_keeps_the_head_queued(host: Host) -> None:
+    host.admission.release(host.run(1, 400))
+    write_stat(host.scope(1), 400 * M)
+    host.avail = 400 * M
+    host.on_limits = lambda: (host.scope(1) / "memory.stat").unlink(missing_ok=True)
+    assert host.admission.budget().max_claim == 700 * M
+    write_stat(host.scope(1), 400 * M)
+    job = host.submit(2, 500)
+    assert host.step() == [] and job.unfit_since is None
+
+
+def test_reserve_above_shrunk_total_admits_nothing(host: Host) -> None:
+    host.total = host.avail = 90 * M
+    b = host.admission.budget()
+    assert (b.reserve, b.max_claim) == (90 * M, 0)
+
+
+def test_short_memory_dips_do_not_refuse_the_head(host: Host) -> None:
+    host.run(1, 300)
+    host.submit(2, 500)
+    host.submit(3, 100)
+    for avail in (500, 700, 500):
+        host.avail = avail * M
+        assert host.step() == []
+        host.mono += REFUSE_GRACE - 1
+    host.avail = 1000 * M
+    assert host.step() == [("j2", "admitted"), ("j3", "admitted")]
+
+
+def test_lasting_memory_loss_refuses_the_head(host: Host) -> None:
+    host.run(1, 200)
+    write_stat(host.scope(1), 100 * M)
+    host.avail = 400 * M
+    host.submit(2, 500)
+    host.submit(3, 100)
+    assert host.step() == []
+    host.mono += REFUSE_GRACE
+    assert host.step() == [("j2", "refused"), ("j3", "admitted")]
+
+
+def test_status_times_survive_a_wall_clock_jump(host: Host) -> None:
+    host.run(1, 600)
+    host.submit(2, 400)
+    host.mono += 10
+    host.wall -= 1000
+    st = host.admission.status()
+    assert st["now"] == host.wall and st["mem_total"] == 1000 * M
+    j1 = {"name": "j1", "mem": 600 * M, "unit": unit(1)}
+    j2 = {"name": "j2", "mem": 400 * M, "unit": unit(2)}
+    then = host.wall - 10
+    assert st["running"] == [{**j1, "queued_at": then, "started_at": then}]
+    assert st["queued"] == [{**j2, "queued_at": then, "started_at": None}]

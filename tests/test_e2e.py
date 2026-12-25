@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from helpers import SRC
 
-SRC = str(Path(__file__).resolve().parents[1] / "src")
 HOG = "b = bytearray(200 << 20)\nfor i in range(0, len(b), 4096): b[i] = 1\n"
 Memrun = Callable[..., "subprocess.Popen[str]"]
 

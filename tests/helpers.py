@@ -18,12 +18,12 @@ def unit(n: int) -> str:
 
 @contextlib.contextmanager
 def running(cmd: Sequence[str], **kw: Any) -> Generator[subprocess.Popen[Any]]:
-    """Kill cmd and close its pipes when the block ends."""
+    """Stop cmd and close its pipes when the block ends."""
     with subprocess.Popen(cmd, **kw) as proc:
         try:
             yield proc
         finally:
-            proc.kill()
+            proc.terminate()
 
 
 def write_stat(cg: Path, anon: int) -> None:

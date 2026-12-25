@@ -60,12 +60,11 @@ class Admission:
         return job
 
     def release(self, job: Job) -> None:
-        """Forget a job whose client left, killing its scope if it was admitted."""
+        """Forget a job whose client left; step() kills its scope if it ran."""
         if job in self.queue:
             self.queue.remove(job)
         elif job in self.running:
             self.running.remove(job)
-            job.scope.kill()
             self.dying[job.scope] = self.mono_clock() + KILL_WINDOW
 
     def step(self) -> list[tuple[Job, dict[str, Any]]]:

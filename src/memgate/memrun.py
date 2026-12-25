@@ -1,12 +1,4 @@
-"""Client for memgated: reserve memory and run a command in a capped systemd scope.
-
-Usage:
-  memrun --mem SIZE [--name NAME] [--quiet] [--socket PATH]
-         [--stats-file PATH] [--pass-fd FD ...] -- CMD [ARGS...]
-  memrun --status [--socket PATH]
-
-Targets Linux cgroup v2 with systemd --user >= 254 (Ubuntu 24.04+).
-"""
+"""Client for memgated: reserve memory and run a command in a capped systemd scope."""
 
 from __future__ import annotations
 

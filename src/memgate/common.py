@@ -1,7 +1,4 @@
-"""Shared parsing, cgroup memory reading, and Unix socket identity helpers for memgate.
-
-Targets Linux cgroup v2 with systemd --user >= 254 (Ubuntu 24.04+).
-"""
+"""Shared parsing, cgroup memory reading, and Unix socket identity helpers for memgate."""
 
 from __future__ import annotations
 
@@ -77,7 +74,7 @@ def mem_limits(cg: str = "/sys/fs/cgroup") -> tuple[int, int]:
             cap = int(f.read())
     except (OSError, ValueError):
         return total, avail
-    cap_total = min(total, max(0, cap))
+    cap_total = min(total, cap)
     try:
         used = read_non_reclaimable(cg)
     except (OSError, ValueError):

@@ -12,7 +12,17 @@ def test_parse_sizes() -> None:
     assert common.parse_claim("1.5g") == 1536 * M
     assert common.parse_claim("32MiB") == common.parse_claim("32mb") == 32 * M
     assert common.parse_claim(str(16 * M + 1)) == 16 * M
-    for spec in ["15M", "-1G", "inf", "nan", "1X", "", "1e9", "9" * 400 + "G"]:
+    for spec in [
+        "15M",
+        "20000000ib",
+        "-1G",
+        "inf",
+        "nan",
+        "1X",
+        "",
+        "1e9",
+        "9" * 400 + "G",
+    ]:
         with pytest.raises(ValueError):
             common.parse_claim(spec)
     assert common.parse_reserve("15%", 1000) == 150

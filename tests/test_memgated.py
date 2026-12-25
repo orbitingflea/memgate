@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -100,6 +101,15 @@ def test_bad_request_closes_the_connection(path: str) -> None:
     probe = Conn(path)
     assert probe.send({"op": "status"}).recv()["running"] == []
     probe.close()
+
+
+def test_request_limit_spans_reads(path: str) -> None:
+    conn = Conn(path)
+    conn.sock.sendall(b"{" + b" " * 4000)
+    time.sleep(0.1)
+    conn.sock.sendall(b" " * 4000 + b'"op": "status"}\n')
+    assert conn.recv() is None
+    conn.close()
 
 
 def test_client_that_leaves_while_queued_is_forgotten(path: str) -> None:

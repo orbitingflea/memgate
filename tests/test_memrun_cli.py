@@ -24,6 +24,8 @@ CMD = ("--", "true")
         (RUN, 2),
         (CMD, 2),
         ((*STATUS, "--stats-file", "s"), 2),
+        ((*STATUS, "--name", "n"), 2),
+        ((*STATUS, "--quiet"), 2),
         ((*STATUS, *CMD), 2),
     ],
 )

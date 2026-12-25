@@ -4,14 +4,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from helpers import M, unit
 
 from memgate import _cgroup
-
-M = 1 << 20
-
-
-def unit(n: int) -> str:
-    return f"memrun-{n}-{n:08x}.scope"
 
 
 def test_scope_parse_rejects_invalid_units(tmp_path: Path) -> None:

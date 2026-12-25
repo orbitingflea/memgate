@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from helpers import SRC, M, unit
+from helpers import SRC, M, running, unit
 
 from memgate import memgated, memrun
 from memgate._admission import Admission
@@ -31,13 +31,16 @@ def path(tmp_path: Path) -> Iterator[str]:
             server.serve_once(0.01)
 
     with memgated.listen(path) as lsock:
-        thread = threading.Thread(
-            target=serve, args=(memgated.Server(lsock, admission),)
-        )
+        server = memgated.Server(lsock, admission)
+        thread = threading.Thread(target=serve, args=(server,))
         thread.start()
         yield path
         stop.set()
         thread.join()
+        for key in server.sel.get_map().values():
+            if key.data:
+                key.data.sock.close()
+        server.sel.close()
 
 
 class Conn:
@@ -212,9 +215,8 @@ def test_daemon_process_starts_private_and_stops_clean(tmp_path: Path) -> None:
     file = tmp_path / "s"
     cmd = [sys.executable, "-m", "memgate.memgated", "--socket", str(file)]
     env = {**os.environ, "PYTHONPATH": SRC}
-    daemon = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE)
-    assert daemon.stdout is not None and daemon.stdout.readline()
-    assert file.stat().st_mode & 0o077 == 0
-    daemon.terminate()
-    assert daemon.wait(timeout=10) == 0 and not file.exists()
-    daemon.stdout.close()
+    with running(cmd, env=env, stdout=subprocess.PIPE) as daemon:
+        assert daemon.stdout is not None and daemon.stdout.readline()
+        assert file.stat().st_mode & 0o077 == 0
+        daemon.terminate()
+        assert daemon.wait(timeout=10) == 0 and not file.exists()

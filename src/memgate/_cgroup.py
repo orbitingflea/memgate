@@ -63,14 +63,13 @@ class Scope:
         except (OSError, ValueError):
             return False
 
-    def terminate_job(self, signaled: set[int]) -> None:
+    def terminate_job(self, *, skip: int) -> None:
         for root, _dirs, _files in os.walk(self.job):
             try:
                 with open(f"{root}/cgroup.procs") as f:
-                    pids = {int(line) for line in f} - signaled
+                    pids = {int(line) for line in f} - {skip}
             except OSError:
                 continue
-            signaled |= pids
             for pid in pids:
                 with contextlib.suppress(OSError):
                     os.kill(pid, signal.SIGTERM)

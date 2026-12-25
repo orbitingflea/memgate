@@ -29,26 +29,29 @@ TERM_GRACE = 1.0
 SI_KERNEL = 0x80
 SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGCHLD}
 
-GUARD = """die() { echo "memrun-guard: $1" >&2; exit 125; }
-claim=$1 unit=$2 parent=$3 split=$4
+GUARD = """(
+    die() { echo "memrun-guard: $1" >&2; exit 1; }
+    claim=$1 unit=$2 parent=$3 split=$4
+    cg=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)
+    case "$cg" in */memgate.slice/"$unit") ;; *) die "expected scope $unit" ;; esac
+    [ "$PPID" = "$parent" ] || die "parent memrun exited"
+    if [ "$split" ]; then
+        mkdir "$cg/job" "$cg/keep" &&
+            (
+                trap "" HUP INT QUIT TERM
+                tail -f /dev/null --pid="$parent" </dev/null >/dev/null 2>&1 &
+                echo $! >"$cg/keep/cgroup.procs"
+            ) &&
+            echo 0 >"$cg/job/cgroup.procs" &&
+            echo $$ >"$cg/job/cgroup.procs" &&
+            echo +memory >"$cg/cgroup.subtree_control" &&
+            echo 1 >"$cg/job/memory.oom.group" &&
+            echo "$claim" >"$cg/job/memory.max" || die "cannot set up job cgroup"
+        cg=$cg/job
+    fi
+    [ "$(cat "$cg/memory.max")" = "$claim" ] || die "memory.max != $claim"
+) || exit 125
 shift 4
-cg=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)
-case "$cg" in */memgate.slice/"$unit") ;; *) die "expected scope $unit" ;; esac
-[ "$PPID" = "$parent" ] || die "parent memrun exited"
-if [ "$split" ]; then
-    mkdir "$cg/job" "$cg/keep" &&
-        (
-            trap "" HUP INT QUIT TERM
-            sleep infinity </dev/null >/dev/null 2>&1 &
-            echo $! >"$cg/keep/cgroup.procs"
-        ) &&
-        echo $$ >"$cg/job/cgroup.procs" &&
-        echo +memory >"$cg/cgroup.subtree_control" &&
-        echo 1 >"$cg/job/memory.oom.group" &&
-        echo "$claim" >"$cg/job/memory.max" || die "cannot set up job cgroup"
-    cg=$cg/job
-fi
-[ "$(cat "$cg/memory.max")" = "$claim" ] || die "memory.max != $claim"
 exec "$@"
 """
 
@@ -68,12 +71,11 @@ def _write_stats(path: str, data: dict[str, object]) -> None:
 
 def _terminate(proc: subprocess.Popen[bytes], scope: Scope) -> None:
     proc.terminate()
-    signaled = {proc.pid}
+    scope.terminate_job(skip=proc.pid)
     deadline = time.monotonic() + TERM_GRACE
     while time.monotonic() < deadline and (
         proc.poll() is None or scope.job_populated()
     ):
-        scope.terminate_job(signaled)
         time.sleep(0.02)
     scope.kill_job()
     proc.kill()

@@ -139,6 +139,16 @@ def test_sigterm_reaches_descendants_then_kills(
         assert data["returncode"] == 143 and data["peak_bytes"] > 0
 
 
+def test_sigterm_handler_can_run_commands(memrun: Memrun, tmp_path: Path) -> None:
+    ready, saved = tmp_path / "ready", tmp_path / "saved"
+    trap = f"trap 'sleep 0.3 && touch {saved}; exit' TERM"
+    loop = "while :; do sleep 0.05; done"
+    proc = memrun("sh", "-c", f"{trap}; touch {ready}; {loop}")
+    _wait_for(ready)
+    proc.terminate()
+    assert proc.wait(timeout=20) == 143 and saved.exists()
+
+
 def test_group_sigterm_keeps_stats(
     memrun: Memrun, stats: Path | None, tmp_path: Path
 ) -> None:
@@ -228,8 +238,11 @@ def test_environment_and_nesting(
 ) -> None:
     env = {k: v for k, v in _env().items() if not k.startswith(("LC_", "LANG"))}
     env["PYTHONCOERCECLOCALE"] = "0"
+    names = ("cg", "claim", "unit", "parent", "split")
+    env |= {name: "mine" for name in names}
     out, _ = memrun("env", env=env).communicate(timeout=20)
     assert "LC_CTYPE" not in out and "MEMRUN_JOB=memrun-" in out
+    assert {f"{name}=mine" for name in names} <= set(out.splitlines())
     script = tmp_path / "no-shebang"
     script.write_text("cat /proc/self/cgroup\n")
     script.chmod(0o755)

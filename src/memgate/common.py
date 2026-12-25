@@ -17,7 +17,7 @@ UID = os.getuid()
 UNIT_RE = re.compile(r"[a-z][a-z0-9-]{0,31}-[0-9]+-[0-9a-f]{8}\.scope")
 SLICE = f"/sys/fs/cgroup/user.slice/user-{UID}.slice/user@{UID}.service"
 SLICE += "/memgate.slice"
-UNITS = {"": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40}
+UNITS = {"k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40}
 NONRECLAIM = ["anon", "shmem", "slab_unreclaimable", "kernel_stack", "pagetables"]
 
 
@@ -34,8 +34,8 @@ def fail(code: int, msg: object) -> NoReturn:
 
 
 def parse_size(spec: str) -> int:
-    m = re.fullmatch(r"([0-9]*\.?[0-9]+)([kmgt]?)(i?b)?", spec.strip().lower())
-    if not m or not math.isfinite(size := float(m[1]) * UNITS[m[2]]):
+    m = re.fullmatch(r"([0-9]*\.?[0-9]+)(?:([kmgt])(?:i?b)?|b)?", spec.strip().lower())
+    if not m or not math.isfinite(size := float(m[1]) * UNITS.get(m[2], 1)):
         raise ValueError(f"bad size {spec!r}")
     return int(size)
 

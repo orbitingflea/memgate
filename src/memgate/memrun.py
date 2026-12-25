@@ -10,7 +10,7 @@ import secrets
 import signal
 import socket
 import sys
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 
 from memgate._cgroup import in_job
 from memgate._launch import launch
@@ -24,15 +24,16 @@ from memgate.common import (
 )
 
 
-def connect(path: str) -> socket.socket:
-    sock = socket.socket(socket.AF_UNIX)
-    try:
-        sock.connect(path)
-    except OSError as e:
-        fail(97, f"daemon unreachable at {path}: {e.strerror}")
-    if peer_uid(sock) != UID:
-        fail(97, f"daemon at {path} runs as another user")
-    return sock
+@contextlib.contextmanager
+def connect(path: str) -> Generator[socket.socket]:
+    with socket.socket(socket.AF_UNIX) as sock:
+        try:
+            sock.connect(path)
+        except OSError as e:
+            fail(97, f"daemon unreachable at {path}: {e.strerror}")
+        if peer_uid(sock) != UID:
+            fail(97, f"daemon at {path} runs as another user")
+        yield sock
 
 
 def parse_fd(spec: str) -> int:
@@ -114,7 +115,7 @@ def main(argv: Sequence[str]) -> int:
     parser.add_argument("argv", nargs=argparse.REMAINDER)
     a = parser.parse_args(argv)
     if a.status:
-        if a.mem or a.stats_file or a.pass_fd or a.argv:
+        if a.mem or a.name or a.quiet or a.stats_file or a.pass_fd or a.argv:
             parser.error("--status cannot be combined with run options or a command")
         return status(a.socket)
     if not a.mem:

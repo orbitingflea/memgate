@@ -20,5 +20,9 @@ jobs:
         run: ruff check src tests
       - name: Type check (pyrefly)
         run: pyrefly check src tests
+      - name: Start systemd user manager
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
       - name: Tests (pytest)
         run: pytest -q

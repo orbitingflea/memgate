@@ -1,0 +1,243 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+SRC = str(Path(__file__).resolve().parents[1] / "src")
+HOG = "b = bytearray(200 << 20)\nfor i in range(0, len(b), 4096): b[i] = 1\n"
+Memrun = Callable[..., "subprocess.Popen[str]"]
+
+
+def _user_scopes_work() -> bool:
+    probe = ["systemd-run", "--user", "--scope", "--quiet", "true"]
+    try:
+        proc = subprocess.run(probe, check=False, capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
+pytestmark = pytest.mark.skipif(
+    "CI" not in os.environ and not _user_scopes_work(),
+    reason="needs a systemd user manager",
+)
+
+
+def _env() -> dict[str, str]:
+    return {**os.environ, "PYTHONPATH": SRC}
+
+
+@pytest.fixture(scope="module")
+def sock(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+    path = str(tmp_path_factory.mktemp("e2e") / "s")
+    daemon = subprocess.Popen(
+        [sys.executable, "-m", "memgate.memgated", "--reserve", "0%", "--socket", path],
+        env=_env(),
+        stdout=subprocess.PIPE,
+    )
+    assert daemon.stdout is not None and daemon.stdout.readline()
+    yield path
+    daemon.terminate()
+    assert daemon.wait(timeout=5) == 0
+    assert not os.path.exists(path)
+
+
+@pytest.fixture(params=["plain", "stats"])
+def stats(request: pytest.FixtureRequest, tmp_path: Path) -> Path | None:
+    return tmp_path / "stats.json" if request.param == "stats" else None
+
+
+@pytest.fixture
+def memrun(sock: str, stats: Path | None) -> Memrun:
+    def _start(*cmd: object, opts: tuple[str, ...] = (), **kw: Any) -> Any:
+        stats_opts = ("--stats-file", str(stats)) if stats else ()
+        argv = [sys.executable, "-m", "memgate.memrun", "--socket", sock, "--quiet"]
+        argv += ["--mem", "64M", *stats_opts, *opts, "--", *map(str, cmd)]
+        defaults: dict[str, Any] = {
+            "env": _env(),
+            "text": True,
+            "start_new_session": True,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+        }
+        return subprocess.Popen(argv, **{**defaults, **kw})
+
+    return _start
+
+
+def _shim(tmp_path: Path, name: str, body: str) -> dict[str, str]:
+    shim = tmp_path / "bin" / name
+    shim.parent.mkdir()
+    shim.write_text(f"#!/bin/sh\n{body}\n")
+    shim.chmod(0o755)
+    return {**_env(), "PATH": f"{shim.parent}:{os.environ['PATH']}"}
+
+
+def _wait_for(path: Path) -> None:
+    deadline = time.monotonic() + 10
+    while not path.exists():
+        assert time.monotonic() < deadline, f"{path} never appeared"
+        time.sleep(0.01)
+
+
+@pytest.mark.parametrize(
+    ("script", "code"), [("exit 7", 7), ("exit 125", 125), ("kill -KILL $$", 137)]
+)
+def test_exit_status(
+    memrun: Memrun, stats: Path | None, script: str, code: int
+) -> None:
+    assert memrun("sh", "-c", script).wait(timeout=20) == code
+    if stats:
+        data = json.loads(stats.read_text())
+        assert data["returncode"] == code and data["oom_killed"] is False
+        assert data["claim_bytes"] == 64 << 20 and 0 < data["peak_bytes"] < 32 << 20
+
+
+def test_oom(memrun: Memrun, stats: Path | None) -> None:
+    script = 'sleep 60 & "$@"; sleep 60'
+    proc = memrun("sh", "-c", script, "sh", sys.executable, "-c", HOG)
+    _, err = proc.communicate(timeout=20)
+    assert proc.returncode == 99 and "retry with a larger --mem" in err
+    if stats:
+        data = json.loads(stats.read_text())
+        assert data["oom_killed"] is True and data["returncode"] == 99
+        assert 60 << 20 < data["peak_bytes"] <= 64 << 20
+
+
+def test_exec_matches_shell(memrun: Memrun, tmp_path: Path) -> None:
+    script = tmp_path / "no-shebang"
+    script.write_text("echo ran $1\n")
+    assert memrun(script).wait(timeout=20) == 126
+    assert memrun("/nonexistent/command").wait(timeout=20) == 127
+    script.chmod(0o755)
+    assert memrun(script, "x").communicate(timeout=20)[0] == "ran x\n"
+
+
+def test_sigterm_reaches_descendants_then_kills(
+    memrun: Memrun, stats: Path | None, tmp_path: Path
+) -> None:
+    ready, term = tmp_path / "ready", tmp_path / "term"
+    loop = "while :; do sleep 0.05; done"
+    polite = f"trap 'touch {term}; exit' TERM; touch {ready}; {loop}"
+    proc = memrun("sh", "-c", f"({polite}) & (trap '' TERM; {loop}) & wait")
+    _wait_for(ready)
+    proc.terminate()
+    proc.communicate(timeout=20)
+    assert proc.returncode == 143 and term.exists()
+    if stats:
+        data = json.loads(stats.read_text())
+        assert data["returncode"] == 143 and data["peak_bytes"] > 0
+
+
+def test_group_sigterm_keeps_stats(
+    memrun: Memrun, stats: Path | None, tmp_path: Path
+) -> None:
+    ready = tmp_path / "ready"
+    proc = memrun("sh", "-c", f"touch {ready}; sleep 60")
+    _wait_for(ready)
+    os.killpg(proc.pid, signal.SIGTERM)
+    assert proc.wait(timeout=20) == 143
+    if stats:
+        assert json.loads(stats.read_text())["peak_bytes"] > 0
+
+
+def test_sigint_is_forwarded(memrun: Memrun, tmp_path: Path) -> None:
+    ready = tmp_path / "ready"
+    code = (
+        "import pathlib, sys, time\n"
+        "try:\n"
+        "    pathlib.Path(sys.argv[1]).touch(); time.sleep(60)\n"
+        "except KeyboardInterrupt:\n"
+        "    sys.exit(5)\n"
+    )
+    proc = memrun(sys.executable, "-c", code, ready)
+    _wait_for(ready)
+    proc.send_signal(signal.SIGINT)
+    assert proc.wait(timeout=20) == 5
+
+
+def test_leftover_processes_are_killed(memrun: Memrun, tmp_path: Path) -> None:
+    pid = tmp_path / "pid"
+    script = f"(trap '' TERM; echo $$ >{pid}; while :; do sleep 0.1; done) & "
+    script += f"while ! [ -s {pid} ]; do sleep 0.01; done; exit 3"
+    proc = memrun("setsid", "sh", "-c", script)
+    assert proc.communicate(timeout=10)[0] == "" and proc.returncode == 3
+
+
+@pytest.mark.parametrize(("sig", "code"), [("TERM", 143), ("INT", 4)])
+def test_signal_during_teardown(
+    memrun: Memrun, stats: Path | None, tmp_path: Path, sig: str, code: int
+) -> None:
+    systemctl = shutil.which("systemctl")
+    env = _shim(tmp_path, "systemctl", f'kill -{sig} $PPID; exec {systemctl} "$@"')
+    assert memrun("sh", "-c", "exit 4", env=env).wait(timeout=20) == code
+    if stats:
+        assert json.loads(stats.read_text())["returncode"] == code
+
+
+@pytest.mark.parametrize(
+    "shim", ["exit 1", 'while [ "$1" != -- ]; do shift; done; "$@"']
+)
+def test_command_never_runs_outside_its_scope(
+    memrun: Memrun, stats: Path | None, tmp_path: Path, shim: str
+) -> None:
+    ran = tmp_path / "ran"
+    proc = memrun("touch", ran, env=_shim(tmp_path, "systemd-run", shim))
+    assert proc.wait(timeout=20) != 0 and not ran.exists()
+    if stats:
+        assert proc.returncode == 125 and not stats.exists()
+
+
+def test_inherited_ignored_sigchld(memrun: Memrun) -> None:
+    prev = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        proc = memrun("sh", "-c", "exit 6", restore_signals=False)
+    finally:
+        signal.signal(signal.SIGCHLD, prev)
+    assert proc.wait(timeout=20) == 6
+
+
+def test_command_sees_no_extra_children_or_fds(memrun: Memrun) -> None:
+    code = (
+        "import os\n"
+        "try: os.waitpid(-1, os.WNOHANG); print('child')\n"
+        "except ChildProcessError: print('none')\n"
+        "fds = map(int, os.listdir('/proc/self/fd'))\n"
+        "print(sorted(fd for fd in fds if os.path.exists(f'/proc/self/fd/{fd}')))\n"
+    )
+    r, w = os.pipe()
+    with os.fdopen(r), os.fdopen(w, "w"):
+        opts = ("--pass-fd", str(r))
+        proc = memrun(sys.executable, "-c", code, opts=opts, pass_fds=(r, w))
+        out, err = proc.communicate(timeout=20)
+        assert out == f"none\n{[0, 1, 2, r]}\n", err
+
+
+def test_environment_and_nesting(
+    memrun: Memrun, stats: Path | None, tmp_path: Path
+) -> None:
+    env = {k: v for k, v in _env().items() if not k.startswith(("LC_", "LANG"))}
+    env["PYTHONCOERCECLOCALE"] = "0"
+    out, _ = memrun("env", env=env).communicate(timeout=20)
+    assert "LC_CTYPE" not in out and "MEMRUN_JOB=memrun-" in out
+    script = tmp_path / "no-shebang"
+    script.write_text("cat /proc/self/cgroup\n")
+    script.chmod(0o755)
+    nested = [sys.executable, "-m", "memgate.memrun", "--mem", "4T", "--"]
+    inner, err = memrun(*nested, script).communicate(timeout=20)
+    assert inner.count("/memrun-") == 1, err
+    if stats:
+        inner_stats = tmp_path / "inner.json"
+        nested = [*nested[:-1], "--stats-file", str(inner_stats), "--"]
+        assert memrun(*nested, "true").wait(timeout=20) == 0
+        assert not inner_stats.exists()

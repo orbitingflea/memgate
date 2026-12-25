@@ -1,4 +1,4 @@
-"""Systemd scope launcher, child signal reaping, and atomic stats writer."""
+"""Run a command in a capped systemd scope and report how it ended."""
 
 from __future__ import annotations
 
@@ -7,71 +7,58 @@ import json
 import os
 import signal
 import subprocess
-import sys
 import tempfile
 import time
 from collections.abc import Sequence
-from typing import Literal
 
 from memgate._cgroup import Scope, systemctl
-from memgate.common import fail, warn
+from memgate.common import SLICE, fail, warn
 
-SYSTEMD_RUN_BASE = [
+SYSTEMD_RUN = [
     "systemd-run",
     "--user",
     "--scope",
     "--quiet",
     "--expand-environment=no",
     "--slice=memgate.slice",
-    "-p",
-    "MemorySwapMax=0",
-    "-p",
-    "TimeoutStopSec=2s",
-]
-SYSTEMD_RUN = [*SYSTEMD_RUN_BASE, "-p", "OOMPolicy=kill"]
-SYSTEMD_RUN_STATS = [
-    *SYSTEMD_RUN_BASE,
-    "-p",
-    "OOMPolicy=continue",
-    "-p",
-    "Delegate=memory",
+    "--property=MemorySwapMax=0",
+    "--property=TimeoutStopSec=2s",
 ]
 KEEP_CAP = 8 << 20
 TERM_GRACE = 1.0
 SI_KERNEL = 0x80
-GUARD_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_guard.py")
+SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGCHLD}
 
-CAP_GUARD = """die() { echo "memrun-guard: $1" >&2; exit 125; }
+GUARD = """die() { echo "memrun-guard: $1" >&2; exit 125; }
+claim=$1 unit=$2 parent=$3 split=$4
+shift 4
 cg=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)
-case "$cg" in */memgate.slice/"$2") ;; *) die "expected scope $2" ;; esac
-[ "$(cat "$cg/memory.max" 2>/dev/null)" = "$1" ] || die "memory.max != $1"
-ppid=; while read -r k v; do [ "$k" = "PPid:" ] && ppid=$v && break; done < /proc/self/status
-[ "$ppid" = "$3" ] || die "parent memrun exited"
-shift 3
-exec "$@" """
+case "$cg" in */memgate.slice/"$unit") ;; *) die "expected scope $unit" ;; esac
+[ "$PPID" = "$parent" ] || die "parent memrun exited"
+if [ "$split" ]; then
+    mkdir "$cg/job" "$cg/keep" &&
+        (
+            trap "" HUP INT QUIT TERM
+            sleep infinity </dev/null >/dev/null 2>&1 &
+            echo $! >"$cg/keep/cgroup.procs"
+        ) &&
+        echo $$ >"$cg/job/cgroup.procs" &&
+        echo +memory >"$cg/cgroup.subtree_control" &&
+        echo 1 >"$cg/job/memory.oom.group" &&
+        echo "$claim" >"$cg/job/memory.max" || die "cannot set up job cgroup"
+    cg=$cg/job
+fi
+[ "$(cat "$cg/memory.max")" = "$claim" ] || die "memory.max != $claim"
+exec "$@"
+"""
 
 
-def write_stats(
-    path: str,
-    unit: str,
-    claim: int,
-    peak: int | None,
-    oom: bool,
-    returncode: int,
-) -> None:
-    data = {
-        "unit": unit,
-        "claim_bytes": claim,
-        "peak_bytes": peak,
-        "oom_killed": oom,
-        "returncode": returncode,
-    }
-    payload = json.dumps(data) + "\n"
+def _write_stats(path: str, data: dict[str, object]) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(dir=parent, prefix=".memrun-stats-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(payload)
+            f.write(json.dumps(data) + "\n")
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -79,105 +66,29 @@ def write_stats(
         raise
 
 
-def _read_start_state(
-    start_r: int,
-) -> Literal["started", "guard_failed", "exec_failed"]:
-    chunks = bytearray()
-    try:
-        os.set_blocking(start_r, False)
-        while len(chunks) < 16:
-            chunk = os.read(start_r, 16 - len(chunks))
-            if not chunk:
-                break
-            chunks.extend(chunk)
-    except OSError:
-        pass
-    if chunks == b"1":
-        return "started"
-    if chunks.startswith(b"1"):
-        return "exec_failed"
-    return "guard_failed"
-
-
-def _reap_after_sigterm(
-    proc: subprocess.Popen[bytes], scope: Scope | None, *, job_only: bool
-) -> None:
-    signaled: set[int] = set()
-    pid = getattr(proc, "pid", None)
-    with contextlib.suppress(OSError):
-        proc.send_signal(signal.SIGTERM)
-    if isinstance(pid, int):
-        signaled.add(pid)
-    if scope is not None:
-        scope.term_procs(job_only=job_only, signaled=signaled)
+def _terminate(proc: subprocess.Popen[bytes], scope: Scope) -> None:
+    proc.terminate()
+    signaled = {proc.pid}
     deadline = time.monotonic() + TERM_GRACE
-    rechecked_after_exit = False
-    while (alive := proc.poll() is None) or (
-        scope is not None and scope.populated(job_only=job_only)
+    while time.monotonic() < deadline and (
+        proc.poll() is None or scope.job_populated()
     ):
-        if not alive and not rechecked_after_exit:
-            if scope is not None:
-                scope.term_procs(job_only=job_only, signaled=signaled)
-            rechecked_after_exit = True
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        if alive:
-            signal.sigtimedwait({signal.SIGCHLD}, min(remaining, 0.05))
-        else:
-            time.sleep(min(remaining, 0.02))
-    if proc.poll() is None or (
-        scope is not None and scope.populated(job_only=job_only)
-    ):
-        if scope is not None:
-            scope.kill(job_only=job_only)
-        if proc.poll() is None:
-            with contextlib.suppress(OSError):
-                proc.kill()
-            with contextlib.suppress(OSError):
-                proc.wait()
-        drain_deadline = time.monotonic() + 0.5
-        while (
-            scope is not None
-            and scope.populated(job_only=job_only)
-            and time.monotonic() < drain_deadline
-        ):
-            time.sleep(0.01)
+        scope.terminate_job(signaled)
+        time.sleep(0.02)
+    scope.kill_job()
+    proc.kill()
+    proc.wait()
 
 
-def wait_child(
-    proc: subprocess.Popen[bytes],
-    unit: str = "",
-    *,
-    terminated: list[bool] | None = None,
-    job_only: bool = False,
-) -> int:
-    scope = Scope.parse(unit)
-    sigs = {signal.SIGINT, signal.SIGTERM, signal.SIGCHLD}
-    prev_chld = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-    signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
-    try:
-        if terminated and terminated[0]:
-            _reap_after_sigterm(proc, scope, job_only=job_only)
+def _wait(proc: subprocess.Popen[bytes], scope: Scope) -> int:
+    while (rc := proc.poll()) is None:
+        info = signal.sigwaitinfo(SIGNALS)
+        if info.si_signo == signal.SIGTERM:
+            _terminate(proc, scope)
             return -signal.SIGTERM
-        while (rc := proc.poll()) is None:
-            info = signal.sigwaitinfo(sigs)
-            if info.si_signo == signal.SIGINT and info.si_code != SI_KERNEL:
-                with contextlib.suppress(OSError):
-                    proc.send_signal(signal.SIGINT)
-            elif info.si_signo == signal.SIGTERM:
-                if terminated is not None:
-                    terminated[0] = True
-                _reap_after_sigterm(proc, scope, job_only=job_only)
-                return -signal.SIGTERM
-        return rc
-    finally:
-        while (pending := signal.sigtimedwait(sigs, 0)) is not None:
-            if pending.si_signo == signal.SIGTERM and terminated is not None:
-                terminated[0] = True
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, sigs)
-        if prev_chld is not None:
-            signal.signal(signal.SIGCHLD, prev_chld)
+        if info.si_signo == signal.SIGINT and info.si_code != SI_KERNEL:
+            proc.send_signal(signal.SIGINT)
+    return rc
 
 
 def launch(
@@ -188,137 +99,64 @@ def launch(
     stats_file: str | None = None,
     pass_fds: Sequence[int] = (),
 ) -> int:
-    stem = unit.removesuffix(".scope")
-    keep_r: int | None = None
-    keep_w: int | None = None
-    start_r: int | None = None
-    start_w: int | None = None
-    popen_fds = tuple(pass_fds)
+    """Run argv in the scope named unit and return memrun's exit status.
+
+    Leaves SIGNALS blocked so teardown cannot be interrupted; exit after calling.
+    """
+    scope = Scope(unit, f"{SLICE}/{unit}")
     if stats_file:
-        try:
-            keep_r, keep_w = os.pipe()
-            start_r, start_w = os.pipe()
-        except OSError as e:
-            for fd in (keep_r, keep_w):
-                if fd is not None:
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
-            fail(125, f"cannot create stats pipes: {e.strerror}")
-        popen_fds = (*popen_fds, keep_r, start_w)
-        cmd = SYSTEMD_RUN_STATS + [
-            f"--unit={stem}",
-            "-p",
-            f"MemoryMax={claim + KEEP_CAP}",
-            "--",
-            sys.executable,
-            "-I",
-            "-S",
-            GUARD_PATH,
-            str(claim),
-            unit,
-            str(os.getpid()),
-            str(KEEP_CAP),
-            str(keep_r),
-            str(start_w),
-            " ".join(str(fd) for fd in pass_fds),
-            *argv,
-        ]
+        limits = ["OOMPolicy=continue", "Delegate=memory"]
+        limits.append(f"MemoryMax={claim + KEEP_CAP}")
     else:
-        cmd = SYSTEMD_RUN + [
-            f"--unit={stem}",
-            "-p",
-            f"MemoryMax={claim}",
-            "--",
-            "/bin/sh",
-            "-c",
-            CAP_GUARD,
-            "memrun-guard",
-            str(claim),
-            unit,
-            str(os.getpid()),
-            *argv,
-        ]
-    terminated = [False]
-
-    def _on_sigterm(_signum: int, _frame: object) -> None:
-        terminated[0] = True
-
-    def _ignore_sigint(_signum: int, _frame: object) -> None:
-        pass
-
-    prev_term = signal.signal(signal.SIGTERM, _on_sigterm)
-    prev_chld = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-    prev_int = signal.getsignal(signal.SIGINT)
-    if prev_int != signal.SIG_IGN:
-        signal.signal(signal.SIGINT, _ignore_sigint)
+        limits = ["OOMPolicy=kill", f"MemoryMax={claim}"]
+    cmd = [
+        *SYSTEMD_RUN,
+        *(f"--property={limit}" for limit in limits),
+        f"--unit={unit}",
+        "--",
+        *("/bin/sh", "-c", GUARD, "memrun-guard"),
+        *(str(claim), unit, str(os.getpid()), "split" if stats_file else ""),
+        *argv,
+    ]
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
     try:
-        start_state: Literal["started", "guard_failed", "exec_failed"] = "started"
+        proc = subprocess.Popen(
+            cmd,
+            env={**os.environ, "MEMRUN_JOB": unit},
+            pass_fds=pass_fds,
+            preexec_fn=lambda: signal.pthread_sigmask(  # noqa: PLW1509
+                signal.SIG_SETMASK, mask
+            ),
+        )
+    except OSError as e:
+        fail(125, f"cannot start systemd-run: {e.strerror}")
+    rc = _wait(proc, scope)
+    started = scope.capped_at(claim)
+    peak = scope.memory_peak()
+    oom = scope.oom_killed()
+    scope.kill_keeper()
+    systemctl("stop", unit)
+    oom = oom or systemctl("show", "-p", "Result", "--value", unit) == "oom-kill\n"
+    systemctl("reset-failed", unit)
+    if oom:
+        warn(f"job hit MemoryMax={claim}; retry with a larger --mem")
+        rc = 99
+    elif signal.SIGTERM in signal.sigpending():
+        rc = -signal.SIGTERM
+    elif stats_file and not started and rc != -signal.SIGTERM:
+        rc = 125
+    status = rc if rc >= 0 else 128 - rc
+    if stats_file and started:
+        stats: dict[str, object] = {
+            "unit": unit,
+            "claim_bytes": claim,
+            "peak_bytes": peak,
+            "oom_killed": oom,
+            "returncode": status,
+        }
         try:
-            try:
-                proc = subprocess.Popen(
-                    cmd,
-                    env={**os.environ, "MEMRUN_JOB": unit},
-                    pass_fds=popen_fds,
-                )
-            except OSError as e:
-                fail(125, f"cannot start systemd-run: {e.strerror}")
-            finally:
-                if keep_r is not None:
-                    os.close(keep_r)
-                if start_w is not None:
-                    os.close(start_w)
-            raw_rc = wait_child(
-                proc,
-                unit,
-                terminated=terminated,
-                job_only=bool(stats_file),
-            )
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
-            if start_r is not None:
-                start_state = _read_start_state(start_r)
-            scope = Scope.parse(unit)
-            peak = (
-                scope.memory_peak()
-                if stats_file and start_state == "started" and scope is not None
-                else None
-            )
-            oom = scope.oom_killed() if scope is not None else False
-        finally:
-            if keep_w is not None:
-                os.close(keep_w)
-            if start_r is not None:
-                os.close(start_r)
-        systemctl("stop", unit)
-        result = systemctl("show", "-p", "Result", "--value", unit)
-        systemctl("reset-failed", unit)
-        if proc.poll() is None:
-            with contextlib.suppress(OSError):
-                proc.wait()
-        if stats_file and start_state != "started":
-            if terminated[0]:
-                return 128 + signal.SIGTERM
-            if start_state == "exec_failed":
-                return raw_rc if raw_rc >= 0 else 128 - raw_rc
-            return 125
-        oom = oom or result == "oom-kill\n"
-        if oom:
-            rc = 99
-        elif terminated[0]:
-            rc = 128 + signal.SIGTERM
-        else:
-            rc = raw_rc if raw_rc >= 0 else 128 - raw_rc
-        if stats_file:
-            try:
-                write_stats(stats_file, unit, claim, peak, oom, rc)
-            except OSError as e:
-                warn(f"cannot write stats file {stats_file}: {e}")
-        if oom:
-            warn(f"job hit MemoryMax={claim}; retry with a larger --mem")
-        return rc
-    finally:
-        if prev_int is not None:
-            signal.signal(signal.SIGINT, prev_int)
-        if prev_chld is not None:
-            signal.signal(signal.SIGCHLD, prev_chld)
-        if prev_term is not None:
-            signal.signal(signal.SIGTERM, prev_term)
+            _write_stats(stats_file, stats)
+        except OSError as e:
+            warn(f"cannot write stats file {stats_file}: {e}")
+    return status

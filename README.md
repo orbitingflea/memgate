@@ -1,13 +1,13 @@
 # memgate
 
-`memgate` is a FIFO memory admission daemon (`memgated`) and runner (`memrun`) for Linux 5.18+ cgroup v2 with `systemd --user` 254 or newer. It requires Python 3.11 or newer and has no third-party runtime dependencies.
+`memgate` is a FIFO memory admission daemon (`memgated`) and runner (`memrun`) for Linux 5.19+ cgroup v2 with `systemd --user` 254 or newer. It requires Python 3.11 or newer and has no third-party runtime dependencies.
 
 > **Research prototype.** This project is an early research prototype. Its CLI flags, socket protocol, and exit codes may change without notice. We do not promise backward compatibility or active support.
 
 ## How it works
 
 1. `memgated` listens on a same-user Unix socket (`$XDG_RUNTIME_DIR/memgated.sock` by default) and queues claims in FIFO order.
-2. A claim is admitted when live `MemAvailable` minus running unspent claims stays at or above the configured reserve (15% of total memory by default). Claims larger than the machine can ever fit are refused immediately (exit 98).
+2. A claim is admitted when live `MemAvailable` minus running unspent claims stays at or above the configured reserve (15% of total memory by default). Claims larger than the machine can ever fit are refused immediately (exit 98), and a queued head that cannot fit due to external memory use is also refused with exit 98 after a short grace period.
 3. `memrun` holds the socket open while running the command inside a `systemd-run --user --scope` under `memgate.slice` with swap disabled. If the client disconnects, `memgated` writes `1` to `cgroup.kill`.
 
 `memrun` has two modes. In both, the command can use at most the claimed memory, and exceeding it kills the whole job and returns exit 99.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 
 import pytest
 
@@ -58,3 +59,97 @@ def test_socket_must_be_configured(
     with pytest.raises(SystemExit) as exc:
         memrun.main(args)
     assert exc.value.code == 2
+
+
+def test_entrypoint_fast_exits_after_job_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    flushed: list[str] = []
+    exited: list[int] = []
+
+    class _Stream:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def flush(self) -> None:
+            flushed.append(self.name)
+
+    monkeypatch.setattr(sys, "argv", ["memrun", "--mem", "64M", "--", "true"])
+    monkeypatch.setattr(sys, "stdout", _Stream("out"))
+    monkeypatch.setattr(sys, "stderr", _Stream("err"))
+    monkeypatch.setattr(memrun, "run", lambda *a, **kw: 7)
+    monkeypatch.setattr(os, "_exit", exited.append)
+
+    memrun.entrypoint()
+    assert flushed == ["out", "err"]
+    assert exited == [7]
+
+
+def test_entrypoint_fast_exit_ignores_closed_or_broken_stdio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exited: list[int] = []
+
+    class _Broken:
+        def flush(self) -> None:
+            raise BrokenPipeError
+
+    class _Closed:
+        def flush(self) -> None:
+            raise ValueError("I/O operation on closed file")
+
+    monkeypatch.setattr(sys, "argv", ["memrun", "--mem", "64M", "--", "true"])
+    monkeypatch.setattr(memrun, "run", lambda *a, **kw: 9)
+    monkeypatch.setattr(os, "_exit", exited.append)
+
+    for out, err in [(None, None), (_Broken(), _Closed())]:
+        exited.clear()
+        monkeypatch.setattr(sys, "stdout", out)
+        monkeypatch.setattr(sys, "stderr", err)
+        memrun.entrypoint()
+        assert exited == [9]
+
+
+def test_entrypoint_keeps_normal_exit_for_non_job_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fast_exits: list[int] = []
+    monkeypatch.setattr(os, "_exit", fast_exits.append)
+
+    monkeypatch.setattr(sys, "argv", ["memrun", "--status"])
+    monkeypatch.setattr(memrun, "status", lambda sock: 0)
+    with pytest.raises(SystemExit) as exc:
+        memrun.entrypoint()
+    assert exc.value.code == 0 and not fast_exits
+
+    monkeypatch.setattr(sys, "argv", ["memrun", "--help"])
+    with pytest.raises(SystemExit) as exc:
+        memrun.entrypoint()
+    assert exc.value.code == 0 and not fast_exits
+
+    def _interrupt(*_a: object, **_kw: object) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sys, "argv", ["memrun", "--mem", "64M", "--", "true"])
+    monkeypatch.setattr(memrun, "run", _interrupt)
+    with pytest.raises(SystemExit) as exc:
+        memrun.entrypoint()
+    assert exc.value.code == 130 and not fast_exits
+
+    def _fail(*_a: object, **_kw: object) -> int:
+        sys.exit(97)
+
+    monkeypatch.setattr(memrun, "run", _fail)
+    with pytest.raises(SystemExit) as exc:
+        memrun.entrypoint()
+    assert exc.value.code == 97 and not fast_exits
+
+
+def test_main_returns_in_process_without_os_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(memrun, "run", lambda *a, **kw: 11)
+    monkeypatch.setattr(
+        os,
+        "_exit",
+        lambda code: pytest.fail(f"main() must not call os._exit({code})"),
+    )
+    assert memrun.main(["--mem", "64M", "--", "true"]) == 11

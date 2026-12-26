@@ -7,11 +7,13 @@ preservation, and systemctl timeout handling.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import signal
 import subprocess
 import sys
 import tempfile
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -38,6 +40,87 @@ class _FakeProc:
         return self._rc
 
 
+class _CleanScope:
+    def __init__(self, unit: str, base: str) -> None:
+        self.unit, self.base = unit, base
+
+    def capped_at(self, _c: int) -> bool:
+        return True
+
+    def job_populated(self) -> bool:
+        return False
+
+    def memory_peak(self) -> int:
+        return 100
+
+    def oom_killed(self) -> bool:
+        return False
+
+    def kill_keeper(self) -> None:
+        pass
+
+
+def _run_launch(
+    scope_cls: type[Any],
+    *,
+    claim: int = 16 << 20,
+    stats_file: str | None = None,
+    proc: _FakeProc | None = None,
+    popen_side_effect: Any = None,
+    retire_oom: bool = False,
+    pending: Collection[int] | None = None,
+    sent_pids: list[int] | None = None,
+    fake_clock: bool = False,
+) -> int:
+    popen_kw: dict[str, Any] = (
+        {"side_effect": popen_side_effect}
+        if popen_side_effect is not None
+        else {"return_value": proc or _FakeProc(0)}
+    )
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(_launch, "Scope", scope_cls))
+        stack.enter_context(mock.patch.object(_launch.subprocess, "Popen", **popen_kw))
+        stack.enter_context(
+            mock.patch.object(_launch, "_retire", return_value=retire_oom)
+        )
+        stack.enter_context(mock.patch.object(_launch, "warn"))
+        stack.enter_context(mock.patch.object(_launch.signal, "signal"))
+        stack.enter_context(
+            mock.patch.object(_launch.signal, "pthread_sigmask", return_value=set())
+        )
+        stack.enter_context(
+            mock.patch.object(
+                _launch.signal,
+                "sigpending",
+                return_value=set(pending) if pending else set(),
+            )
+        )
+
+        def fake_kill(pid: int, _sig: int) -> None:
+            if sent_pids is None:
+                raise AssertionError(f"unexpected os.kill({pid})")
+            sent_pids.append(pid)
+
+        stack.enter_context(
+            mock.patch.object(_launch.os, "kill", side_effect=fake_kill)
+        )
+        if fake_clock:
+            now = [0.0]
+
+            def fake_sleep(dt: float) -> None:
+                now[0] += dt
+
+            stack.enter_context(
+                mock.patch.object(_launch.time, "monotonic", side_effect=lambda: now[0])
+            )
+            stack.enter_context(
+                mock.patch.object(_launch.time, "sleep", side_effect=fake_sleep)
+            )
+        return _launch.launch(
+            claim, "memrun-1-00000001.scope", ["true"], stats_file=stats_file
+        )
+
+
 def _check_guard_and_cmd() -> list[str]:
     """Check GUARD cap enforcement and systemd-run properties (L1, L2)."""
     for token in (
@@ -55,25 +138,6 @@ def _check_guard_and_cmd() -> list[str]:
     for use_stats in (False, True):
         captured: list[list[str]] = []
 
-        class _IdleScope:
-            def __init__(self, unit: str, base: str) -> None:
-                self.unit, self.base = unit, base
-
-            def capped_at(self, _c: int) -> bool:
-                return True
-
-            def job_populated(self) -> bool:
-                return False
-
-            def memory_peak(self) -> int:
-                return 100
-
-            def oom_killed(self) -> bool:
-                return False
-
-            def kill_keeper(self) -> None:
-                pass
-
         def fake_popen(
             cmd: list[str], out: list[list[str]] = captured, **_kw: Any
         ) -> _FakeProc:
@@ -82,20 +146,12 @@ def _check_guard_and_cmd() -> list[str]:
 
         with tempfile.TemporaryDirectory() as tmp:
             sp = str(Path(tmp) / "s.json") if use_stats else None
-            with (
-                mock.patch.object(_launch, "Scope", _IdleScope),
-                mock.patch.object(_launch.subprocess, "Popen", side_effect=fake_popen),
-                mock.patch.object(_launch, "_retire", return_value=False),
-                mock.patch.object(_launch, "warn"),
-                mock.patch.object(_launch.signal, "signal"),
-                mock.patch.object(
-                    _launch.signal, "pthread_sigmask", return_value=set()
-                ),
-                mock.patch.object(_launch.signal, "sigpending", return_value=set()),
-            ):
-                _launch.launch(
-                    claim, "memrun-1-00000001.scope", ["true"], stats_file=sp
-                )
+            _run_launch(
+                _CleanScope,
+                claim=claim,
+                stats_file=sp,
+                popen_side_effect=fake_popen,
+            )
         cmd = captured[0]
         if use_stats:
             expected = (
@@ -120,10 +176,6 @@ def _check_leftover_oom(use_stats: bool) -> list[str]:
         "peak": 10,
     }
     sent_pids: list[int] = []
-    now = [0.0]
-
-    def fake_sleep(dt: float) -> None:
-        now[0] += dt
 
     class _OomScope:
         def __init__(self, unit: str, base: str) -> None:
@@ -159,26 +211,13 @@ def _check_leftover_oom(use_stats: bool) -> list[str]:
     with tempfile.TemporaryDirectory() as tmp:
         stats_path = str(Path(tmp) / "s.json") if use_stats else None
         proc = _FakeProc(0)
-        with (
-            mock.patch.object(_launch, "Scope", _OomScope),
-            mock.patch.object(_launch.subprocess, "Popen", return_value=proc),
-            mock.patch.object(_launch, "_retire", return_value=False),
-            mock.patch.object(_launch, "warn"),
-            mock.patch.object(_launch.signal, "signal"),
-            mock.patch.object(_launch.signal, "pthread_sigmask", return_value=set()),
-            mock.patch.object(_launch.signal, "sigpending", return_value=set()),
-            mock.patch.object(
-                _launch.os, "kill", side_effect=lambda p, _s: sent_pids.append(p)
-            ),
-            mock.patch.object(_launch.time, "monotonic", side_effect=lambda: now[0]),
-            mock.patch.object(_launch.time, "sleep", side_effect=fake_sleep),
-        ):
-            rc = _launch.launch(
-                16 << 20,
-                "memrun-1-00000001.scope",
-                ["true"],
-                stats_file=stats_path,
-            )
+        rc = _run_launch(
+            _OomScope,
+            stats_file=stats_path,
+            proc=proc,
+            sent_pids=sent_pids,
+            fake_clock=True,
+        )
 
         if rc != 99:
             return [f"L2 REAL_CODE: leftover OOM returned {rc} (stats={use_stats})"]
@@ -217,25 +256,6 @@ def _check_retire_and_signals() -> list[str]:
     if verbs != ["show", "stop", "show", "reset-failed"] or not was_oom:
         return [f"L2/L3 REAL_CODE: _retire verbs={verbs} was_oom={was_oom}"]
 
-    class _CleanScope:
-        def __init__(self, unit: str, base: str) -> None:
-            self.unit, self.base = unit, base
-
-        def capped_at(self, _c: int) -> bool:
-            return True
-
-        def job_populated(self) -> bool:
-            return False
-
-        def memory_peak(self) -> int:
-            return 100
-
-        def oom_killed(self) -> bool:
-            return False
-
-        def kill_keeper(self) -> None:
-            pass
-
     # _retire OOM propagates to rc=99 even when scope.oom_killed() is False (L2)
     # and pending SIGTERM returns 143 unless OOM (L5).
     for retire_oom, pending, expect in (
@@ -243,16 +263,7 @@ def _check_retire_and_signals() -> list[str]:
         (True, {signal.SIGTERM}, 99),
         (False, {signal.SIGTERM}, 143),
     ):
-        with (
-            mock.patch.object(_launch, "Scope", _CleanScope),
-            mock.patch.object(_launch.subprocess, "Popen", return_value=_FakeProc(0)),
-            mock.patch.object(_launch, "_retire", return_value=retire_oom),
-            mock.patch.object(_launch, "warn"),
-            mock.patch.object(_launch.signal, "signal"),
-            mock.patch.object(_launch.signal, "pthread_sigmask", return_value=set()),
-            mock.patch.object(_launch.signal, "sigpending", return_value=pending),
-        ):
-            rc = _launch.launch(16 << 20, "memrun-1-00000001.scope", ["true"])
+        rc = _run_launch(_CleanScope, retire_oom=retire_oom, pending=pending)
         if rc != expect:
             msg = (
                 f"L2/L5 REAL_CODE: retire_oom={retire_oom} pending={pending} "
@@ -340,26 +351,7 @@ def check_real_launch_code() -> list[str]:
         def oom_killed(self) -> bool:
             return False
 
-    now = [0.0]
-
-    def fake_sleep(dt: float) -> None:
-        now[0] += dt
-
-    with (
-        mock.patch.object(_launch, "Scope", _PoliteScope),
-        mock.patch.object(_launch.subprocess, "Popen", return_value=_FakeProc(0)),
-        mock.patch.object(_launch, "_retire", return_value=False),
-        mock.patch.object(_launch, "warn"),
-        mock.patch.object(_launch.signal, "signal"),
-        mock.patch.object(_launch.signal, "pthread_sigmask", return_value=set()),
-        mock.patch.object(_launch.signal, "sigpending", return_value=set()),
-        mock.patch.object(
-            _launch.os, "kill", side_effect=lambda p, _s: polite_pids.append(p)
-        ),
-        mock.patch.object(_launch.time, "monotonic", side_effect=lambda: now[0]),
-        mock.patch.object(_launch.time, "sleep", side_effect=fake_sleep),
-    ):
-        rc = _launch.launch(16 << 20, "memrun-1-00000001.scope", ["true"])
+    rc = _run_launch(_PoliteScope, sent_pids=polite_pids, fake_clock=True)
     if rc != 0 or polite_state["killed"] or polite_pids:
         msg = (
             "L3 REAL_CODE: polite leftover was killed during DRAIN_GRACE "
@@ -390,22 +382,7 @@ def check_real_launch_code() -> list[str]:
     for sig, expect in ((-signal.SIGKILL, 137), (-signal.SIGINT, 130), (0, 125)):
         with tempfile.TemporaryDirectory() as tmp:
             sp = str(Path(tmp) / "s.json")
-            with (
-                mock.patch.object(_launch, "Scope", _UnstartedScope),
-                mock.patch.object(
-                    _launch.subprocess, "Popen", return_value=_FakeProc(sig)
-                ),
-                mock.patch.object(_launch, "_retire", return_value=False),
-                mock.patch.object(_launch, "warn"),
-                mock.patch.object(_launch.signal, "signal"),
-                mock.patch.object(
-                    _launch.signal, "pthread_sigmask", return_value=set()
-                ),
-                mock.patch.object(_launch.signal, "sigpending", return_value=set()),
-            ):
-                rc = _launch.launch(
-                    16 << 20, "memrun-1-00000001.scope", ["true"], stats_file=sp
-                )
+            rc = _run_launch(_UnstartedScope, stats_file=sp, proc=_FakeProc(sig))
             if rc != expect:
                 return [
                     f"L4 REAL_CODE: unstarted rc={sig} gave {rc}, expected {expect}"

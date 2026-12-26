@@ -148,7 +148,7 @@ def _check_mode(mode: str) -> list[str]:
 
         nxt_list: list[tuple[str, LaunchState]] = []
 
-        if not st.sigterm_before_check and st.pc != "done":
+        if not st.sigterm_before_check:
             nxt_list.append(
                 (
                     "env:SIGTERM",

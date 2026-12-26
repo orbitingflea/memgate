@@ -23,6 +23,8 @@ jobs:
         run: ruff check src tests
       - name: Type check (pyrefly)
         run: pyrefly check src tests
+      - name: Formal verification
+        run: python3 .agents/skills/verify-memgate/scripts/verify_all.py
       - name: Start systemd user manager
         run: |
           sudo loginctl enable-linger "$USER"

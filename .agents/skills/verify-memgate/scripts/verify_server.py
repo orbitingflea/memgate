@@ -38,9 +38,6 @@ class _FakeSock:
     def fileno(self) -> int:
         return self._fd
 
-    def setblocking(self, _flag: bool) -> None:
-        pass
-
     def recv(self, _n: int) -> bytes:
         if not self.recvs:
             return b""
@@ -65,7 +62,6 @@ class _FakeSelector:
     def __init__(self) -> None:
         self.reg: dict[_FakeSock, tuple[int, Any]] = {}
         self.ready: list[_FakeSock] = []
-        self.double_unregister = False
 
     def register(self, fileobj: Any, events: int, data: Any = None) -> None:
         self.reg[fileobj] = (events, data)
@@ -75,7 +71,6 @@ class _FakeSelector:
 
     def unregister(self, fileobj: Any) -> None:
         if fileobj not in self.reg:
-            self.double_unregister = True
             raise KeyError("double unregister")
         del self.reg[fileobj]
 
@@ -159,9 +154,6 @@ def check_server_lifecycle() -> list[str]:
                 adm_jobs = set(adm.queue) | set(adm.running)
                 if set(srv.claimants) != adm_jobs:
                     errors.append(f"A6 CLAIMANTS_DESYNC: perm={perm} modes={modes}")
-                    return errors
-                if sel.double_unregister:
-                    errors.append(f"A6 DOUBLE_UNREGISTER: perm={perm} modes={modes}")
                     return errors
                 for j, c in srv.claimants.items():
                     sock_any: Any = c.sock

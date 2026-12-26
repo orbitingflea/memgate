@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from helpers import M, unit, write_stat
 
+from memgate import _cgroup
 from memgate._admission import KILL_WINDOW, REFUSE_GRACE, Admission, Job
 
 
@@ -237,3 +238,26 @@ def test_step_reuses_one_budget_snapshot_across_refusals(host: Host) -> None:
     assert [job.name for job in host.admission.queue] == ["j4"]
     assert calls == 1
     assert events[0][1] is not events[1][1]
+
+
+def test_budget_reads_plain_running_scope_once_per_sample(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host.run(1, 500)
+    host.admission.release(host.run(2, 200))
+    write_stat(host.scope(1), 120 * M)
+    write_stat(host.scope(2), 80 * M)
+    host.avail = 300 * M
+
+    seen: list[str] = []
+    real_read = _cgroup.read_non_reclaimable
+
+    def spy(cg_dir: str) -> int:
+        seen.append(cg_dir)
+        return real_read(cg_dir)
+
+    monkeypatch.setattr(_cgroup, "read_non_reclaimable", spy)
+    b = host.admission.budget()
+    assert (b.unused_claims, b.max_claim) == (380 * M, 400 * M)
+    assert seen.count(str(host.scope(1))) == 2
+    assert seen.count(str(host.scope(2))) == 2

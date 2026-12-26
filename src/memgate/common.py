@@ -18,7 +18,10 @@ UNIT_RE = re.compile(r"[a-z][a-z0-9-]{0,31}-[0-9]+-[0-9a-f]{8}\.scope")
 SLICE = f"/sys/fs/cgroup/user.slice/user-{UID}.slice/user@{UID}.service"
 SLICE += "/memgate.slice"
 UNITS = {"k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40}
+MEMINFO = "/proc/meminfo"
 NONRECLAIM = ["anon", "shmem", "slab_unreclaimable", "kernel_stack", "pagetables"]
+_NONRECLAIM_NEEDLES = tuple(f"\n{k}".encode() for k in NONRECLAIM)
+_WS = b" \t\r\n"
 
 
 def warn(msg: object) -> None:
@@ -56,22 +59,55 @@ def parse_reserve(spec: str, total: int) -> int:
     return reserve
 
 
+def _read_bytes(path: str) -> bytes:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        chunks: list[bytes] = []
+        while chunk := os.read(fd, 8192):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _find_int(buf: bytes, needle: bytes) -> int | None:
+    pos = 0
+    while (i := buf.find(needle, pos)) != -1:
+        after = i + len(needle)
+        if buf[after] in _WS:
+            end = buf.find(b"\n", after)
+            parts = buf[after:end].split(None, 1)
+            if not parts:
+                raise ValueError(f"missing value for {needle[1:].decode()}")
+            return int(parts[0])
+        pos = after
+    return None
+
+
 def read_kv(path: str) -> dict[str, int]:
     with open(path) as f:
         return {k.rstrip(":"): int(v) for k, v, *_ in map(str.split, f)}
 
 
 def read_non_reclaimable(cg_dir: str) -> int:
-    stats = read_kv(f"{cg_dir}/memory.stat")
-    return sum(stats.get(k, 0) for k in NONRECLAIM)
+    buf = b"\n" + _read_bytes(f"{cg_dir}/memory.stat") + b"\n"
+    total = 0
+    for needle in _NONRECLAIM_NEEDLES:
+        if (val := _find_int(buf, needle)) is not None:
+            total += val
+    return total
 
 
 def mem_limits(cg: str = "/sys/fs/cgroup") -> tuple[int, int]:
-    info = read_kv("/proc/meminfo")
-    total, avail = info["MemTotal"] * 1024, info["MemAvailable"] * 1024
+    buf = b"\n" + _read_bytes(MEMINFO) + b"\n"
+    total = _find_int(buf, b"\nMemTotal:")
+    avail = _find_int(buf, b"\nMemAvailable:")
+    if total is None or avail is None:
+        raise ValueError(f"missing MemTotal or MemAvailable in {MEMINFO}")
+    total *= 1024
+    avail *= 1024
     try:
-        with open(f"{cg}/memory.max") as f:
-            cap = int(f.read())
+        cap = int(_read_bytes(f"{cg}/memory.max"))
     except (OSError, ValueError):
         return total, avail
     cap_total = min(total, cap)

@@ -110,11 +110,18 @@ class Admission:
 
     def budget(self) -> Budget:
         running = [job.scope for job in self.running]
-        occupied = running + list(self.dying)
+        dying = list(self.dying)
 
         def sample() -> tuple[list[int], list[int]]:
-            jobs = [scope.non_reclaimable(job_only=True) for scope in running]
-            return jobs, [scope.non_reclaimable() for scope in occupied]
+            jobs: list[int] = []
+            scopes: list[int] = []
+            for scope in running:
+                job_used, scope_used = scope.sample_non_reclaimable()
+                jobs.append(job_used)
+                scopes.append(scope_used)
+            for scope in dying:
+                scopes.append(scope.non_reclaimable())
+            return jobs, scopes
 
         jobs_before, scopes_before = sample()
         total, avail = self.limits()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -48,3 +49,89 @@ def test_mem_limits_preserves_cap_when_memory_stat_unreadable(
     assert common.mem_limits(str(tmp_path)) == (1024, 0)
     (tmp_path / "memory.stat").write_text("anon not-a-number\n")
     assert common.mem_limits(str(tmp_path)) == (1024, 0)
+
+
+def test_read_non_reclaimable_parsing_edge_cases(tmp_path: Path) -> None:
+    stat = tmp_path / "memory.stat"
+    stat.write_text(
+        "inactive_anon 999\n"
+        "active_anon 888\n"
+        "anon_thp 777\n"
+        "sec_pagetables 666\n"
+        "shmem_thp 555\n"
+        "file 444\n"
+    )
+    assert common.read_non_reclaimable(str(tmp_path)) == 0
+
+    stat.write_text(
+        "anon 10\n"
+        "inactive_anon 999\n"
+        "anon_thp 888\n"
+        "shmem_thp 777\n"
+        "shmem 20\n"
+        "slab_unreclaimable 30\n"
+        "kernel_stack 40\n"
+        "sec_pagetables 666\n"
+        "pagetables 50"
+    )
+    assert common.read_non_reclaimable(str(tmp_path)) == 150
+
+    stat.write_text("anon_thp 777\nanon 42\n")
+    assert common.read_non_reclaimable(str(tmp_path)) == 42
+
+    for bad in ("anon not-a-number\n", "pagetables 12x\n", "anon\n", "anon \n", "anon"):
+        stat.write_text(bad)
+        with pytest.raises(ValueError):
+            common.read_non_reclaimable(str(tmp_path))
+
+
+def test_read_bytes_handles_short_reads_and_closes_fd_on_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    stat = tmp_path / "memory.stat"
+    stat.write_text(
+        "anon 100\nfile 999\nkernel_stack 20\npagetables 5\nslab_unreclaimable 3\n"
+    )
+    real_read = os.read
+    monkeypatch.setattr(os, "read", lambda fd, n: real_read(fd, min(n, 7)))
+    assert common.read_non_reclaimable(str(tmp_path)) == 128
+
+    closed: list[int] = []
+    real_close = os.close
+
+    def track_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    def fail_read(fd: int, n: int) -> bytes:
+        raise OSError("boom")
+
+    monkeypatch.setattr(os, "read", fail_read)
+    monkeypatch.setattr(os, "close", track_close)
+    with pytest.raises(OSError, match="boom"):
+        common.read_non_reclaimable(str(tmp_path))
+    assert len(closed) == 1
+
+
+def test_mem_limits_meminfo_edge_cases(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    meminfo = tmp_path / "meminfo"
+    monkeypatch.setattr(common, "MEMINFO", str(meminfo))
+    cg = tmp_path / "cg"
+    cg.mkdir()
+
+    meminfo.write_text("MemTotal:       100 kB\nMemFree: 10 kB\nMemAvailable:   60 kB")
+    assert common.mem_limits(str(cg)) == (100 * 1024, 60 * 1024)
+
+    for bad in (
+        "MemFree: 10 kB\nMemAvailable: 60 kB\n",
+        "MemTotal: 100 kB\nMemFree: 10 kB\n",
+        "MemTotal: bad kB\nMemAvailable: 60 kB\n",
+        "MemTotal:extra 100 kB\nMemAvailable: 60 kB\n",
+        "XMemTotal: 100 kB\nMemAvailable: 60 kB\n",
+        "MemTotal:\nMemAvailable: 60 kB\n",
+    ):
+        meminfo.write_text(bad)
+        with pytest.raises(ValueError):
+            common.mem_limits(str(cg))

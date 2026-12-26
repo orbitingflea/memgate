@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -21,27 +21,44 @@ from memgate import memgated, memrun
 from memgate._admission import Admission
 
 
+@contextlib.contextmanager
+def open_server(
+    tmp_path: Path,
+) -> Generator[tuple[memgated.Server, str, list[Conn]]]:
+    path = str(tmp_path / "s")
+    admission = Admission("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
+    conns: list[Conn] = []
+    with memgated.listen(path) as lsock:
+        assert lsock.getblocking()
+        server = memgated.Server(lsock, admission)
+        assert not lsock.getblocking()
+        try:
+            yield server, path, conns
+        finally:
+            for conn in conns:
+                conn.close()
+            for key in list(server.sel.get_map().values()):
+                if key.data:
+                    key.data.sock.close()
+            server.sel.close()
+
+
 @pytest.fixture
 def path(tmp_path: Path) -> Iterator[str]:
-    path = str(tmp_path / "s")
     stop = threading.Event()
-    admission = Admission("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
 
     def serve(server: memgated.Server) -> None:
         while not stop.is_set():
             server.serve_once(0.01)
 
-    with memgated.listen(path) as lsock:
-        server = memgated.Server(lsock, admission)
+    with open_server(tmp_path) as (server, socket_path, _):
         thread = threading.Thread(target=serve, args=(server,))
         thread.start()
-        yield path
-        stop.set()
-        thread.join()
-        for key in server.sel.get_map().values():
-            if key.data:
-                key.data.sock.close()
-        server.sel.close()
+        try:
+            yield socket_path
+        finally:
+            stop.set()
+            thread.join()
 
 
 class Conn:
@@ -222,92 +239,54 @@ def test_bad_reserve_exits_2(tmp_path: Path) -> None:
 
 
 def test_accept_drains_backlog_in_one_turn(tmp_path: Path) -> None:
-    path = str(tmp_path / "s")
-    admission = Admission("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
-    conns: list[Conn] = []
-    with memgated.listen(path) as lsock:
-        assert lsock.getblocking()
-        server = memgated.Server(lsock, admission)
-        assert not lsock.getblocking()
-        try:
-            for _ in range(16):
-                conns.append(Conn(path))
-            server.serve_once(0.1)
-            accepted = [k.data for k in server.sel.get_map().values() if k.data]
-            assert len(accepted) == 16
-            for i, conn in enumerate(conns, 1):
-                conn.send({"op": "claim", "mem": 600 * M, "unit": unit(i)})
-            server.serve_once(0.1)
-            assert conns[0].recv() == {"event": "admitted"}
-            assert [c.recv() for c in conns[1:]] == [
-                {"event": "queued", "position": pos} for pos in range(1, 16)
-            ]
-        finally:
-            for conn in conns:
-                conn.close()
-            for key in list(server.sel.get_map().values()):
-                if key.data:
-                    key.data.sock.close()
-            server.sel.close()
+    with open_server(tmp_path) as (server, path, conns):
+        for _ in range(16):
+            conns.append(Conn(path))
+        server.serve_once(0.1)
+        accepted = [k.data for k in server.sel.get_map().values() if k.data]
+        assert len(accepted) == 16
+        for i, conn in enumerate(conns, 1):
+            conn.send({"op": "claim", "mem": 600 * M, "unit": unit(i)})
+        server.serve_once(0.1)
+        assert conns[0].recv() == {"event": "admitted"}
+        assert [c.recv() for c in conns[1:]] == [
+            {"event": "queued", "position": pos} for pos in range(1, 16)
+        ]
 
 
 def test_accept_drain_skips_foreign_peer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    path = str(tmp_path / "s")
-    admission = Admission("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
     uids = iter([memgated.UID, memgated.UID + 1, memgated.UID])
     monkeypatch.setattr(memgated, "peer_uid", lambda _sock: next(uids))
-    conns: list[Conn] = []
-    with memgated.listen(path) as lsock:
-        server = memgated.Server(lsock, admission)
-        try:
-            for _ in range(3):
-                conns.append(Conn(path))
-            server.serve_once(0.1)
-            accepted = [k.data for k in server.sel.get_map().values() if k.data]
-            assert len(accepted) == 2
-            assert conns[1].recv() is None
-            conns[0].send({"op": "status"})
-            conns[2].send({"op": "status"})
-            server.serve_once(0.1)
-            server.serve_once(0.1)
-            assert conns[0].recv()["running"] == []
-            assert conns[2].recv()["running"] == []
-        finally:
-            for conn in conns:
-                conn.close()
-            for key in list(server.sel.get_map().values()):
-                if key.data:
-                    key.data.sock.close()
-            server.sel.close()
+    with open_server(tmp_path) as (server, path, conns):
+        for _ in range(3):
+            conns.append(Conn(path))
+        server.serve_once(0.1)
+        accepted = [k.data for k in server.sel.get_map().values() if k.data]
+        assert len(accepted) == 2
+        assert conns[1].recv() is None
+        conns[0].send({"op": "status"})
+        conns[2].send({"op": "status"})
+        server.serve_once(0.1)
+        server.serve_once(0.1)
+        assert conns[0].recv()["running"] == []
+        assert conns[2].recv()["running"] == []
 
 
 def test_accept_drain_bounds_work_per_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    path = str(tmp_path / "s")
-    admission = Admission("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
-    conns: list[Conn] = []
-    with memgated.listen(path) as lsock:
-        server = memgated.Server(lsock, admission)
+    with open_server(tmp_path) as (server, path, conns):
         monkeypatch.setattr(memgated, "BACKLOG", 4)
-        try:
-            for _ in range(6):
-                conns.append(Conn(path))
-            server.serve_once(0.1)
-            accepted = [k.data for k in server.sel.get_map().values() if k.data]
-            assert len(accepted) == 4
-            server.serve_once(0.1)
-            accepted = [k.data for k in server.sel.get_map().values() if k.data]
-            assert len(accepted) == 6
-        finally:
-            for conn in conns:
-                conn.close()
-            for key in list(server.sel.get_map().values()):
-                if key.data:
-                    key.data.sock.close()
-            server.sel.close()
+        for _ in range(6):
+            conns.append(Conn(path))
+        server.serve_once(0.1)
+        accepted = [k.data for k in server.sel.get_map().values() if k.data]
+        assert len(accepted) == 4
+        server.serve_once(0.1)
+        accepted = [k.data for k in server.sel.get_map().values() if k.data]
+        assert len(accepted) == 6
 
 
 def test_daemon_process_starts_private_and_stops_clean(tmp_path: Path) -> None:

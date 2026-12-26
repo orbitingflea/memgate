@@ -67,7 +67,7 @@ def run(
     from memgate._launch import launch
 
     unit = f"memrun-{os.getpid()}-{os.urandom(4).hex()}.scope"
-    name = name or argv[0]
+    name = (name or argv[0])[:256]
     msg = {"op": "claim", "mem": claim, "unit": unit, "name": name}
     with connect(socket_path(sock_arg)) as sock:
         try:
@@ -132,19 +132,11 @@ def main(argv: Sequence[str]) -> int:
     )
 
 
-def _flush_stdio() -> None:
-    for stream in (sys.stdout, sys.stderr):
-        if stream is not None:
-            with contextlib.suppress(OSError, ValueError):
-                stream.flush()
-
-
 def entrypoint() -> None:
     try:
         rc = main(sys.argv[1:])
     except KeyboardInterrupt:
         sys.exit(130)
-    _flush_stdio()
     os._exit(rc)
 
 

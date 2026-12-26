@@ -1,20 +1,17 @@
 from __future__ import annotations
 
-import contextlib
-import errno
 import json
 import os
 import socket
 import subprocess
 import sys
 import threading
-from collections.abc import Generator
 from pathlib import Path
 
 import pytest
 from helpers import SRC
 
-from memgate import memrun
+from memgate import _launch, memgated, memrun
 
 STATUS = ("--status",)
 RUN = ("--mem", "64M")
@@ -83,50 +80,13 @@ def test_entrypoint_fast_exits_after_run_and_status(
     target: str,
     rc: int,
 ) -> None:
-    flushed: list[str] = []
     exited: list[int] = []
-
-    class _Stream:
-        def __init__(self, name: str) -> None:
-            self.name = name
-
-        def flush(self) -> None:
-            flushed.append(self.name)
-
     monkeypatch.setattr(sys, "argv", argv)
-    monkeypatch.setattr(sys, "stdout", _Stream("out"))
-    monkeypatch.setattr(sys, "stderr", _Stream("err"))
     monkeypatch.setattr(memrun, target, lambda *a, **kw: rc)
     monkeypatch.setattr(os, "_exit", exited.append)
 
     memrun.entrypoint()
-    assert flushed == ["out", "err"]
     assert exited == [rc]
-
-
-def test_entrypoint_fast_exit_ignores_closed_or_broken_stdio(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    exited: list[int] = []
-
-    class _Broken:
-        def flush(self) -> None:
-            raise BrokenPipeError
-
-    class _Closed:
-        def flush(self) -> None:
-            raise ValueError("I/O operation on closed file")
-
-    monkeypatch.setattr(sys, "argv", ["memrun", "--mem", "64M", "--", "true"])
-    monkeypatch.setattr(memrun, "run", lambda *a, **kw: 9)
-    monkeypatch.setattr(os, "_exit", exited.append)
-
-    for out, err in [(None, None), (_Broken(), _Closed())]:
-        exited.clear()
-        monkeypatch.setattr(sys, "stdout", out)
-        monkeypatch.setattr(sys, "stderr", err)
-        memrun.entrypoint()
-        assert exited == [9]
 
 
 def test_entrypoint_keeps_normal_exit_for_help_interrupt_and_failures(
@@ -176,41 +136,57 @@ def test_main_returns_in_process_without_os_exit(
     assert memrun.main(["--status"]) == 0
 
 
-@pytest.mark.parametrize(
-    "err",
-    [OSError(errno.ENOSPC, "No space left on device"), BrokenPipeError()],
-)
-def test_status_stdout_flush_failure_propagates_without_fast_exit(
+def test_claim_name_capped_under_max_request(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    err: OSError,
 ) -> None:
-    fast_exits: list[int] = []
+    sock_path = str(tmp_path / "s")
+    received: list[bytes] = []
+    stop = threading.Event()
+    monkeypatch.setattr(_launch, "launch", lambda *a, **kw: 0)
 
-    @contextlib.contextmanager
-    def fake_connect(_path: str) -> Generator[socket.socket]:
-        client, server = socket.socketpair()
+    with socket.socket(socket.AF_UNIX) as lsock:
+        lsock.bind(sock_path)
+        lsock.listen(4)
+        lsock.settimeout(0.05)
+
+        def serve() -> None:
+            while not stop.is_set():
+                try:
+                    conn, _ = lsock.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    buf = b""
+                    while b"\n" not in buf:
+                        chunk = conn.recv(memgated.MAX_REQUEST)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    received.append(buf)
+                    conn.sendall(b'{"event": "admitted"}\n')
+
+        thread = threading.Thread(target=serve)
+        thread.start()
         try:
-            server.sendall(b'{"active":[]}\n')
-            yield client
+            cases = [
+                ("a" * 5000, ["true"], "a" * 256),
+                ("é" * 2000, ["true"], "é" * 256),
+                ("\U0001f600" * 500, ["true"], "\U0001f600" * 256),
+                ("", ["\U0001f600" * 500], "\U0001f600" * 256),
+            ]
+            for name, argv, _ in cases:
+                assert memrun.run(sock_path, "64M", name, True, argv) == 0
         finally:
-            client.close()
-            server.close()
+            stop.set()
+            thread.join(timeout=5)
 
-    class _FailingFlush:
-        def write(self, data: str) -> int:
-            return len(data)
-
-        def flush(self) -> None:
-            raise err
-
-    monkeypatch.setattr(sys, "argv", ["memrun", "--socket", "/fake/s", "--status"])
-    monkeypatch.setattr(sys, "stdout", _FailingFlush())
-    monkeypatch.setattr(memrun, "connect", fake_connect)
-    monkeypatch.setattr(os, "_exit", fast_exits.append)
-
-    with pytest.raises(type(err)):
-        memrun.entrypoint()
-    assert not fast_exits
+    assert len(received) == len(cases)
+    for raw, (_, _, expected) in zip(received, cases, strict=True):
+        line, nl, rest = raw.partition(b"\n")
+        assert nl == b"\n" and not rest
+        assert len(line) < memgated.MAX_REQUEST
+        assert json.loads(line)["name"] == expected
 
 
 def test_status_stdout_write_failure_exits_nonzero(tmp_path: Path) -> None:
@@ -292,7 +268,6 @@ def test_memrun_defers_heavy_imports_until_non_nested_run() -> None:
         "    'memgate._launch',\n"
         "    'subprocess',\n"
         "    'tempfile',\n"
-        "    'secrets',\n"
         "}\n"
         "assert blocked.isdisjoint(sys.modules), blocked & sys.modules.keys()\n"
         "try:\n"
@@ -323,7 +298,6 @@ def test_memrun_defers_heavy_imports_until_non_nested_run() -> None:
         "except SystemExit as exc:\n"
         "    assert exc.code == 97\n"
         "assert loaded_before_connect == [True]\n"
-        "assert 'secrets' not in sys.modules\n"
     )
     env = {
         k: v

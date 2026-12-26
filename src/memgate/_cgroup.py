@@ -21,14 +21,11 @@ class Scope:
             return None
         return cls(unit, f"{slice_dir}/{unit}")
 
-    def non_reclaimable(self, *, job_only: bool = False) -> int:
-        dirs = (f"{self.base}/job", self.base) if job_only else (self.base,)
-        for cg_dir in dirs:
-            try:
-                return read_non_reclaimable(cg_dir)
-            except (OSError, ValueError):
-                continue
-        return 0
+    def non_reclaimable(self) -> int:
+        try:
+            return read_non_reclaimable(self.base)
+        except (OSError, ValueError):
+            return 0
 
     def sample_non_reclaimable(self) -> tuple[int, int]:
         try:

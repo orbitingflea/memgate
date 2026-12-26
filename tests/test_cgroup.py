@@ -24,7 +24,7 @@ def test_scope_parse_rejects_invalid_units(tmp_path: Path) -> None:
     assert scope == _cgroup.Scope(unit(1), str(tmp_path / unit(1)))
 
 
-def test_scope_non_reclaimable_job_only(tmp_path: Path) -> None:
+def test_scope_non_reclaimable(tmp_path: Path) -> None:
     u = unit(13)
     scope = _cgroup.Scope.parse(u, str(tmp_path))
     assert scope is not None
@@ -35,10 +35,12 @@ def test_scope_non_reclaimable_job_only(tmp_path: Path) -> None:
     (job_dir / "memory.stat").write_text(f"active_anon {200 * M}\nfile {5 * M}\n")
 
     assert scope.non_reclaimable() == 208 * M
-    assert scope.non_reclaimable(job_only=True) == 200 * M
 
-    (job_dir / "memory.stat").unlink()
-    assert scope.non_reclaimable(job_only=True) == 208 * M
+    (scope_dir / "memory.stat").write_text("active_anon bad\n")
+    assert scope.non_reclaimable() == 0
+
+    (scope_dir / "memory.stat").unlink()
+    assert scope.non_reclaimable() == 0
 
 
 def test_scope_sample_non_reclaimable_reads_plain_scope_once(

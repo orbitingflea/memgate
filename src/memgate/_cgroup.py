@@ -95,11 +95,18 @@ def _kill_cgroup(cg_dir: str) -> None:
             os.close(fd)
 
 
+SYSTEMCTL_TIMEOUT = 10.0
+
+
 def systemctl(*args: str) -> str | None:
     cmd = ["systemctl", "--user", *args]
-    with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
         out = subprocess.run(
-            cmd, check=False, stdin=subprocess.DEVNULL, capture_output=True
+            cmd,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=SYSTEMCTL_TIMEOUT,
         )
         return out.stdout.decode()
     return None

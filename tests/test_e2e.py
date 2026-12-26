@@ -130,6 +130,18 @@ def test_oom(memrun: Memrun, stats: Path | None) -> None:
 
 
 @pytest.mark.parametrize("mode", ["plain", "stats"])
+def test_background_oom_after_main_exit(memrun: Memrun, stats: Path | None) -> None:
+    script = '(trap "" TERM; sleep 0.02; exec "$@") & exit 0'
+    proc = memrun("sh", "-c", script, "sh", sys.executable, "-c", HOG)
+    _, err = proc.communicate(timeout=20)
+    assert proc.returncode == 99 and "retry with a larger --mem" in err
+    if stats:
+        data = json.loads(stats.read_text())
+        assert data["oom_killed"] is True and data["returncode"] == 99
+        assert 60 << 20 < data["peak_bytes"] <= 64 << 20
+
+
+@pytest.mark.parametrize("mode", ["plain", "stats"])
 @pytest.mark.parametrize(
     ("script", "code"),
     [("exit 0", 0), ("sleep 60 >/dev/null 2>&1 & exit 5", 5), ('exec "$@"', 99)],

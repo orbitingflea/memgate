@@ -80,3 +80,13 @@ def test_scope_sample_non_reclaimable_reads_plain_scope_once(
     (scope_dir / "memory.stat").unlink()
     assert scope.sample_non_reclaimable() == (0, 0)
     assert seen == [str(job_dir), str(scope_dir)]
+
+
+def test_systemctl_returns_none_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    def hang(*_args: object, **_kwargs: object) -> object:
+        raise subprocess.TimeoutExpired(cmd="systemctl", timeout=10.0)
+
+    monkeypatch.setattr(subprocess, "run", hang)
+    assert _cgroup.systemctl("status") is None

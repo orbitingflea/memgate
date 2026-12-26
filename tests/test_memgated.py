@@ -283,6 +283,33 @@ def test_accept_drain_skips_foreign_peer(
             server.sel.close()
 
 
+def test_accept_drain_bounds_work_per_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = str(tmp_path / "s")
+    admission = Admission("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
+    conns: list[Conn] = []
+    with memgated.listen(path) as lsock:
+        server = memgated.Server(lsock, admission)
+        monkeypatch.setattr(memgated, "BACKLOG", 4)
+        try:
+            for _ in range(6):
+                conns.append(Conn(path))
+            server.serve_once(0.1)
+            accepted = [k.data for k in server.sel.get_map().values() if k.data]
+            assert len(accepted) == 4
+            server.serve_once(0.1)
+            accepted = [k.data for k in server.sel.get_map().values() if k.data]
+            assert len(accepted) == 6
+        finally:
+            for conn in conns:
+                conn.close()
+            for key in list(server.sel.get_map().values()):
+                if key.data:
+                    key.data.sock.close()
+            server.sel.close()
+
+
 def test_daemon_process_starts_private_and_stops_clean(tmp_path: Path) -> None:
     file = tmp_path / "s"
     cmd = [sys.executable, "-m", "memgate.memgated", "--socket", str(file)]

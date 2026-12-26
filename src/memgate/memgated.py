@@ -26,6 +26,7 @@ from memgate._admission import Admission, Job
 from memgate.common import UID, fail, mem_limits, parse_reserve, peer_uid, socket_path
 
 MAX_REQUEST = 4096
+BACKLOG = 64
 
 
 @dataclasses.dataclass(eq=False, slots=True)
@@ -69,7 +70,7 @@ class Server:
                     self._drop(self.claimants[job])
 
     def _accept(self) -> None:
-        while True:
+        for _ in range(BACKLOG):
             try:
                 sock, _ = self.lsock.accept()
             except OSError:
@@ -150,7 +151,7 @@ def listen(path: str) -> Generator[socket.socket]:
             lsock = stack.enter_context(socket.socket(socket.AF_UNIX))
             lsock.bind(path)
             stack.callback(socket_file.unlink, missing_ok=True)
-            lsock.listen(64)
+            lsock.listen(BACKLOG)
         except BlockingIOError:
             fail(1, f"already running on {path}")
         except OSError as e:

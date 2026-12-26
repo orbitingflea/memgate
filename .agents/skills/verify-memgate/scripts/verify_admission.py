@@ -31,6 +31,10 @@ class SimState:
 
 
 def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[str]:
+    if REFUSE_GRACE <= 0 or KILL_WINDOW <= 0:
+        return [
+            f"[{label}] A5 BAD_TIMERS: REFUSE_GRACE={REFUSE_GRACE} KILL_WINDOW={KILL_WINDOW}"
+        ]
     total = 100 * M
     reserve = 10 * M
     tick = 2.0  # KILL_WINDOW=2.0 (1 tick), REFUSE_GRACE=5.0 (3 ticks)

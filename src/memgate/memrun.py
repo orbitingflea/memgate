@@ -6,17 +6,15 @@ import argparse
 import contextlib
 import json
 import os
-import secrets
 import signal
 import socket
 import sys
 from collections.abc import Generator, Sequence
 
-from memgate._cgroup import in_job
-from memgate._launch import launch
 from memgate.common import (
     UID,
     fail,
+    in_job,
     parse_claim,
     peer_uid,
     socket_path,
@@ -66,7 +64,9 @@ def run(
     if in_job():
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
         os.execv("/bin/sh", ["/bin/sh", "-c", 'exec "$@"', "memrun", *argv])
-    unit = f"memrun-{os.getpid()}-{secrets.token_hex(4)}.scope"
+    from memgate._launch import launch
+
+    unit = f"memrun-{os.getpid()}-{os.urandom(4).hex()}.scope"
     name = name or argv[0]
     msg = {"op": "claim", "mem": claim, "unit": unit, "name": name}
     with connect(socket_path(sock_arg)) as sock:

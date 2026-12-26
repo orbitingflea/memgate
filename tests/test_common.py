@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 from helpers import M, write_stat
@@ -135,3 +136,31 @@ def test_mem_limits_meminfo_edge_cases(
         meminfo.write_text(bad)
         with pytest.raises(ValueError):
             common.mem_limits(str(cg))
+
+
+def test_in_job_accepts_generic_scope(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    u = "worker-42-0123abcd.scope"
+    rel = f"/user.slice/memgate.slice/{u}"
+    (tmp_path / "cgroup").write_text(f"0::{rel}\n")
+    (tmp_path / "max").write_text(f"{64 * M}\n")
+    files = {
+        "/proc/self/cgroup": tmp_path / "cgroup",
+        f"/sys/fs/cgroup{rel}/memory.max": tmp_path / "max",
+    }
+
+    def fake_open(path: str) -> Any:
+        return open(files[path])
+
+    monkeypatch.setattr(common, "open", fake_open, raising=False)
+    monkeypatch.setenv("MEMRUN_JOB", u)
+    assert common.in_job()
+
+    rel_job = f"/user.slice/memgate.slice/{u}/job"
+    (tmp_path / "cgroup").write_text(f"0::{rel_job}\n")
+    files[f"/sys/fs/cgroup{rel_job}/memory.max"] = tmp_path / "max"
+    assert common.in_job()
+
+    (tmp_path / "max").write_text("max\n")
+    assert not common.in_job()

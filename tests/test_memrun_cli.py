@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 
 import pytest
+from helpers import SRC
 
 from memgate import memrun
 
@@ -153,3 +155,61 @@ def test_main_returns_in_process_without_os_exit(
         lambda code: pytest.fail(f"main() must not call os._exit({code})"),
     )
     assert memrun.main(["--mem", "64M", "--", "true"]) == 11
+
+
+def test_memrun_defers_heavy_imports_until_non_nested_run() -> None:
+    code = (
+        "import os, sys\n"
+        "from memgate import memrun\n"
+        "blocked = {\n"
+        "    'memgate._cgroup',\n"
+        "    'memgate._launch',\n"
+        "    'subprocess',\n"
+        "    'tempfile',\n"
+        "    'secrets',\n"
+        "}\n"
+        "assert blocked.isdisjoint(sys.modules), blocked & sys.modules.keys()\n"
+        "try:\n"
+        "    memrun.main(['--socket', '/nonexistent/s', '--status'])\n"
+        "except SystemExit as exc:\n"
+        "    assert exc.code == 97\n"
+        "assert blocked.isdisjoint(sys.modules), blocked & sys.modules.keys()\n"
+        "memrun.in_job = lambda: True\n"
+        "exec_calls = []\n"
+        "def fake_execv(path, argv):\n"
+        "    exec_calls.append((path, argv))\n"
+        "    raise SystemExit(0)\n"
+        "os.execv = fake_execv\n"
+        "try:\n"
+        "    memrun.main(['--mem', '64M', '--', 'true'])\n"
+        "except SystemExit as exc:\n"
+        "    assert exc.code == 0\n"
+        "assert len(exec_calls) == 1\n"
+        "assert blocked.isdisjoint(sys.modules), blocked & sys.modules.keys()\n"
+        "memrun.in_job = lambda: False\n"
+        "loaded_before_connect = []\n"
+        "def fake_connect(path):\n"
+        "    loaded_before_connect.append('memgate._launch' in sys.modules)\n"
+        "    raise SystemExit(97)\n"
+        "memrun.connect = fake_connect\n"
+        "try:\n"
+        "    memrun.main(['--socket', '/nonexistent/s', '--mem', '64M', '--', 'true'])\n"
+        "except SystemExit as exc:\n"
+        "    assert exc.code == 97\n"
+        "assert loaded_before_connect == [True]\n"
+        "assert 'secrets' not in sys.modules\n"
+    )
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("MEMRUN_JOB", "MEMGATED_SOCKET")
+    }
+    env["PYTHONPATH"] = SRC
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr

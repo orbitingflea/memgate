@@ -131,3 +131,18 @@ def socket_path(arg: str | None) -> str:
     if not path:
         fail(2, "set --socket, MEMGATED_SOCKET or XDG_RUNTIME_DIR")
     return path
+
+
+def in_job() -> bool:
+    unit = os.environ.get("MEMRUN_JOB", "")
+    if not UNIT_RE.fullmatch(unit):
+        return False
+    try:
+        with open("/proc/self/cgroup") as f:
+            rel = next((s[3:].strip() for s in f if s.startswith("0::")), "")
+        if not rel.endswith((f"/memgate.slice/{unit}", f"/memgate.slice/{unit}/job")):
+            return False
+        with open(f"/sys/fs/cgroup{rel}/memory.max") as f:
+            return int(f.read()) > 0
+    except (OSError, ValueError):
+        return False

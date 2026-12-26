@@ -30,6 +30,14 @@ class Scope:
                 continue
         return 0
 
+    def sample_non_reclaimable(self) -> tuple[int, int]:
+        try:
+            job = read_non_reclaimable(f"{self.base}/job")
+        except (OSError, ValueError):
+            total = self.non_reclaimable()
+            return total, total
+        return job, self.non_reclaimable()
+
     @property
     def job(self) -> str:
         job = f"{self.base}/job"

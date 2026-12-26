@@ -188,3 +188,52 @@ def test_status_times_survive_a_wall_clock_jump(host: Host) -> None:
     then = host.wall - 10
     assert st["running"] == [{**j1, "queued_at": then, "started_at": then}]
     assert st["queued"] == [{**j2, "queued_at": then, "started_at": None}]
+
+
+def test_step_reuses_one_budget_snapshot_across_burst_admissions(host: Host) -> None:
+    calls = 0
+
+    def count() -> None:
+        nonlocal calls
+        calls += 1
+
+    host.on_limits = count
+    for n, mem in ((1, 300), (2, 300), (3, 300), (4, 100)):
+        host.submit(n, mem)
+    assert host.step() == [("j1", "admitted"), ("j2", "admitted"), ("j3", "admitted")]
+    assert [job.name for job in host.admission.queue] == ["j4"]
+    assert calls == 1
+    host.admission.release(host.admission.queue[0])
+    assert host.step() == []
+    assert calls == 1
+
+
+def test_step_reuses_one_budget_snapshot_across_refusals(host: Host) -> None:
+    calls = 0
+
+    def count() -> None:
+        nonlocal calls
+        calls += 1
+
+    host.run(1, 200)
+    write_stat(host.scope(1), 100 * M)
+    host.avail = 400 * M
+    host.submit(2, 500)
+    host.submit(3, 100)
+    host.submit(4, 150)
+    assert host.step() == []
+    host.mono += REFUSE_GRACE
+    host.submit(5, 901)
+    host.submit(6, 950)
+    host.on_limits = count
+    events = host.admission.step()
+    refused = {"event": "refused", "max_claim": 400 * M, "reserve": 100 * M}
+    assert [(job.name, ev) for job, ev in events] == [
+        ("j5", refused),
+        ("j6", refused),
+        ("j2", refused),
+        ("j3", {"event": "admitted"}),
+    ]
+    assert [job.name for job in host.admission.queue] == ["j4"]
+    assert calls == 1
+    assert events[0][1] is not events[1][1]

@@ -75,29 +75,37 @@ class Admission:
             if now >= deadline:
                 del self.dying[scope]
         decided: list[tuple[Job, dict[str, Any]]] = []
-        while self.queue:
-            b = self.budget()
-            head = self.queue[0]
-            refused = [j for j in self.queue if j.mem > b.mem_total - b.reserve]
-            if not refused and head.mem > b.max_claim:
+        if not self.queue:
+            return decided
+        b = self.budget()
+        limit = b.mem_total - b.reserve
+        refusal = {"event": "refused", "max_claim": b.max_claim, "reserve": b.reserve}
+        kept: list[Job] = []
+        for job in self.queue:
+            if job.mem > limit:
+                decided.append((job, refusal.copy()))
+            else:
+                kept.append(job)
+        self.queue = kept
+        unused_claims = b.unused_claims
+        consumed = 0
+        for head in self.queue:
+            if head.mem > b.max_claim:
                 if head.unfit_since is None:
                     head.unfit_since = now
                 if now - head.unfit_since < REFUSE_GRACE:
                     break
-                refused = [head]
-            if refused:
-                event = {"max_claim": b.max_claim, "reserve": b.reserve}
-                for job in refused:
-                    self.queue.remove(job)
-                    decided.append((job, {"event": "refused", **event}))
-                continue
-            head.unfit_since = None
-            if head.mem > b.mem_available - b.unused_claims - b.reserve:
-                break
-            self.queue.remove(head)
-            head.started = now
-            self.running.append(head)
-            decided.append((head, {"event": "admitted"}))
+                decided.append((head, refusal.copy()))
+            else:
+                head.unfit_since = None
+                if head.mem > b.mem_available - unused_claims - b.reserve:
+                    break
+                head.started = now
+                self.running.append(head)
+                unused_claims += head.mem
+                decided.append((head, {"event": "admitted"}))
+            consumed += 1
+        del self.queue[:consumed]
         return decided
 
     def budget(self) -> Budget:

@@ -1,13 +1,14 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["uv_build>=0.13.0,<0.15"]
+build-backend = "uv_build"
 
 [project]
 name = "memgate"
 version = "0.1.0"
 description = "Minimal FIFO memory admission daemon and systemd cgroup v2 runner for Linux."
 readme = "README.md"
-license = {file = "LICENSE"}
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 authors = [{name = "Renfei Zhou"}]
 requires-python = ">=3.11"
 dependencies = []
@@ -22,9 +23,6 @@ memrun = "memgate.memrun:entrypoint"
 
 [project.optional-dependencies]
 dev = ["black", "pyrefly", "pytest", "pytest-xdist", "ruff"]
-
-[tool.setuptools.packages.find]
-where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

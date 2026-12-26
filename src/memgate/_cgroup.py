@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import os
 import subprocess
+from typing import NamedTuple
 
 from memgate.common import UNIT_RE, read_kv, read_non_reclaimable
 
 
-@dataclasses.dataclass(frozen=True, slots=True)
-class Scope:
+class Scope(NamedTuple):
     unit: str
     base: str
 

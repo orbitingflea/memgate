@@ -27,11 +27,11 @@ Tool choice: pure Python 3.11+ standard library (the same runtime `memgate` requ
 
 ## Coverage and sync commit
 
-`sync_commit`: `e26f14e4eed83c43e9080cb5c3773e8ddc4e1558`
+`sync_commit`: `654283f02e8d946d7df51bb82474bb7bd877ce4f`
 
 | Check | Covered files and symbols |
 |---|---|
-| `verify_accounting.py` | `src/memgate/common.py`: `read_non_reclaimable`, `NONRECLAIM`; `src/memgate/_admission.py`: `Admission.budget`, `Admission.step` |
+| `verify_accounting.py` | `src/memgate/common.py`: `read_non_reclaimable`, `NONRECLAIM`; `src/memgate/_cgroup.py`: `Scope.non_reclaimable`, `Scope.sample_non_reclaimable`; `src/memgate/_admission.py`: `Admission.budget`, `Admission.step` |
 | `verify_admission.py` | `src/memgate/_admission.py`: `Admission.submit`, `Admission.release`, `Admission.step`, `KILL_WINDOW`, `REFUSE_GRACE` |
 | `verify_server.py` | `src/memgate/memgated.py`: `Server.serve_once`, `Server._read`, `Server._send`, `Server._drop` |
 | `verify_launch_model.py` | `src/memgate/_launch.py`: `GUARD`, `_terminate`, `_wait`, `_retire`, `launch`, `DRAIN_GRACE`, `TERM_GRACE`, `KILL_WAIT`; `src/memgate/_cgroup.py`: `Scope`, `systemctl` |
@@ -40,7 +40,7 @@ Tool choice: pure Python 3.11+ standard library (the same runtime `memgate` requ
 Before trusting a pass, check whether covered files changed after `sync_commit`:
 
 ```bash
-git diff --stat e26f14e4eed83c43e9080cb5c3773e8ddc4e1558 -- \
+git diff --stat 654283f02e8d946d7df51bb82474bb7bd877ce4f -- \
   src/memgate/common.py src/memgate/_admission.py src/memgate/memgated.py \
   src/memgate/_cgroup.py src/memgate/_launch.py
 ```

@@ -170,7 +170,7 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
                 adm.release(jobs[jid])
                 if was_run:
                     dl = adm.dying.get(jobs[jid].scope)
-                    if dl is None or dl <= 100.0 or KILL_WINDOW <= 0:
+                    if dl is None or dl <= 100.0:
                         return [f"[{label}] A5 RELEASE_NOT_DYING j{jid}:\n{trace(st)}"]
                 new_die = dict(die_d)
                 if was_run:

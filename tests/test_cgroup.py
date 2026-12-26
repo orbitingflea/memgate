@@ -31,8 +31,8 @@ def test_scope_non_reclaimable_job_only(tmp_path: Path) -> None:
     scope_dir = tmp_path / u
     job_dir = scope_dir / "job"
     job_dir.mkdir(parents=True)
-    (scope_dir / "memory.stat").write_text(f"anon {208 * M}\nfile {9 * M}\n")
-    (job_dir / "memory.stat").write_text(f"anon {200 * M}\nfile {5 * M}\n")
+    (scope_dir / "memory.stat").write_text(f"active_anon {208 * M}\nfile {9 * M}\n")
+    (job_dir / "memory.stat").write_text(f"active_anon {200 * M}\nfile {5 * M}\n")
 
     assert scope.non_reclaimable() == 208 * M
     assert scope.non_reclaimable(job_only=True) == 200 * M
@@ -50,8 +50,8 @@ def test_scope_sample_non_reclaimable_reads_plain_scope_once(
     scope_dir = tmp_path / u
     job_dir = scope_dir / "job"
     job_dir.mkdir(parents=True)
-    (scope_dir / "memory.stat").write_text(f"anon {208 * M}\nfile {9 * M}\n")
-    (job_dir / "memory.stat").write_text(f"anon {200 * M}\nfile {5 * M}\n")
+    (scope_dir / "memory.stat").write_text(f"active_anon {208 * M}\nfile {9 * M}\n")
+    (job_dir / "memory.stat").write_text(f"active_anon {200 * M}\nfile {5 * M}\n")
 
     seen: list[str] = []
     real_read = _cgroup.read_non_reclaimable
@@ -71,7 +71,7 @@ def test_scope_sample_non_reclaimable_reads_plain_scope_once(
     assert seen == [str(job_dir), str(scope_dir)]
 
     seen.clear()
-    (job_dir / "memory.stat").write_text("anon bad\n")
+    (job_dir / "memory.stat").write_text("active_anon bad\n")
     assert scope.sample_non_reclaimable() == (208 * M, 208 * M)
     assert seen == [str(job_dir), str(scope_dir)]
 

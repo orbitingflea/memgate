@@ -19,8 +19,9 @@ SLICE = f"/sys/fs/cgroup/user.slice/user-{UID}.slice/user@{UID}.service"
 SLICE += "/memgate.slice"
 UNITS = {"k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40}
 MEMINFO = "/proc/meminfo"
-NONRECLAIM = ["anon", "shmem", "slab_unreclaimable", "kernel_stack", "pagetables"]
+NONRECLAIM = ["active_anon", "inactive_anon", "unevictable", "kernel", "sock"]
 _NONRECLAIM_NEEDLES = tuple(f"\n{k}".encode() for k in NONRECLAIM)
+_RECLAIM_NEEDLE = b"\nslab_reclaimable"
 _WS = b" \t\r\n"
 
 
@@ -95,7 +96,9 @@ def read_non_reclaimable(cg_dir: str) -> int:
     for needle in _NONRECLAIM_NEEDLES:
         if (val := _find_int(buf, needle)) is not None:
             total += val
-    return total
+    if (reclaim := _find_int(buf, _RECLAIM_NEEDLE)) is not None:
+        total -= reclaim
+    return max(0, total)
 
 
 def mem_limits(cg: str = "/sys/fs/cgroup") -> tuple[int, int]:

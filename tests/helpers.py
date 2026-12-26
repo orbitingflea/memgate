@@ -34,5 +34,5 @@ def running(cmd: Sequence[str], **kw: Any) -> Generator[subprocess.Popen[Any]]:
 
 def write_stat(cg: Path, anon: int) -> None:
     cg.mkdir(exist_ok=True)
-    stat = {k: 0 for k in common.NONRECLAIM} | {"anon": anon, "file": 9}
+    stat = {k: 0 for k in common.NONRECLAIM} | {"active_anon": anon, "file": 9}
     (cg / "memory.stat").write_text("".join(f"{k} {v}\n" for k, v in stat.items()))

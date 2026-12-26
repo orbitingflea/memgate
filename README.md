@@ -1,6 +1,6 @@
 # memgate
 
-`memgate` is a FIFO memory admission daemon (`memgated`) and runner (`memrun`) for Linux cgroup v2 with `systemd --user` 254 or newer. It requires Python 3.11 or newer and has no third-party runtime dependencies.
+`memgate` is a FIFO memory admission daemon (`memgated`) and runner (`memrun`) for Linux 5.18+ cgroup v2 with `systemd --user` 254 or newer. It requires Python 3.11 or newer and has no third-party runtime dependencies.
 
 > **Research prototype.** This project is an early research prototype. Its CLI flags, socket protocol, and exit codes may change without notice. We do not promise backward compatibility or active support.
 

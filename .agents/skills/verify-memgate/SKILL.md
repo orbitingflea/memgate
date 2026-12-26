@@ -18,6 +18,7 @@ Run a single suite while iterating:
 ```bash
 python3 .agents/skills/verify-memgate/scripts/verify_accounting.py
 python3 .agents/skills/verify-memgate/scripts/verify_admission.py
+python3 .agents/skills/verify-memgate/scripts/verify_server.py
 python3 .agents/skills/verify-memgate/scripts/verify_launch_model.py
 python3 .agents/skills/verify-memgate/scripts/verify_launch_code.py
 ```
@@ -31,21 +32,22 @@ Tool choice: pure Python 3.11+ standard library (the same runtime `memgate` requ
 | Check | Covered files and symbols |
 |---|---|
 | `verify_accounting.py` | `src/memgate/common.py`: `read_non_reclaimable`, `NONRECLAIM`; `src/memgate/_admission.py`: `Admission.budget`, `Admission.step` |
-| `verify_admission.py` | `src/memgate/_admission.py`: `Admission.submit`, `Admission.release`, `Admission.step`, `KILL_WINDOW`, `REFUSE_GRACE`; `src/memgate/memgated.py`: `Server.serve_once`, `Server._read`, `Server._send`, `Server._drop` |
+| `verify_admission.py` | `src/memgate/_admission.py`: `Admission.submit`, `Admission.release`, `Admission.step`, `KILL_WINDOW`, `REFUSE_GRACE` |
+| `verify_server.py` | `src/memgate/memgated.py`: `Server.serve_once`, `Server._read`, `Server._send`, `Server._drop` |
 | `verify_launch_model.py` | `src/memgate/_launch.py`: `GUARD`, `_terminate`, `_wait`, `_retire`, `launch`, `DRAIN_GRACE`, `TERM_GRACE`, `KILL_WAIT`; `src/memgate/_cgroup.py`: `Scope`, `systemctl` |
-| `verify_launch_code.py` | Direct code-coupled checks on `src/memgate/_launch.py` (`GUARD`, `_terminate`, `launch`) and `src/memgate/_cgroup.py` (`systemctl`, `SYSTEMCTL_TIMEOUT`) |
+| `verify_launch_code.py` | Direct code-coupled checks on `src/memgate/_launch.py` (`GUARD`, `_terminate`, `_wait`, `_retire`, `launch`) and `src/memgate/_cgroup.py` (`systemctl`, `SYSTEMCTL_TIMEOUT`) |
 
 Before trusting a pass, check whether covered files changed after `sync_commit`:
 
 ```bash
-git diff --stat e26f14e4eed83c43e9080cb5c3773e8ddc4e1558..HEAD -- \
+git diff --stat e26f14e4eed83c43e9080cb5c3773e8ddc4e1558 -- \
   src/memgate/common.py src/memgate/_admission.py src/memgate/memgated.py \
   src/memgate/_cgroup.py src/memgate/_launch.py
 ```
 
 ## Properties verified
 
-### Admission, accounting, and daemon (`verify_accounting.py`, `verify_admission.py`)
+### Admission, accounting, and daemon (`verify_accounting.py`, `verify_admission.py`, `verify_server.py`)
 
 - **A1 (Disjoint unique scopes):** A scope unit belongs to at most one of `queue`, `running`, or `dying`, and duplicate active units are rejected.
   - *Harm if broken:* Two jobs share one cgroup limit or one job's teardown kills another job's scope.
@@ -97,7 +99,7 @@ git diff --stat e26f14e4eed83c43e9080cb5c3773e8ddc4e1558..HEAD -- \
 
 ## Interpreting failures
 
-1. **Failure in `verify_accounting.py`, `verify_admission.py`, or `verify_launch_code.py`:** The check executed real `memgate` code. Replay the printed trace against the named function. Treat it as a real bug unless an intentional contract change altered the expected behavior.
+1. **Failure in `verify_accounting.py`, `verify_admission.py`, `verify_server.py`, or `verify_launch_code.py`:** The check executed real `memgate` code. Replay the printed trace against the named function. Treat it as a real bug unless an intentional contract change altered the expected behavior.
 2. **Failure in `verify_launch_model.py`:** Replay every step of the printed trace against `src/memgate/_launch.py` and `src/memgate/_cgroup.py`.
    - If every step can occur in the real code, it is a real bug. Fix the code, not the property.
    - If a step is impossible in the real code, the model drifted from `_launch.py`. Update the model from the code and rerun.

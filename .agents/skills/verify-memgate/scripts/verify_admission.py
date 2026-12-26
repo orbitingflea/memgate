@@ -1,25 +1,21 @@
-"""Code-coupled formal verification for memgate Admission BFS and Server lifecycle.
+"""Code-coupled formal verification for memgate Admission BFS (A1-A5).
 
-Directly imports memgate._admission.Admission and memgate.memgated.Server to check
-invariants A1-A6 over exhaustive bounded state spaces.
+Directly imports memgate._admission.Admission to check invariants A1-A5 over
+exhaustive bounded state spaces.
 """
 
 from __future__ import annotations
 
-import itertools
-import json
-import selectors
 import sys
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "src"))
 
-from memgate import _cgroup, memgated
-from memgate._admission import REFUSE_GRACE, Admission, Job
+from memgate import _cgroup
+from memgate._admission import KILL_WINDOW, REFUSE_GRACE, Admission, Job
 from memgate._cgroup import Scope
 
 M = 1 << 20
@@ -168,8 +164,10 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
                 adm, jobs = build(st)
                 was_run = jid in run_d
                 adm.release(jobs[jid])
-                if was_run and jobs[jid].scope not in adm.dying:
-                    return [f"[{label}] A5 RELEASE_NOT_DYING j{jid}:\n{trace(st)}"]
+                if was_run:
+                    dl = adm.dying.get(jobs[jid].scope)
+                    if dl is None or dl <= 100.0 or KILL_WINDOW <= 0:
+                        return [f"[{label}] A5 RELEASE_NOT_DYING j{jid}:\n{trace(st)}"]
                 new_die = dict(die_d)
                 if was_run:
                     new_die[jid] = run_d[jid]
@@ -286,11 +284,24 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
                     pre_q
                     and claims[pre_q[0]] <= total - reserve
                     and claims[pre_q[0]] + st.ext + reserve > total
-                    and st.head_unfit >= 0
-                    and (st.head_unfit + dt) * tick >= REFUSE_GRACE
-                    and pre_q[0] not in refused
                 ):
-                    return [f"[{label}] A5 UNFIT_NOT_REFUSED j{pre_q[0]}:\n{trace(st)}"]
+                    elapsed = 0.0 if st.head_unfit < 0 else (st.head_unfit + dt) * tick
+                    if elapsed < REFUSE_GRACE and pre_q[0] in refused:
+                        return [
+                            f"[{label}] A5 REFUSED_BEFORE_GRACE j{pre_q[0]}:\n{trace(st)}"
+                        ]
+                    if elapsed >= REFUSE_GRACE and pre_q[0] not in refused:
+                        return [
+                            f"[{label}] A5 UNFIT_NOT_REFUSED j{pre_q[0]}:\n{trace(st)}"
+                        ]
+                if (
+                    adm.queue
+                    and claims[int(adm.queue[0].name[1:])] + st.ext + reserve <= total
+                    and adm.queue[0].unfit_since is not None
+                ):
+                    return [
+                        f"[{label}] A5 UNFIT_NOT_RESET {adm.queue[0].name}:\n{trace(st)}"
+                    ]
 
                 for idx, j in enumerate(adm.queue):
                     if idx > 0 and j.unfit_since is not None:
@@ -323,195 +334,8 @@ def check_admission_bfs() -> list[str]:
     return []
 
 
-class _FakeSock:
-    _next_fd = 100
-
-    def __init__(
-        self, recvs: list[bytes | OSError], sends: list[int | OSError]
-    ) -> None:
-        _FakeSock._next_fd += 1
-        self._fd = _FakeSock._next_fd
-        self.recvs = list(recvs)
-        self.sends = list(sends)
-        self.closed = False
-
-    def fileno(self) -> int:
-        return self._fd
-
-    def setblocking(self, _flag: bool) -> None:
-        pass
-
-    def recv(self, _n: int) -> bytes:
-        if not self.recvs:
-            return b""
-        item = self.recvs.pop(0)
-        if isinstance(item, OSError):
-            raise item
-        return item
-
-    def send(self, data: bytes, _flags: int = 0) -> int:
-        if not self.sends:
-            return len(data)
-        item = self.sends.pop(0)
-        if isinstance(item, OSError):
-            raise item
-        return min(len(data), item)
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class _FakeSelector:
-    def __init__(self) -> None:
-        self.reg: dict[_FakeSock, tuple[int, Any]] = {}
-        self.ready: list[_FakeSock] = []
-        self.double_unregister = False
-
-    def register(self, fileobj: Any, events: int, data: Any = None) -> None:
-        self.reg[fileobj] = (events, data)
-
-    def modify(self, fileobj: Any, events: int, data: Any = None) -> None:
-        self.reg[fileobj] = (events, data)
-
-    def unregister(self, fileobj: Any) -> None:
-        if fileobj not in self.reg:
-            self.double_unregister = True
-            raise KeyError("double unregister")
-        del self.reg[fileobj]
-
-    def select(self, _timeout: float | None = None) -> list[tuple[Any, int]]:
-        out = []
-        for s in list(self.ready):
-            if s in self.reg:
-                ev, data = self.reg[s]
-                out.append((type("Key", (), {"fileobj": s, "data": data})(), ev))
-        self.ready.clear()
-        return out
-
-
-def check_server_lifecycle() -> list[str]:
-    """Exhaustively check Server.serve_once() over all client orderings and send faults (A6)."""
-    errors: list[str] = []
-    real_read = _cgroup.read_non_reclaimable
-    real_kill = _cgroup._kill_cgroup
-    _cgroup.read_non_reclaimable = lambda _d: 0
-    _cgroup._kill_cgroup = lambda _d: None
-
-    claims = (50 * M, 50 * M, 200 * M)
-    checked = 0
-    admitted_failed_to_dying = 0
-    try:
-        for perm in itertools.permutations(range(3)):
-            for modes in itertools.product(("ok", "epipe", "short"), repeat=3):
-                lsock = _FakeSock([], [])
-                adm = Admission(
-                    "10M",
-                    "/fake",
-                    limits=lambda: (100 * M, 100 * M),
-                    clock=lambda: 0.0,
-                    mono_clock=lambda: 0.0,
-                )
-                decided_seen: list[tuple[Job, dict[str, Any]]] = []
-                orig_step = adm.step
-
-                def spy_step(
-                    fn: Any = orig_step,
-                    out: list[tuple[Job, dict[str, Any]]] = decided_seen,
-                ) -> list[tuple[Job, dict[str, Any]]]:
-                    res = fn()
-                    out.extend(res)
-                    return res
-
-                adm_any: Any = adm
-                adm_any.step = spy_step
-                srv: Any = memgated.Server.__new__(memgated.Server)
-                srv.lsock = lsock
-                srv.admission = adm
-                srv.claimants = {}
-                sel = _FakeSelector()
-                srv.sel = sel
-                sel.register(lsock, selectors.EVENT_READ)
-
-                socks: list[_FakeSock] = []
-                mode_by_unit: dict[str, str] = {}
-                for idx in perm:
-                    unit_name = f"memrun-{idx}-0000000{idx}.scope"
-                    mode_by_unit[unit_name] = modes[idx]
-                    req = {
-                        "op": "claim",
-                        "mem": claims[idx],
-                        "unit": unit_name,
-                    }
-                    s_res: list[int | OSError] = (
-                        [BrokenPipeError()]
-                        if modes[idx] == "epipe"
-                        else ([1] if modes[idx] == "short" else [])
-                    )
-                    s = _FakeSock([json.dumps(req).encode() + b"\n"], s_res)
-                    s_any: Any = s
-                    sel.register(s, selectors.EVENT_READ, memgated.Client(s_any))
-                    socks.append(s)
-
-                sel.ready = list(socks)
-                srv.serve_once(0.0)
-                checked += 1
-
-                adm_jobs = set(adm.queue) | set(adm.running)
-                if set(srv.claimants) != adm_jobs:
-                    errors.append(f"A6 CLAIMANTS_DESYNC: perm={perm} modes={modes}")
-                    return errors
-                if sel.double_unregister:
-                    errors.append(f"A6 DOUBLE_UNREGISTER: perm={perm} modes={modes}")
-                    return errors
-                for j, c in srv.claimants.items():
-                    sock_any: Any = c.sock
-                    if sock_any not in sel.reg or sock_any.closed:
-                        errors.append(
-                            f"A6 CLOSED_CLAIMANT: perm={perm} modes={modes} {j.name}"
-                        )
-                        return errors
-                for idx, s in zip(perm, socks):
-                    if modes[idx] in ("epipe", "short") and not s.closed:
-                        errors.append(
-                            f"A6 FAILED_SEND_OPEN: perm={perm} modes={modes} idx={idx}"
-                        )
-                        return errors
-                for job, ev in decided_seen:
-                    if ev["event"] == "admitted":
-                        if mode_by_unit[job.scope.unit] in ("epipe", "short"):
-                            if job in adm.running or job.scope not in adm.dying:
-                                errors.append(
-                                    f"A6 ADMITTED_FAIL_NOT_DYING: perm={perm} "
-                                    f"modes={modes} unit={job.scope.unit}"
-                                )
-                                return errors
-                            admitted_failed_to_dying += 1
-                        elif job not in adm.running:
-                            errors.append(
-                                f"A6 ADMITTED_OK_DROPPED: perm={perm} "
-                                f"modes={modes} unit={job.scope.unit}"
-                            )
-                            return errors
-    finally:
-        _cgroup.read_non_reclaimable = real_read
-        _cgroup._kill_cgroup = real_kill
-
-    if admitted_failed_to_dying == 0:
-        return [
-            "A6 SERVER_VACUOUS: never observed admitted send failure moving to dying"
-        ]
-    print(
-        f"[server_lifecycle] checked {checked} fault combinations "
-        f"(admitted_fail_to_dying={admitted_failed_to_dying}), errors=0"
-    )
-    return errors
-
-
 def run_all() -> list[str]:
-    errors: list[str] = []
-    errors.extend(check_admission_bfs())
-    errors.extend(check_server_lifecycle())
-    return errors
+    return check_admission_bfs()
 
 
 if __name__ == "__main__":

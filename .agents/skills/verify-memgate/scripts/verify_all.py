@@ -12,6 +12,7 @@ import verify_accounting
 import verify_admission
 import verify_launch_code
 import verify_launch_model
+import verify_server
 
 
 def main() -> int:
@@ -19,6 +20,7 @@ def main() -> int:
     for mod in (
         verify_accounting,
         verify_admission,
+        verify_server,
         verify_launch_model,
         verify_launch_code,
     ):

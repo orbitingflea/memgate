@@ -10,6 +10,7 @@ from memgate import common
 
 M = 1 << 20
 SRC = str(Path(__file__).resolve().parents[1] / "src")
+STOP_TIMEOUT = 5.0
 
 
 def unit(n: int) -> str:
@@ -24,6 +25,11 @@ def running(cmd: Sequence[str], **kw: Any) -> Generator[subprocess.Popen[Any]]:
             yield proc
         finally:
             proc.terminate()
+            try:
+                proc.wait(timeout=STOP_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 def write_stat(cg: Path, anon: int) -> None:

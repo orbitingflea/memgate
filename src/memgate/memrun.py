@@ -103,7 +103,7 @@ def status(sock_arg: str | None) -> int:
     return 0
 
 
-def main(argv: Sequence[str]) -> int:
+def _dispatch(argv: Sequence[str]) -> tuple[int, bool]:
     parser = argparse.ArgumentParser(prog="memrun")
     parser.add_argument("--socket")
     parser.add_argument("--status", action="store_true")
@@ -117,11 +117,11 @@ def main(argv: Sequence[str]) -> int:
     if a.status:
         if a.mem or a.name or a.quiet or a.stats_file or a.pass_fd or a.argv:
             parser.error("--status cannot be combined with run options or a command")
-        return status(a.socket)
+        return status(a.socket), False
     if not a.mem:
         parser.error("the following arguments are required: --mem")
     cmd = a.argv[1:] if a.argv[:1] == ["--"] else a.argv
-    return run(
+    rc = run(
         a.socket,
         a.mem,
         a.name,
@@ -130,13 +130,30 @@ def main(argv: Sequence[str]) -> int:
         stats_file=a.stats_file,
         pass_fds=a.pass_fd,
     )
+    return rc, True
+
+
+def main(argv: Sequence[str]) -> int:
+    return _dispatch(argv)[0]
+
+
+def _flush_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            with contextlib.suppress(OSError, ValueError):
+                stream.flush()
 
 
 def entrypoint() -> None:
     try:
-        sys.exit(main(sys.argv[1:]))
+        rc, fast_exit = _dispatch(sys.argv[1:])
     except KeyboardInterrupt:
         sys.exit(130)
+    if fast_exit:
+        _flush_stdio()
+        os._exit(rc)
+    else:
+        sys.exit(rc)
 
 
 if __name__ == "__main__":

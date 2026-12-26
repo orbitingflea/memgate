@@ -210,6 +210,34 @@ def test_oom_with_a_closed_stderr(memrun: Memrun, stats: Path | None) -> None:
         assert json.loads(stats.read_text())["oom_killed"] is True
 
 
+@pytest.mark.parametrize("mode", ["plain", "stats"])
+def test_closed_stdio_preserves_exit_code(sock: str, stats: Path | None) -> None:
+    stats_opts = ["--stats-file", str(stats)] if stats else []
+    cmd = [
+        "/bin/sh",
+        "-c",
+        'exec "$@" >&- 2>&-',
+        "sh",
+        sys.executable,
+        "-m",
+        "memgate.memrun",
+        "--socket",
+        sock,
+        "--quiet",
+        "--mem",
+        "64M",
+        *stats_opts,
+        "--",
+        "sh",
+        "-c",
+        "exit 7",
+    ]
+    with running(cmd, env=_env(), start_new_session=True) as proc:
+        assert proc.wait(timeout=20) == 7
+    if stats:
+        assert json.loads(stats.read_text())["returncode"] == 7
+
+
 def test_group_sigterm_keeps_stats(
     memrun: Memrun, stats: Path | None, tmp_path: Path
 ) -> None:

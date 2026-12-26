@@ -25,7 +25,9 @@ SYSTEMD_RUN = [
     "--property=TimeoutStopSec=2s",
 ]
 KEEP_CAP = 8 << 20
+DRAIN_GRACE = 0.2
 TERM_GRACE = 1.0
+KILL_WAIT = 2.0
 SI_KERNEL = 0x80
 SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGCHLD}
 
@@ -70,7 +72,10 @@ def _write_stats(path: str, data: dict[str, object]) -> None:
 
 
 def _terminate(proc: subprocess.Popen[bytes], scope: Scope) -> None:
-    for pid in scope.job_pids() | {proc.pid}:
+    pids = scope.job_pids()
+    if proc.poll() is None:
+        pids.add(proc.pid)
+    for pid in pids:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.kill(pid, signal.SIGTERM)
     deadline = time.monotonic() + TERM_GRACE
@@ -79,9 +84,13 @@ def _terminate(proc: subprocess.Popen[bytes], scope: Scope) -> None:
     ):
         time.sleep(0.02)
     scope.kill_job()
-    with contextlib.suppress(PermissionError):
-        proc.kill()
-    proc.wait()
+    if proc.poll() is None:
+        with contextlib.suppress(PermissionError):
+            proc.kill()
+        proc.wait()
+    kill_deadline = time.monotonic() + KILL_WAIT
+    while time.monotonic() < kill_deadline and scope.job_populated():
+        time.sleep(0.01)
 
 
 def _wait(proc: subprocess.Popen[bytes], scope: Scope) -> int:
@@ -154,6 +163,12 @@ def launch(
         fail(125, f"cannot start systemd-run: {e.strerror}")
     rc = _wait(proc, scope)
     started = scope.capped_at(claim)
+    if started:
+        deadline = time.monotonic() + DRAIN_GRACE
+        while time.monotonic() < deadline and scope.job_populated():
+            time.sleep(0.01)
+        if scope.job_populated():
+            _terminate(proc, scope)
     peak = scope.memory_peak()
     oom = scope.oom_killed()
     scope.kill_keeper()
@@ -163,7 +178,7 @@ def launch(
         rc = 99
     elif signal.SIGTERM in signal.sigpending():
         rc = -signal.SIGTERM
-    elif stats_file and not started and rc != -signal.SIGTERM:
+    elif stats_file and not started and rc >= 0:
         rc = 125
     status = rc if rc >= 0 else 128 - rc
     if stats_file and started:

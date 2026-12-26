@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "src"))
 
 from memgate import _cgroup, memgated
-from memgate._admission import Admission, Job
+from memgate._admission import REFUSE_GRACE, Admission, Job
 from memgate._cgroup import Scope
 
 M = 1 << 20
@@ -168,6 +168,8 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
                 adm, jobs = build(st)
                 was_run = jid in run_d
                 adm.release(jobs[jid])
+                if was_run and jobs[jid].scope not in adm.dying:
+                    return [f"[{label}] A5 RELEASE_NOT_DYING j{jid}:\n{trace(st)}"]
                 new_die = dict(die_d)
                 if was_run:
                     new_die[jid] = run_d[jid]
@@ -231,6 +233,13 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
                 for jid in pre_die:
                     if f"/fake/{unit(jid)}" not in killed:
                         return [f"[{label}] A5 DYING_NOT_KILLED j{jid}:\n{trace(st)}"]
+                for jid, rem, _mem in st.dying:
+                    if rem <= dt:
+                        sc_exp = Scope.parse(unit(jid), "/fake")
+                        if sc_exp in adm.dying:
+                            return [
+                                f"[{label}] A5 DYING_NOT_EXPIRED j{jid}:\n{trace(st)}"
+                            ]
 
                 admitted = [
                     int(j.name[1:]) for j, ev in decided if ev["event"] == "admitted"
@@ -272,6 +281,16 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
                     and pre_q[0] not in admitted
                 ):
                     return [f"[{label}] A5 HEAD_STALLED j{pre_q[0]}:\n{trace(st)}"]
+
+                if (
+                    pre_q
+                    and claims[pre_q[0]] <= total - reserve
+                    and claims[pre_q[0]] + st.ext + reserve > total
+                    and st.head_unfit >= 0
+                    and (st.head_unfit + dt) * tick >= REFUSE_GRACE
+                    and pre_q[0] not in refused
+                ):
+                    return [f"[{label}] A5 UNFIT_NOT_REFUSED j{pre_q[0]}:\n{trace(st)}"]
 
                 for idx, j in enumerate(adm.queue):
                     if idx > 0 and j.unfit_since is not None:
@@ -380,6 +399,7 @@ def check_server_lifecycle() -> list[str]:
 
     claims = (50 * M, 50 * M, 200 * M)
     checked = 0
+    admitted_failed_to_dying = 0
     try:
         for perm in itertools.permutations(range(3)):
             for modes in itertools.product(("ok", "epipe", "short"), repeat=3):
@@ -391,20 +411,36 @@ def check_server_lifecycle() -> list[str]:
                     clock=lambda: 0.0,
                     mono_clock=lambda: 0.0,
                 )
-                srv = memgated.Server.__new__(memgated.Server)
-                srv.lsock = lsock  # type: ignore[assignment]
+                decided_seen: list[tuple[Job, dict[str, Any]]] = []
+                orig_step = adm.step
+
+                def spy_step(
+                    fn: Any = orig_step,
+                    out: list[tuple[Job, dict[str, Any]]] = decided_seen,
+                ) -> list[tuple[Job, dict[str, Any]]]:
+                    res = fn()
+                    out.extend(res)
+                    return res
+
+                adm_any: Any = adm
+                adm_any.step = spy_step
+                srv: Any = memgated.Server.__new__(memgated.Server)
+                srv.lsock = lsock
                 srv.admission = adm
                 srv.claimants = {}
                 sel = _FakeSelector()
-                srv.sel = sel  # type: ignore[assignment]
+                srv.sel = sel
                 sel.register(lsock, selectors.EVENT_READ)
 
-                socks = []
+                socks: list[_FakeSock] = []
+                mode_by_unit: dict[str, str] = {}
                 for idx in perm:
+                    unit_name = f"memrun-{idx}-0000000{idx}.scope"
+                    mode_by_unit[unit_name] = modes[idx]
                     req = {
                         "op": "claim",
                         "mem": claims[idx],
-                        "unit": f"memrun-{idx}-0000000{idx}.scope",
+                        "unit": unit_name,
                     }
                     s_res: list[int | OSError] = (
                         [BrokenPipeError()]
@@ -412,7 +448,8 @@ def check_server_lifecycle() -> list[str]:
                         else ([1] if modes[idx] == "short" else [])
                     )
                     s = _FakeSock([json.dumps(req).encode() + b"\n"], s_res)
-                    sel.register(s, selectors.EVENT_READ, memgated.Client(s))  # type: ignore[arg-type]
+                    s_any: Any = s
+                    sel.register(s, selectors.EVENT_READ, memgated.Client(s_any))
                     socks.append(s)
 
                 sel.ready = list(socks)
@@ -427,7 +464,8 @@ def check_server_lifecycle() -> list[str]:
                     errors.append(f"A6 DOUBLE_UNREGISTER: perm={perm} modes={modes}")
                     return errors
                 for j, c in srv.claimants.items():
-                    if c.sock not in sel.reg or c.sock.closed:  # type: ignore[attr-defined]
+                    sock_any: Any = c.sock
+                    if sock_any not in sel.reg or sock_any.closed:
                         errors.append(
                             f"A6 CLOSED_CLAIMANT: perm={perm} modes={modes} {j.name}"
                         )
@@ -438,11 +476,34 @@ def check_server_lifecycle() -> list[str]:
                             f"A6 FAILED_SEND_OPEN: perm={perm} modes={modes} idx={idx}"
                         )
                         return errors
+                for job, ev in decided_seen:
+                    if ev["event"] == "admitted":
+                        if mode_by_unit[job.scope.unit] in ("epipe", "short"):
+                            if job in adm.running or job.scope not in adm.dying:
+                                errors.append(
+                                    f"A6 ADMITTED_FAIL_NOT_DYING: perm={perm} "
+                                    f"modes={modes} unit={job.scope.unit}"
+                                )
+                                return errors
+                            admitted_failed_to_dying += 1
+                        elif job not in adm.running:
+                            errors.append(
+                                f"A6 ADMITTED_OK_DROPPED: perm={perm} "
+                                f"modes={modes} unit={job.scope.unit}"
+                            )
+                            return errors
     finally:
         _cgroup.read_non_reclaimable = real_read
         _cgroup._kill_cgroup = real_kill
 
-    print(f"[server_lifecycle] checked {checked} fault combinations, errors=0")
+    if admitted_failed_to_dying == 0:
+        return [
+            "A6 SERVER_VACUOUS: never observed admitted send failure moving to dying"
+        ]
+    print(
+        f"[server_lifecycle] checked {checked} fault combinations "
+        f"(admitted_fail_to_dying={admitted_failed_to_dying}), errors=0"
+    )
     return errors
 
 

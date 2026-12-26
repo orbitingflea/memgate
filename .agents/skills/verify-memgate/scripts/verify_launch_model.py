@@ -29,7 +29,6 @@ class LaunchState:
     peak_read: int | None
     oom_read: bool
     retire_state: str
-    uncapped_exec: bool
     oom_ever: bool
     stats_written: bool
     stats_oom: bool | None
@@ -95,7 +94,6 @@ def _check_mode(mode: str) -> list[str]:
             peak_read=None,
             oom_read=False,
             retire_state="",
-            uncapped_exec=False,
             oom_ever=False,
             stats_written=False,
             stats_oom=None,
@@ -116,7 +114,10 @@ def _check_mode(mode: str) -> list[str]:
 
     while bfs:
         st = bfs.popleft()
-        if st.uncapped_exec:
+        if st.proc == "running" and (
+            (mode == "plain" and st.cg != "base_only")
+            or (mode == "stats" and st.cg != "split_capped")
+        ):
             return [f"[{mode}] L1 UNCAPPED_EXEC:\n{_trace(parent, st)}"]
         if st.pc == "done":
             if _scope_populated(st):

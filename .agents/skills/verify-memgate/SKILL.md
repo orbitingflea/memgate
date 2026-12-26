@@ -111,4 +111,4 @@ git diff --stat e26f14e4eed83c43e9080cb5c3773e8ddc4e1558..HEAD -- \
 4. Prove the updated check can still fail: introduce a small scratch break (such as removing a guard or swapping a bound), confirm `verify_all.py` catches it, then revert the scratch break and confirm `verify_all.py` passes cleanly.
 5. Update `sync_commit` in this file ONLY after confirming the checks match the code at that commit.
 
-To catch up after changes that skipped this skill, run `/maintain-formal-verification-skill`.
+To catch up after changes that skipped this skill, diff covered files from `sync_commit` to `HEAD`, update the checks from the code, prove each updated check can still fail on a scratch break, and advance `sync_commit`.

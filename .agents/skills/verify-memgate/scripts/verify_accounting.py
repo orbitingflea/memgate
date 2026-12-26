@@ -82,7 +82,7 @@ def check_non_reclaimable_accounting() -> list[str]:
 def check_bracketing_exhaustive() -> list[str]:
     """Exhaustively check monotone bracketing trajectories against Admission.step()."""
     errors: list[str] = []
-    total = 100 * M
+    total = 120 * M
     reserve = 10 * M
     real_read = _cgroup.read_non_reclaimable
     real_kill = _cgroup._kill_cgroup
@@ -94,6 +94,8 @@ def check_bracketing_exhaustive() -> list[str]:
         if (b <= m <= a) or (b >= m >= a)
     ]
     checked = 0
+    admits = 0
+    refuses = 0
     phase = 0
     current_job: dict[str, tuple[int, int]] = {}
     current_scope: dict[str, tuple[int, int]] = {}
@@ -113,7 +115,7 @@ def check_bracketing_exhaustive() -> list[str]:
         for r1 in monotone:
             for r2 in monotone:
                 for dy in ((0, 0, 0), (20 * M, 10 * M, 0), (20 * M, 20 * M, 20 * M)):
-                    for ext_mid in (0, 20 * M):
+                    for ext_mid in (0, 20 * M, 40 * M):
                         keep = 8 * M
                         used_mid = r1[1] + (r2[1] + keep) + dy[1] + ext_mid
                         if used_mid > total:
@@ -130,7 +132,7 @@ def check_bracketing_exhaustive() -> list[str]:
                         current_scope[f"/fake/{u2}"] = (r2[0] + keep, r2[2] + keep)
                         current_scope[f"/fake/{u3}"] = (dy[0], dy[2])
 
-                        for cand_claim in (16 * M, 20 * M, 40 * M, 70 * M):
+                        for cand_claim in (16 * M, 20 * M, 24 * M, 40 * M, 80 * M):
                             phase = 0
 
                             def limits_cb(a: int = avail_mid) -> tuple[int, int]:
@@ -160,6 +162,7 @@ def check_bracketing_exhaustive() -> list[str]:
                             if decided:
                                 ev = decided[0][1]["event"]
                                 if ev == "admitted":
+                                    admits += 1
                                     committed = (
                                         40 * M
                                         + 40 * M
@@ -178,22 +181,26 @@ def check_bracketing_exhaustive() -> list[str]:
                                             f"committed={committed // M}M"
                                         )
                                         return errors
-                                elif (
-                                    ev == "refused"
-                                    and cand_claim + ext_mid + reserve <= total
-                                ):
-                                    errors.append(
-                                        "A4 BRACKETING_FALSE_REFUSE: "
-                                        f"r1={r1} r2={r2} dy={dy} "
-                                        f"ext={ext_mid // M}M "
-                                        f"cand={cand_claim // M}M"
-                                    )
-                                    return errors
+                                elif ev == "refused":
+                                    refuses += 1
+                                    if cand_claim + ext_mid + reserve <= total:
+                                        errors.append(
+                                            "A4 BRACKETING_FALSE_REFUSE: "
+                                            f"r1={r1} r2={r2} dy={dy} "
+                                            f"ext={ext_mid // M}M "
+                                            f"cand={cand_claim // M}M"
+                                        )
+                                        return errors
     finally:
         _cgroup.read_non_reclaimable = real_read
         _cgroup._kill_cgroup = real_kill
 
-    print(f"[bracketing] checked {checked} monotone trajectories, errors=0")
+    if admits == 0 or refuses == 0:
+        return [f"A2/A4 BRACKETING_VACUOUS: admits={admits} refuses={refuses}"]
+    print(
+        f"[bracketing] checked {checked} monotone trajectories "
+        f"(admits={admits}, refuses={refuses}), errors=0"
+    )
     return errors
 
 

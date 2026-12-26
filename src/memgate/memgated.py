@@ -38,6 +38,7 @@ class Client:
 
 class Server:
     def __init__(self, lsock: socket.socket, admission: Admission) -> None:
+        lsock.setblocking(False)
         self.lsock, self.admission = lsock, admission
         self.claimants: dict[Job, Client] = {}
         self.sel = selectors.DefaultSelector()
@@ -68,12 +69,19 @@ class Server:
                     self._drop(self.claimants[job])
 
     def _accept(self) -> None:
-        with contextlib.suppress(OSError):
-            sock, _ = self.lsock.accept()
-            if peer_uid(sock) == UID:
-                self.sel.register(sock, selectors.EVENT_READ, Client(sock))
-            else:
+        while True:
+            try:
+                sock, _ = self.lsock.accept()
+            except OSError:
+                return
+            try:
+                if peer_uid(sock) == UID:
+                    self.sel.register(sock, selectors.EVENT_READ, Client(sock))
+                else:
+                    sock.close()
+            except OSError:
                 sock.close()
+                return
 
     def _read(self, client: Client) -> Job | None:
         try:

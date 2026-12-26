@@ -221,6 +221,68 @@ def test_bad_reserve_exits_2(tmp_path: Path) -> None:
     assert exc.value.code == 2
 
 
+def test_accept_drains_backlog_in_one_turn(tmp_path: Path) -> None:
+    path = str(tmp_path / "s")
+    admission = Admission("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
+    conns: list[Conn] = []
+    with memgated.listen(path) as lsock:
+        assert lsock.getblocking()
+        server = memgated.Server(lsock, admission)
+        assert not lsock.getblocking()
+        try:
+            for _ in range(16):
+                conns.append(Conn(path))
+            server.serve_once(0.1)
+            accepted = [k.data for k in server.sel.get_map().values() if k.data]
+            assert len(accepted) == 16
+            for i, conn in enumerate(conns, 1):
+                conn.send({"op": "claim", "mem": 600 * M, "unit": unit(i)})
+            server.serve_once(0.1)
+            assert conns[0].recv() == {"event": "admitted"}
+            assert [c.recv() for c in conns[1:]] == [
+                {"event": "queued", "position": pos} for pos in range(1, 16)
+            ]
+        finally:
+            for conn in conns:
+                conn.close()
+            for key in list(server.sel.get_map().values()):
+                if key.data:
+                    key.data.sock.close()
+            server.sel.close()
+
+
+def test_accept_drain_skips_foreign_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = str(tmp_path / "s")
+    admission = Admission("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
+    uids = iter([memgated.UID, memgated.UID + 1, memgated.UID])
+    monkeypatch.setattr(memgated, "peer_uid", lambda _sock: next(uids))
+    conns: list[Conn] = []
+    with memgated.listen(path) as lsock:
+        server = memgated.Server(lsock, admission)
+        try:
+            for _ in range(3):
+                conns.append(Conn(path))
+            server.serve_once(0.1)
+            accepted = [k.data for k in server.sel.get_map().values() if k.data]
+            assert len(accepted) == 2
+            assert conns[1].recv() is None
+            conns[0].send({"op": "status"})
+            conns[2].send({"op": "status"})
+            server.serve_once(0.1)
+            server.serve_once(0.1)
+            assert conns[0].recv()["running"] == []
+            assert conns[2].recv()["running"] == []
+        finally:
+            for conn in conns:
+                conn.close()
+            for key in list(server.sel.get_map().values()):
+                if key.data:
+                    key.data.sock.close()
+            server.sel.close()
+
+
 def test_daemon_process_starts_private_and_stops_clean(tmp_path: Path) -> None:
     file = tmp_path / "s"
     cmd = [sys.executable, "-m", "memgate.memgated", "--socket", str(file)]

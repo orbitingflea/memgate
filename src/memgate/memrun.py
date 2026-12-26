@@ -99,11 +99,11 @@ def status(sock_arg: str | None) -> int:
         json.loads(reply)
     except ValueError:
         fail(97, "daemon returned truncated status")
-    print(reply)
+    print(reply, flush=True)
     return 0
 
 
-def _dispatch(argv: Sequence[str]) -> tuple[int, bool]:
+def main(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(prog="memrun")
     parser.add_argument("--socket")
     parser.add_argument("--status", action="store_true")
@@ -117,11 +117,11 @@ def _dispatch(argv: Sequence[str]) -> tuple[int, bool]:
     if a.status:
         if a.mem or a.name or a.quiet or a.stats_file or a.pass_fd or a.argv:
             parser.error("--status cannot be combined with run options or a command")
-        return status(a.socket), False
+        return status(a.socket)
     if not a.mem:
         parser.error("the following arguments are required: --mem")
     cmd = a.argv[1:] if a.argv[:1] == ["--"] else a.argv
-    rc = run(
+    return run(
         a.socket,
         a.mem,
         a.name,
@@ -130,11 +130,6 @@ def _dispatch(argv: Sequence[str]) -> tuple[int, bool]:
         stats_file=a.stats_file,
         pass_fds=a.pass_fd,
     )
-    return rc, True
-
-
-def main(argv: Sequence[str]) -> int:
-    return _dispatch(argv)[0]
 
 
 def _flush_stdio() -> None:
@@ -146,14 +141,11 @@ def _flush_stdio() -> None:
 
 def entrypoint() -> None:
     try:
-        rc, fast_exit = _dispatch(sys.argv[1:])
+        rc = main(sys.argv[1:])
     except KeyboardInterrupt:
         sys.exit(130)
-    if fast_exit:
-        _flush_stdio()
-        os._exit(rc)
-    else:
-        sys.exit(rc)
+    _flush_stdio()
+    os._exit(rc)
 
 
 if __name__ == "__main__":

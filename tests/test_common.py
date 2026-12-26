@@ -48,39 +48,48 @@ def test_mem_limits_preserves_cap_when_memory_stat_unreadable(
 ) -> None:
     (tmp_path / "memory.max").write_text("1024\n")
     assert common.mem_limits(str(tmp_path)) == (1024, 0)
-    (tmp_path / "memory.stat").write_text("anon not-a-number\n")
+    (tmp_path / "memory.stat").write_text("active_anon not-a-number\n")
     assert common.mem_limits(str(tmp_path)) == (1024, 0)
 
 
 def test_read_non_reclaimable_parsing_edge_cases(tmp_path: Path) -> None:
     stat = tmp_path / "memory.stat"
     stat.write_text(
-        "inactive_anon 999\n"
-        "active_anon 888\n"
-        "anon_thp 777\n"
-        "sec_pagetables 666\n"
-        "shmem_thp 555\n"
+        "anon 999\n"
+        "anon_thp 888\n"
+        "kernel_stack 777\n"
+        "pagetables 666\n"
+        "inactive_file 555\n"
         "file 444\n"
     )
     assert common.read_non_reclaimable(str(tmp_path)) == 0
 
     stat.write_text(
-        "anon 10\n"
-        "inactive_anon 999\n"
-        "anon_thp 888\n"
-        "shmem_thp 777\n"
-        "shmem 20\n"
-        "slab_unreclaimable 30\n"
-        "kernel_stack 40\n"
-        "sec_pagetables 666\n"
-        "pagetables 50"
+        "anon 999\n"
+        "active_anon 10\n"
+        "inactive_anon 20\n"
+        "unevictable 30\n"
+        "kernel_stack 777\n"
+        "kernel 60\n"
+        "slab_reclaimable 15\n"
+        "sock 45"
     )
     assert common.read_non_reclaimable(str(tmp_path)) == 150
 
-    stat.write_text("anon_thp 777\nanon 42\n")
+    stat.write_text("kernel_stack 777\nkernel 42\nslab_reclaimable 100\n")
+    assert common.read_non_reclaimable(str(tmp_path)) == 0
+
+    stat.write_text("kernel_stack 777\nkernel 42\n")
     assert common.read_non_reclaimable(str(tmp_path)) == 42
 
-    for bad in ("anon not-a-number\n", "pagetables 12x\n", "anon\n", "anon \n", "anon"):
+    for bad in (
+        "active_anon not-a-number\n",
+        "sock 12x\n",
+        "slab_reclaimable bad\n",
+        "kernel\n",
+        "kernel \n",
+        "kernel",
+    ):
         stat.write_text(bad)
         with pytest.raises(ValueError):
             common.read_non_reclaimable(str(tmp_path))
@@ -91,7 +100,7 @@ def test_read_bytes_handles_short_reads_and_closes_fd_on_error(
 ) -> None:
     stat = tmp_path / "memory.stat"
     stat.write_text(
-        "anon 100\nfile 999\nkernel_stack 20\npagetables 5\nslab_unreclaimable 3\n"
+        "active_anon 100\nfile 999\nkernel 30\nslab_reclaimable 5\nsock 3\n"
     )
     real_read = os.read
     monkeypatch.setattr(os, "read", lambda fd, n: real_read(fd, min(n, 7)))

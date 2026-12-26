@@ -261,3 +261,23 @@ def test_budget_reads_plain_running_scope_once_per_sample(
     assert (b.unused_claims, b.max_claim) == (380 * M, 400 * M)
     assert seen.count(str(host.scope(1))) == 2
     assert seen.count(str(host.scope(2))) == 2
+
+
+def test_madv_free_is_not_double_credited_and_sock_prevents_false_refusal(
+    host: Host,
+) -> None:
+    host.run(1, 600)
+    host.scope(1).mkdir(exist_ok=True)
+    (host.scope(1) / "memory.stat").write_text(
+        f"anon {600 * M}\nactive_anon 0\ninactive_anon 0\ninactive_file {600 * M}\n"
+    )
+    host.submit(2, 600)
+    assert host.step() == []
+
+    (host.scope(1) / "memory.stat").write_text(
+        f"active_anon 0\nunevictable {100 * M}\nsock {200 * M}\n"
+    )
+    host.avail = 700 * M
+    host.mono += REFUSE_GRACE
+    host.admission.queue[0].mem = 800 * M
+    assert host.step() == [] and host.admission.queue[0].unfit_since is None

@@ -27,7 +27,7 @@ Tool choice: pure Python 3.11+ standard library (the same runtime `memgate` requ
 
 ## Coverage and sync commit
 
-`sync_commit`: `654283f02e8d946d7df51bb82474bb7bd877ce4f`
+`sync_commit`: `d0b27794c9f90d254d5eef474fba72e81d78ceb6`
 
 | Check | Covered files and symbols |
 |---|---|
@@ -40,7 +40,7 @@ Tool choice: pure Python 3.11+ standard library (the same runtime `memgate` requ
 Before trusting a pass, check whether covered files changed after `sync_commit`:
 
 ```bash
-git diff --stat 654283f02e8d946d7df51bb82474bb7bd877ce4f -- \
+git diff --stat d0b27794c9f90d254d5eef474fba72e81d78ceb6 -- \
   src/memgate/common.py src/memgate/_admission.py src/memgate/memgated.py \
   src/memgate/_cgroup.py src/memgate/_launch.py
 ```

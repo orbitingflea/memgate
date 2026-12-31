@@ -32,7 +32,7 @@ class Host:
         return self.total, self.avail
 
     def submit(self, n: int, mem: int) -> Job:
-        return self.admission.submit(f"j{n}", mem * M, unit(n))
+        return self.admission.submit(f"j{n}", mem * M, unit(n), n)
 
     def step(self) -> list[tuple[str, str]]:
         return [(job.name, ev["event"]) for job, ev in self.admission.step()]
@@ -73,12 +73,12 @@ def test_impossible_claim_is_refused_from_anywhere_in_the_queue(host: Host) -> N
 @pytest.mark.parametrize("mem", [True, None, 1.5, 16 * M - 1])
 def test_bad_size_is_rejected(host: Host, mem: Any) -> None:
     with pytest.raises(ValueError):
-        host.admission.submit("", mem, unit(1))
+        host.admission.submit("", mem, unit(1), 1)
 
 
 def test_bad_unit_is_rejected(host: Host) -> None:
     with pytest.raises(ValueError):
-        host.admission.submit("", 64 * M, "x.scope")
+        host.admission.submit("", 64 * M, "x.scope", 1)
 
 
 def test_unit_is_reusable_only_after_its_kill_window(host: Host) -> None:

@@ -60,7 +60,7 @@ def parse_reserve(spec: str, total: int) -> int:
     return reserve
 
 
-def _read_bytes(path: str) -> bytes:
+def read_bytes(path: str) -> bytes:
     fd = os.open(path, os.O_RDONLY)
     try:
         chunks: list[bytes] = []
@@ -71,7 +71,7 @@ def _read_bytes(path: str) -> bytes:
         os.close(fd)
 
 
-def _find_int(buf: bytes, needle: bytes) -> int | None:
+def find_int(buf: bytes, needle: bytes) -> int | None:
     pos = 0
     while (i := buf.find(needle, pos)) != -1:
         after = i + len(needle)
@@ -91,26 +91,26 @@ def read_kv(path: str) -> dict[str, int]:
 
 
 def read_non_reclaimable(cg_dir: str) -> int:
-    buf = b"\n" + _read_bytes(f"{cg_dir}/memory.stat") + b"\n"
+    buf = b"\n" + read_bytes(f"{cg_dir}/memory.stat") + b"\n"
     total = 0
     for needle in _NONRECLAIM_NEEDLES:
-        if (val := _find_int(buf, needle)) is not None:
+        if (val := find_int(buf, needle)) is not None:
             total += val
-    if (reclaim := _find_int(buf, _RECLAIM_NEEDLE)) is not None:
+    if (reclaim := find_int(buf, _RECLAIM_NEEDLE)) is not None:
         total -= reclaim
     return max(0, total)
 
 
 def mem_limits(cg: str = "/sys/fs/cgroup") -> tuple[int, int]:
-    buf = b"\n" + _read_bytes(MEMINFO) + b"\n"
-    total = _find_int(buf, b"\nMemTotal:")
-    avail = _find_int(buf, b"\nMemAvailable:")
+    buf = b"\n" + read_bytes(MEMINFO) + b"\n"
+    total = find_int(buf, b"\nMemTotal:")
+    avail = find_int(buf, b"\nMemAvailable:")
     if total is None or avail is None:
         raise ValueError(f"missing MemTotal or MemAvailable in {MEMINFO}")
     total *= 1024
     avail *= 1024
     try:
-        cap = int(_read_bytes(f"{cg}/memory.max"))
+        cap = int(read_bytes(f"{cg}/memory.max"))
     except (OSError, ValueError):
         return total, avail
     cap_total = min(total, cap)
@@ -121,10 +121,12 @@ def mem_limits(cg: str = "/sys/fs/cgroup") -> tuple[int, int]:
     return cap_total, min(avail, max(0, cap - used))
 
 
-def peer_uid(sock: socket.socket) -> int:
+def peer_cred(sock: socket.socket) -> tuple[int, int]:
+    """Return the process ID and user ID of the peer."""
     size = struct.calcsize("iII")
     cred = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, size)
-    return struct.unpack("iII", cred)[1]
+    pid, uid, _ = struct.unpack("iII", cred)
+    return pid, uid
 
 
 def socket_path(arg: str | None) -> str:
@@ -136,7 +138,19 @@ def socket_path(arg: str | None) -> str:
     return path
 
 
+def _has_ancestor(ancestor: int) -> bool:
+    pid = os.getpid()
+    with contextlib.suppress(OSError):
+        while pid := find_int(read_bytes(f"/proc/{pid}/status"), b"\nPPid:") or 0:
+            if pid == ancestor:
+                return True
+    return False
+
+
 def in_job() -> bool:
+    watchdog = os.environ.get("MEMRUN_WATCHDOG_PID", "")
+    if watchdog.isdecimal() and _has_ancestor(int(watchdog)):
+        return True
     unit = os.environ.get("MEMRUN_JOB", "")
     if not UNIT_RE.fullmatch(unit):
         return False

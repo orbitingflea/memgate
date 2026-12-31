@@ -144,7 +144,7 @@ def check_server_lifecycle() -> list[str]:
                     )
                     s = _FakeSock([json.dumps(req).encode() + b"\n"], s_res)
                     s_any: Any = s
-                    sel.register(s, selectors.EVENT_READ, memgated.Client(s_any))
+                    sel.register(s, selectors.EVENT_READ, memgated.Client(s_any, 1))
                     socks.append(s)
 
                 sel.ready = list(socks)

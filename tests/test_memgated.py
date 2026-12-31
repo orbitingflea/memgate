@@ -258,7 +258,7 @@ def test_accept_drain_skips_foreign_peer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     uids = iter([memgated.UID, memgated.UID + 1, memgated.UID])
-    monkeypatch.setattr(memgated, "peer_uid", lambda _sock: next(uids))
+    monkeypatch.setattr(memgated, "peer_cred", lambda _sock: (1, next(uids)))
     with open_server(tmp_path) as (server, path, conns):
         for _ in range(3):
             conns.append(Conn(path))

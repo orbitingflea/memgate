@@ -9,7 +9,8 @@ import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Protocol
 
 from memgate._cgroup import Scope, systemctl
 from memgate.common import SLICE, fail, warn
@@ -58,6 +59,12 @@ exec "$@"
 """
 
 
+class JobProcesses(Protocol):
+    def job_pids(self) -> set[int]: ...
+    def job_populated(self) -> bool: ...
+    def kill_job(self) -> None: ...
+
+
 def _write_stats(path: str, data: dict[str, object]) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(dir=parent, prefix=".memrun-stats-")
@@ -71,7 +78,7 @@ def _write_stats(path: str, data: dict[str, object]) -> None:
         raise
 
 
-def _terminate(proc: subprocess.Popen[bytes], scope: Scope) -> None:
+def _terminate(proc: subprocess.Popen[bytes], scope: JobProcesses) -> None:
     pids = scope.job_pids()
     if proc.poll() is None:
         pids.add(proc.pid)
@@ -93,7 +100,26 @@ def _terminate(proc: subprocess.Popen[bytes], scope: Scope) -> None:
         time.sleep(0.01)
 
 
-def _wait(proc: subprocess.Popen[bytes], scope: Scope) -> int:
+def start(
+    cmd: Sequence[str], env: Mapping[str, str], pass_fds: Sequence[int]
+) -> subprocess.Popen[bytes]:
+    """Start cmd with env added, and block SIGNALS here for wait() and finish()."""
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+    try:
+        return subprocess.Popen(
+            cmd,
+            env={**os.environ, **env},
+            pass_fds=pass_fds,
+            preexec_fn=lambda: signal.pthread_sigmask(  # noqa: PLW1509
+                signal.SIG_SETMASK, mask
+            ),
+        )
+    except OSError as e:
+        fail(125, f"cannot start {cmd[0]}: {e.strerror}")
+
+
+def wait(proc: subprocess.Popen[bytes], scope: JobProcesses) -> int:
     while (rc := proc.poll()) is None:
         info = signal.sigwaitinfo(SIGNALS)
         if info.si_signo == signal.SIGTERM:
@@ -103,6 +129,40 @@ def _wait(proc: subprocess.Popen[bytes], scope: Scope) -> int:
             with contextlib.suppress(PermissionError):
                 proc.send_signal(signal.SIGINT)
     return rc
+
+
+def drain(proc: subprocess.Popen[bytes], scope: JobProcesses) -> None:
+    """End what the command left behind."""
+    deadline = time.monotonic() + DRAIN_GRACE
+    while time.monotonic() < deadline and scope.job_populated():
+        time.sleep(0.01)
+    if scope.job_populated():
+        _terminate(proc, scope)
+
+
+def finish(
+    claim: int, unit: str, rc: int, oom: bool, peak: int | None, stats_file: str | None
+) -> int:
+    """Report how the job ended and return memrun's exit status."""
+    if oom:
+        warn(f"job hit MemoryMax={claim}; retry with a larger --mem")
+        rc = 99
+    elif signal.SIGTERM in signal.sigpending():
+        rc = -signal.SIGTERM
+    status = rc if rc >= 0 else 128 - rc
+    if stats_file:
+        stats: dict[str, object] = {
+            "unit": unit,
+            "claim_bytes": claim,
+            "peak_bytes": peak,
+            "oom_killed": oom,
+            "returncode": status,
+        }
+        try:
+            _write_stats(stats_file, stats)
+        except OSError as e:
+            warn(f"cannot write stats file {stats_file}: {e}")
+    return status
 
 
 def _retire(unit: str, *, exited: bool) -> bool:
@@ -148,49 +208,15 @@ def launch(
         *(str(claim), unit, str(os.getpid()), "split" if stats_file else ""),
         *argv,
     ]
-    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            env={**os.environ, "MEMRUN_JOB": unit},
-            pass_fds=pass_fds,
-            preexec_fn=lambda: signal.pthread_sigmask(  # noqa: PLW1509
-                signal.SIG_SETMASK, mask
-            ),
-        )
-    except OSError as e:
-        fail(125, f"cannot start systemd-run: {e.strerror}")
-    rc = _wait(proc, scope)
+    proc = start(cmd, {"MEMRUN_JOB": unit}, pass_fds)
+    rc = wait(proc, scope)
     started = scope.capped_at(claim)
     if started:
-        deadline = time.monotonic() + DRAIN_GRACE
-        while time.monotonic() < deadline and scope.job_populated():
-            time.sleep(0.01)
-        if scope.job_populated():
-            _terminate(proc, scope)
+        drain(proc, scope)
     peak = scope.memory_peak()
     oom = scope.oom_killed()
     scope.kill_keeper()
     oom = _retire(unit, exited=rc >= 0) or oom
-    if oom:
-        warn(f"job hit MemoryMax={claim}; retry with a larger --mem")
-        rc = 99
-    elif signal.SIGTERM in signal.sigpending():
-        rc = -signal.SIGTERM
-    elif stats_file and not started and rc >= 0:
-        rc = 125
-    status = rc if rc >= 0 else 128 - rc
-    if stats_file and started:
-        stats: dict[str, object] = {
-            "unit": unit,
-            "claim_bytes": claim,
-            "peak_bytes": peak,
-            "oom_killed": oom,
-            "returncode": status,
-        }
-        try:
-            _write_stats(stats_file, stats)
-        except OSError as e:
-            warn(f"cannot write stats file {stats_file}: {e}")
-    return status
+    if stats_file and not started:
+        rc, stats_file = min(rc, 0) or 125, None
+    return finish(claim, unit, rc, oom, peak, stats_file)

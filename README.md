@@ -1,6 +1,6 @@
 # memgate
 
-`memgate` is a FIFO memory admission daemon (`memgated`) and runner (`memrun`) for Linux 5.19+ cgroup v2 with `systemd --user` 254 or newer. It requires Python 3.11 or newer and has no third-party runtime dependencies.
+`memgate` is a FIFO memory admission daemon (`memgated`) and runner (`memrun`) for Linux 5.19+ cgroup v2 with `systemd --user` 254 or newer. [Watchdog mode](#watchdog-mode) runs without either, for example in a container. It requires Python 3.11 or newer and has no third-party runtime dependencies.
 
 > **Research prototype.** This project is an early research prototype. Its CLI flags, socket protocol, and exit codes may change without notice. We do not promise backward compatibility or active support.
 
@@ -16,6 +16,19 @@
 - **`--stats-file PATH`:** the command runs in a `job` child cgroup with `memory.max` set to the claim and `memory.oom.group` enabled. A small helper in a sibling `keep` cgroup keeps the scope alive until `memrun` has read the peak, so the scope uses `OOMPolicy=continue` and a `MemoryMax` of the claim plus 8 MiB. `memrun` then writes the unit, claim, peak memory, OOM result, and exit status to `PATH` as JSON. The file is not written if the limit could not be set up. If the limit was set but the command could not be executed, the file reports exit status 126 or 127.
 
 Inside a running job, a nested `memrun` runs its command directly under the outer limit: it makes no new claim and ignores `--stats-file`.
+
+## Watchdog mode
+
+`memgated --watchdog` needs neither `systemd` nor a writable cgroup v2 hierarchy, only a kernel that provides `/proc/PID/smaps_rollup`. Admission, `memrun` options, and exit codes stay the same, but `memrun` enforces the claim itself: every 0.25 seconds it adds up the memory of all processes the command started, and kills them all with exit 99 if they exceed the claim.
+
+This is weaker than a cgroup limit:
+
+- A job can overshoot its claim between two checks. Keep `--reserve` large enough to absorb that. Running claims and the reserve always fit in total memory at admission, so `--reserve 12G` on a 50 GiB machine also keeps all jobs together near 38 GiB.
+- Page cache, kernel memory, swapped memory, and shared memory that no process has mapped are not counted.
+- The peak memory in the stats file is an estimate from these checks.
+- If `memrun` itself is killed, `memgated` finds the job by the `MEMRUN_JOB` environment variable, so processes that cleared their environment can survive.
+
+The mode is never chosen automatically: without `--watchdog`, a machine without a working `systemd --user` refuses to run the command.
 
 ## Install and usage
 

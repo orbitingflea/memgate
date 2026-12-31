@@ -1,6 +1,6 @@
 """Exhaustive explicit-state BFS for memgate scope launch and teardown (_launch.py).
 
-Models GUARD, _wait, _terminate, drain/kill waits, _retire, and stats write across
+Models GUARD, wait, _terminate, drain/kill waits, _retire, and stats write across
 plain and --stats-file modes, checking invariants L1-L5.
 """
 

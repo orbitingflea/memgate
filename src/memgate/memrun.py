@@ -16,7 +16,7 @@ from memgate.common import (
     fail,
     in_job,
     parse_claim,
-    peer_uid,
+    peer_cred,
     socket_path,
     warn,
 )
@@ -29,7 +29,7 @@ def connect(path: str) -> Generator[socket.socket]:
             sock.connect(path)
         except OSError as e:
             fail(97, f"daemon unreachable at {path}: {e.strerror}")
-        if peer_uid(sock) != UID:
+        if peer_cred(sock)[1] != UID:
             fail(97, f"daemon at {path} runs as another user")
         yield sock
 
@@ -84,6 +84,8 @@ def run(
                     fail(97, "daemon stopped")
         except (OSError, ValueError):
             fail(97, "daemon stopped")
+        if event.get("watchdog"):
+            from memgate._watchdog import launch
         return launch(claim, unit, argv, stats_file=stats_file, pass_fds=pass_fds)
 
 

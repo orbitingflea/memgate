@@ -15,7 +15,8 @@ from typing import Any
 import pytest
 from helpers import SRC, running
 
-HOG = "b = bytearray(200 << 20)\nfor i in range(0, len(b), 4096): b[i] = 1\n"
+HOG = "import time\nb = bytearray(200 << 20)\n"
+HOG += "for i in range(0, len(b), 4096): b[i] = 1\ntime.sleep(60)\n"
 Memrun = Callable[..., "subprocess.Popen[str]"]
 
 
@@ -27,22 +28,31 @@ def _works(*probe: str) -> bool:
     return proc.returncode == 0
 
 
-pytestmark = pytest.mark.skipif(
-    "CI" not in os.environ
-    and not _works("systemd-run", "--user", "--scope", "--quiet", "true"),
-    reason="needs a systemd user manager",
-)
+systemd_only = pytest.mark.parametrize("enforcer", ["systemd"], indirect=True)
 
 
 def _env() -> dict[str, str]:
     return {**os.environ, "PYTHONPATH": SRC}
 
 
+@pytest.fixture(scope="module", params=["systemd", "watchdog"])
+def enforcer(request: pytest.FixtureRequest) -> str:
+    if (
+        request.param == "systemd"
+        and "CI" not in os.environ
+        and not _works("systemd-run", "--user", "--scope", "--quiet", "true")
+    ):
+        pytest.skip("needs a systemd user manager")
+    return request.param
+
+
 @pytest.fixture(scope="module")
-def sock(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+def sock(enforcer: str, tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     path = str(tmp_path_factory.mktemp("e2e") / "s")
+    opts = ["--watchdog"] if enforcer == "watchdog" else []
+    cmd = [sys.executable, "-m", "memgate.memgated", "--reserve", "0%", *opts]
     with running(
-        [sys.executable, "-m", "memgate.memgated", "--reserve", "0%", "--socket", path],
+        [*cmd, "--socket", path],
         env=_env(),
         stdout=subprocess.PIPE,
     ) as daemon:
@@ -118,7 +128,7 @@ def test_exit_status(
 
 
 @pytest.mark.parametrize("mode", ["plain", "stats"])
-def test_oom(memrun: Memrun, stats: Path | None) -> None:
+def test_oom(memrun: Memrun, stats: Path | None, enforcer: str) -> None:
     script = 'sleep 60 & "$@"; sleep 60'
     proc = memrun("sh", "-c", script, "sh", sys.executable, "-c", HOG)
     _, err = proc.communicate(timeout=20)
@@ -126,11 +136,14 @@ def test_oom(memrun: Memrun, stats: Path | None) -> None:
     if stats:
         data = json.loads(stats.read_text())
         assert data["oom_killed"] is True and data["returncode"] == 99
-        assert 60 << 20 < data["peak_bytes"] <= 64 << 20
+        limit = 64 if enforcer == "systemd" else 256
+        assert 60 << 20 < data["peak_bytes"] <= limit << 20
 
 
 @pytest.mark.parametrize("mode", ["plain", "stats"])
-def test_background_oom_after_main_exit(memrun: Memrun, stats: Path | None) -> None:
+def test_background_oom_after_main_exit(
+    memrun: Memrun, stats: Path | None, enforcer: str
+) -> None:
     script = '(trap "" TERM; sleep 0.02; exec "$@") & exit 0'
     proc = memrun("sh", "-c", script, "sh", sys.executable, "-c", HOG)
     _, err = proc.communicate(timeout=20)
@@ -138,9 +151,11 @@ def test_background_oom_after_main_exit(memrun: Memrun, stats: Path | None) -> N
     if stats:
         data = json.loads(stats.read_text())
         assert data["oom_killed"] is True and data["returncode"] == 99
-        assert 60 << 20 < data["peak_bytes"] <= 64 << 20
+        limit = 64 if enforcer == "systemd" else 256
+        assert 60 << 20 < data["peak_bytes"] <= limit << 20
 
 
+@systemd_only
 @pytest.mark.parametrize("mode", ["plain", "stats"])
 @pytest.mark.parametrize(
     ("script", "code"),
@@ -208,6 +223,24 @@ def test_sigterm_with_another_users_process(
     _, err = proc.communicate(timeout=20)
     assert proc.returncode == 143, err
     assert json.loads(stats.read_text())["returncode"] == 143
+
+
+@pytest.mark.parametrize("mode", ["plain"])
+def test_job_dies_with_a_killed_memrun(memrun: Memrun) -> None:
+    proc = memrun("sh", "-c", "setsid sleep 60 & echo up; exec sleep 60")
+    assert proc.stdout is not None and proc.stdout.readline() == "up\n"
+    proc.kill()
+    # The output pipe closes once every process of the job is gone.
+    proc.communicate(timeout=20)
+
+
+@pytest.mark.parametrize("mode", ["plain"])
+def test_oom_counts_the_whole_job(memrun: Memrun) -> None:
+    code = "import time; b = b'x' * (40 << 20); time.sleep(60)"
+    script = 'setsid "$@" & "$@"'
+    proc = memrun("sh", "-c", script, "sh", sys.executable, "-c", code)
+    proc.communicate(timeout=20)
+    assert proc.returncode == 99
 
 
 @pytest.mark.parametrize("mode", ["plain", "stats"])
@@ -286,6 +319,7 @@ def test_leftover_processes_are_killed(memrun: Memrun, tmp_path: Path) -> None:
     assert proc.communicate(timeout=10)[0] == "" and proc.returncode == 3
 
 
+@systemd_only
 @pytest.mark.parametrize(("sig", "code"), [("TERM", 143), ("INT", 4)])
 def test_signal_during_teardown(
     memrun: Memrun, stats: Path | None, tmp_path: Path, sig: str, code: int
@@ -297,6 +331,7 @@ def test_signal_during_teardown(
     assert json.loads(stats.read_text())["returncode"] == code
 
 
+@systemd_only
 @pytest.mark.parametrize(
     ("mode", "shim"),
     [
@@ -352,11 +387,11 @@ def test_environment_and_nesting(
     assert "LC_CTYPE" not in out and "MEMRUN_JOB=memrun-" in out
     assert {f"{name}=mine" for name in names} <= set(out.splitlines())
     script = tmp_path / "no-shebang"
-    script.write_text("cat /proc/self/cgroup\n")
+    script.write_text('echo "$MEMRUN_JOB"\n')
     script.chmod(0o755)
     nested = [sys.executable, "-m", "memgate.memrun", "--mem", "4T", "--"]
     inner, err = memrun(*nested, script).communicate(timeout=20)
-    assert inner.count("/memrun-") == 1, err
+    assert inner.startswith("memrun-"), err
     if stats:
         inner_stats = tmp_path / "inner.json"
         nested = [*nested[:-1], "--stats-file", str(inner_stats), "--"]

@@ -121,10 +121,12 @@ def mem_limits(cg: str = "/sys/fs/cgroup") -> tuple[int, int]:
     return cap_total, min(avail, max(0, cap - used))
 
 
-def peer_uid(sock: socket.socket) -> int:
+def peer_cred(sock: socket.socket) -> tuple[int, int]:
+    """Return the process ID and user ID of the peer."""
     size = struct.calcsize("iII")
     cred = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, size)
-    return struct.unpack("iII", cred)[1]
+    pid, uid, _ = struct.unpack("iII", cred)
+    return pid, uid
 
 
 def socket_path(arg: str | None) -> str:

@@ -78,7 +78,8 @@ class Tree:
         self._stopped.set()
         self._thread.join()
         self._live()
-        # Covers a peak between two polls, for the largest process of the job.
+        # Covers a peak between two polls, for the largest process of the job. It
+        # includes file pages, which do not count toward the claim, so cap it there.
         largest = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024
         self.peak = max(self.peak, min(self.claim, largest))
 

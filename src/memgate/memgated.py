@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from memgate._admission import Admission, Job
-from memgate.common import UID, fail, mem_limits, parse_reserve, peer_uid, socket_path
+from memgate.common import UID, fail, mem_limits, parse_reserve, peer_cred, socket_path
 
 MAX_REQUEST = 4096
 BACKLOG = 64
@@ -32,6 +32,7 @@ BACKLOG = 64
 @dataclasses.dataclass(eq=False, slots=True)
 class Client:
     sock: socket.socket
+    pid: int
     buf: bytes = b""
     status: bytes = b""
     job: Job | None = None
@@ -76,8 +77,9 @@ class Server:
             except OSError:
                 return
             try:
-                if peer_uid(sock) == UID:
-                    self.sel.register(sock, selectors.EVENT_READ, Client(sock))
+                pid, uid = peer_cred(sock)
+                if uid == UID:
+                    self.sel.register(sock, selectors.EVENT_READ, Client(sock, pid))
                 else:
                     sock.close()
             except OSError:
@@ -102,7 +104,7 @@ class Server:
                 msg = json.loads(line)
                 if msg.get("op") == "claim":
                     name, unit = str(msg.get("name") or ""), str(msg.get("unit"))
-                    job = self.admission.submit(name, msg.get("mem"), unit)
+                    job = self.admission.submit(name, msg.get("mem"), unit, client.pid)
                     client.job, self.claimants[job] = job, client
                     return job
                 if msg.get("op") == "status":
@@ -175,6 +177,8 @@ def main(argv: Sequence[str]) -> int:
         parse_reserve(a.reserve, mem_limits()[0])
     except ValueError as e:
         fail(2, e)
+    if a.watchdog and not os.path.exists("/proc/self/smaps_rollup"):
+        fail(1, "--watchdog needs /proc/PID/smaps_rollup")
     _, max_files = resource.getrlimit(resource.RLIMIT_NOFILE)
     with contextlib.suppress(ValueError, OSError):
         resource.setrlimit(resource.RLIMIT_NOFILE, (max_files, max_files))

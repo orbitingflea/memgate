@@ -15,7 +15,7 @@ class Process(NamedTuple):
     parent: int
     zombie: bool
     rss: int
-    """Anonymous, shared, and swapped bytes; pages shared by processes count in each."""
+    """Anonymous and shared bytes; pages shared by processes count in each."""
 
 
 def processes() -> dict[int, Process]:
@@ -24,7 +24,7 @@ def processes() -> dict[int, Process]:
         if name.isdigit():
             with contextlib.suppress(OSError):
                 buf = read_bytes(f"/proc/{name}/status")
-                fields = (b"\nRssAnon:", b"\nRssShmem:", b"\nVmSwap:")
+                fields = (b"\nRssAnon:", b"\nRssShmem:")
                 rss = sum(find_int(buf, field) or 0 for field in fields) * 1024
                 parent = find_int(buf, b"\nPPid:") or 0
                 procs[int(name)] = Process(parent, b"\nState:\tZ" in buf, rss)
@@ -56,7 +56,7 @@ def non_reclaimable(pids: Collection[int], procs: Mapping[int, Process]) -> int:
         except PermissionError:
             total += procs[pid].rss
             continue
-        fields = (b"\nPss_Anon:", b"\nPss_Shmem:", b"\nSwapPss:")
+        fields = (b"\nPss_Anon:", b"\nPss_Shmem:")
         used = sum(find_int(buf, field) or 0 for field in fields)
         total += max(0, used - (find_int(buf, b"\nLazyFree:") or 0)) * 1024
     return total
@@ -69,16 +69,17 @@ def kill(pids: Iterable[int]) -> None:
 
 
 class TaggedJob(NamedTuple):
-    """A job as another process sees it: whatever has MEMRUN_JOB=unit, and below.
+    """A job as the daemon sees it: processes with MEMRUN_JOB=unit and all below them.
 
-    A process that cleared its environment is missed once its tagged ancestors exit.
+    While its memrun runs, everything below that process belongs to the job too.
     """
 
     unit: str
+    memrun: int
 
     @classmethod
-    def parse(cls, unit: str) -> TaggedJob | None:
-        return cls(unit) if UNIT_RE.fullmatch(unit) else None
+    def parse(cls, unit: str, memrun: int) -> TaggedJob | None:
+        return cls(unit, memrun) if UNIT_RE.fullmatch(unit) else None
 
     def _tagged(self) -> set[int]:
         tag = b"\0MEMRUN_JOB=" + self.unit.encode() + b"\0"
@@ -90,16 +91,16 @@ class TaggedJob(NamedTuple):
                         tagged.add(int(name))
         return tagged
 
+    def _measure(self, *roots: int) -> int:
+        tagged, procs = self._tagged(), processes()
+        job = tagged | descendants({*roots, *tagged}, procs)
+        return non_reclaimable(job & procs.keys(), procs)
+
     def non_reclaimable(self) -> int:
-        if not (tagged := self._tagged()):
-            return 0
-        procs = processes()
-        return non_reclaimable(
-            (tagged | descendants(tagged, procs)) & set(procs), procs
-        )
+        return self._measure()
 
     def sample_non_reclaimable(self) -> tuple[int, int]:
-        used = self.non_reclaimable()
+        used = self._measure(self.memrun)
         return used, used
 
     def kill(self) -> None:

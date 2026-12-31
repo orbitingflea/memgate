@@ -236,7 +236,7 @@ def test_job_dies_with_a_killed_memrun(memrun: Memrun) -> None:
 
 @pytest.mark.parametrize("mode", ["plain"])
 def test_oom_counts_the_whole_job(memrun: Memrun) -> None:
-    code = "import time; b = bytearray(b'x' * (40 << 20)); time.sleep(60)"
+    code = "import time; b = b'x' * (40 << 20); time.sleep(60)"
     script = 'setsid "$@" & "$@"'
     proc = memrun("sh", "-c", script, "sh", sys.executable, "-c", code)
     proc.communicate(timeout=20)

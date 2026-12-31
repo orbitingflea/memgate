@@ -16,7 +16,7 @@ from memgate.common import (
     fail,
     in_job,
     parse_claim,
-    peer_uid,
+    peer_cred,
     socket_path,
     warn,
 )
@@ -29,7 +29,7 @@ def connect(path: str) -> Generator[socket.socket]:
             sock.connect(path)
         except OSError as e:
             fail(97, f"daemon unreachable at {path}: {e.strerror}")
-        if peer_uid(sock) != UID:
+        if peer_cred(sock)[1] != UID:
             fail(97, f"daemon at {path} runs as another user")
         yield sock
 

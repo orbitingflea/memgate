@@ -15,7 +15,7 @@ from memgate._proctree import Process, TaggedJob
 
 SHARE = (
     "import os, time\n"
-    "b = bytearray(b'x' * (40 << 20))\n"
+    "b = b'x' * (40 << 20)\n"
     "for _ in range(3):\n"
     "    if not os.fork(): break\n"
     "print(flush=True)\n"
@@ -33,7 +33,7 @@ def _wait_until(done: Callable[[], bool]) -> None:
 @pytest.fixture
 def job() -> Iterator[tuple[TaggedJob, subprocess.Popen[str]]]:
     """A tagged job of four processes that share 40M."""
-    job = TaggedJob(unit(os.getpid()))
+    job = TaggedJob(unit(1), os.getpid())
     env = {**os.environ, "MEMRUN_JOB": job.unit}
     cmd = [sys.executable, "-c", SHARE]
     with running(cmd, env=env, text=True, stdout=subprocess.PIPE) as proc:
@@ -62,11 +62,24 @@ def test_shared_pages_count_once(job: tuple[TaggedJob, subprocess.Popen[str]]) -
     assert used == scope_used and 40 * M < used < 100 * M
 
 
+def test_job_with_a_cleared_environment_is_measured() -> None:
+    cmd = [sys.executable, "-c", SHARE]
+    with running(cmd, env={}, text=True, stdout=subprocess.PIPE) as proc:
+        assert proc.stdout is not None
+        for _ in range(4):
+            proc.stdout.readline()
+        job = TaggedJob(unit(1), os.getpid())
+        assert job.sample_non_reclaimable()[0] > 40 * M
+        assert job.non_reclaimable() == 0
+        children = _proctree.descendants([proc.pid], _proctree.processes())
+        _proctree.kill({proc.pid, *children})
+
+
 def test_tagged_job_kill_reaches_every_process(
     job: tuple[TaggedJob, subprocess.Popen[str]],
 ) -> None:
     pids = {job[1].pid} | _proctree.descendants([job[1].pid], _proctree.processes())
-    TaggedJob(unit(1)).kill()
+    TaggedJob(unit(2), os.getpid()).kill()
     assert job[1].poll() is None
     job[0].kill()
     job[1].wait(timeout=5)
@@ -94,8 +107,8 @@ def test_watchdog_admission_counts_tagged_processes(
     limits = (1000 * M, 1000 * M)
     admission = Admission("0%", limits=lambda: limits, watchdog=True)
     with pytest.raises(ValueError, match="unit"):
-        admission.submit("bad", 100 * M, "../x")
-    claim = admission.submit("job", 300 * M, job[0].unit)
+        admission.submit("bad", 100 * M, "../x", os.getpid())
+    claim = admission.submit("job", 300 * M, *job[0])
     assert admission.step() == [(claim, {"event": "admitted", "watchdog": True})]
     assert 200 * M < admission.budget().unused_claims < 260 * M
     admission.release(claim)

@@ -155,12 +155,12 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
                 adm, _ = build(st)
                 if jid in active:
                     try:
-                        adm.submit(f"j{jid}", claims[jid], unit(jid))
+                        adm.submit(f"j{jid}", claims[jid], unit(jid), jid)
                         return [f"[{label}] A1 DUPLICATE_UNIT j{jid}:\n{trace(st)}"]
                     except ValueError:
                         pass
                 else:
-                    adm.submit(f"j{jid}", claims[jid], unit(jid))
+                    adm.submit(f"j{jid}", claims[jid], unit(jid), jid)
                     nxt = extract(adm, run_d, die_d, 100.0, st.ext)
                     transitions.append((f"submit(j{jid})", nxt))
 

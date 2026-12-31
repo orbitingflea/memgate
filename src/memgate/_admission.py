@@ -51,17 +51,17 @@ class Admission:
         self.running: list[Job] = []
         self.dying: dict[Scope | TaggedJob, float] = {}
 
-    def submit(self, name: str, mem: Any, unit: str) -> Job:
-        """Append a claim to the queue; step() decides it."""
+    def submit(self, name: str, mem: Any, unit: str, client: int) -> Job:
+        """Append a claim of process client to the queue; step() decides it."""
         if type(mem) is not int or mem < MIN_CLAIM:
             raise ValueError(f"bad claim {mem!r}")
         scope = (
-            TaggedJob.parse(unit)
+            TaggedJob.parse(unit, client)
             if self.watchdog
             else Scope.parse(unit, self.slice_dir)
         )
-        active = {job.scope for job in self.queue + self.running} | set(self.dying)
-        if scope is None or scope in active:
+        active = [job.scope for job in self.queue + self.running] + list(self.dying)
+        if scope is None or unit in {other.unit for other in active}:
             raise ValueError(f"bad or active unit {unit!r}")
         job = Job(name, mem, scope, self.mono_clock())
         self.queue.append(job)

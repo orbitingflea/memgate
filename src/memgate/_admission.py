@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import Any, NamedTuple
 
 from memgate._cgroup import Scope
+from memgate._proctree import TaggedJob
 from memgate.common import MIN_CLAIM, SLICE, mem_limits, parse_reserve
 
 KILL_WINDOW = 2.0
@@ -26,7 +27,7 @@ class Budget(NamedTuple):
 class Job:
     name: str
     mem: int
-    scope: Scope
+    scope: Scope | TaggedJob
     queued: float
     started: float | None = None
     unfit_since: float | None = None
@@ -40,18 +41,25 @@ class Admission:
         limits: Callable[[], tuple[int, int]] = mem_limits,
         clock: Callable[[], float] = time.time,
         mono_clock: Callable[[], float] = time.monotonic,
+        *,
+        watchdog: bool = False,
     ) -> None:
         self.reserve, self.slice_dir, self.limits = reserve, slice_dir, limits
         self.clock, self.mono_clock = clock, mono_clock
+        self.watchdog = watchdog
         self.queue: list[Job] = []
         self.running: list[Job] = []
-        self.dying: dict[Scope, float] = {}
+        self.dying: dict[Scope | TaggedJob, float] = {}
 
     def submit(self, name: str, mem: Any, unit: str) -> Job:
         """Append a claim to the queue; step() decides it."""
         if type(mem) is not int or mem < MIN_CLAIM:
             raise ValueError(f"bad claim {mem!r}")
-        scope = Scope.parse(unit, self.slice_dir)
+        scope = (
+            TaggedJob.parse(unit)
+            if self.watchdog
+            else Scope.parse(unit, self.slice_dir)
+        )
         active = {job.scope for job in self.queue + self.running} | set(self.dying)
         if scope is None or scope in active:
             raise ValueError(f"bad or active unit {unit!r}")
@@ -75,6 +83,9 @@ class Admission:
             if now >= deadline:
                 del self.dying[scope]
         decided: list[tuple[Job, dict[str, Any]]] = []
+        admission: dict[str, Any] = {"event": "admitted"}
+        if self.watchdog:
+            admission["watchdog"] = True
         if not self.queue:
             return decided
         b = self.budget()
@@ -103,7 +114,7 @@ class Admission:
                 head.started = now
                 self.running.append(head)
                 unused_claims += head.mem
-                decided.append((head, {"event": "admitted"}))
+                decided.append((head, admission))
             consumed += 1
         del self.queue[:consumed]
         return decided

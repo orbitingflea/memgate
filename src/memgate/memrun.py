@@ -84,6 +84,8 @@ def run(
                     fail(97, "daemon stopped")
         except (OSError, ValueError):
             fail(97, "daemon stopped")
+        if event.get("watchdog"):
+            from memgate._watchdog import launch
         return launch(claim, unit, argv, stats_file=stats_file, pass_fds=pass_fds)
 
 

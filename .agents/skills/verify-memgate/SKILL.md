@@ -34,8 +34,8 @@ Tool choice: pure Python 3.11+ standard library (the same runtime `memgate` requ
 | `verify_accounting.py` | `src/memgate/common.py`: `read_non_reclaimable`, `NONRECLAIM`; `src/memgate/_cgroup.py`: `Scope.non_reclaimable`, `Scope.sample_non_reclaimable`; `src/memgate/_admission.py`: `Admission.budget`, `Admission.step` |
 | `verify_admission.py` | `src/memgate/_admission.py`: `Admission.submit`, `Admission.release`, `Admission.step`, `KILL_WINDOW`, `REFUSE_GRACE` |
 | `verify_server.py` | `src/memgate/memgated.py`: `Server.serve_once`, `Server._read`, `Server._send`, `Server._drop` |
-| `verify_launch_model.py` | `src/memgate/_launch.py`: `GUARD`, `_terminate`, `_wait`, `_retire`, `launch`, `DRAIN_GRACE`, `TERM_GRACE`, `KILL_WAIT`; `src/memgate/_cgroup.py`: `Scope`, `systemctl` |
-| `verify_launch_code.py` | Direct code-coupled checks on `src/memgate/_launch.py` (`GUARD`, `_terminate`, `_wait`, `_retire`, `launch`) and `src/memgate/_cgroup.py` (`systemctl`, `SYSTEMCTL_TIMEOUT`) |
+| `verify_launch_model.py` | `src/memgate/_launch.py`: `GUARD`, `start`, `_terminate`, `wait`, `drain`, `finish`, `_retire`, `launch`, `DRAIN_GRACE`, `TERM_GRACE`, `KILL_WAIT`; `src/memgate/_cgroup.py`: `Scope`, `systemctl` |
+| `verify_launch_code.py` | Direct code-coupled checks on `src/memgate/_launch.py` (`GUARD`, `start`, `_terminate`, `wait`, `drain`, `finish`, `_retire`, `launch`) and `src/memgate/_cgroup.py` (`systemctl`, `SYSTEMCTL_TIMEOUT`) |
 
 Before trusting a pass, check whether covered files changed after `sync_commit`:
 
@@ -96,6 +96,7 @@ git diff --stat 7f562b8f50bd8eaab86a8d5a10c8f638b1bfb359 -- \
 
 - Real Linux kernel cgroup v2 rstat batching, real `MemAvailable` watermarks, and real systemd D-Bus timing (covered by `tests/test_e2e.py`).
 - `src/memgate/memrun.py` CLI parsing, nested `MEMRUN_JOB` inheritance, and `memgated.listen()` socket lock files.
+- Watchdog mode: `src/memgate/_watchdog.py` and `src/memgate/_proctree.py` (covered by `tests/test_e2e.py` and `tests/test_proctree.py`).
 
 ## Interpreting failures
 

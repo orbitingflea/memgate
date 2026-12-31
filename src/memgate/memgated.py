@@ -164,6 +164,11 @@ def main(argv: Sequence[str]) -> int:
     reserve_help = "Memory reserve as percentage or size (default 15%%)"
     parser.add_argument("--reserve", default="15%", help=reserve_help)
     parser.add_argument("--socket")
+    parser.add_argument(
+        "--watchdog",
+        action="store_true",
+        help="Enforce claims by polling processes instead of systemd and cgroup v2",
+    )
     a = parser.parse_args(argv)
     path = socket_path(a.socket)
     try:
@@ -177,7 +182,7 @@ def main(argv: Sequence[str]) -> int:
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     with contextlib.suppress(KeyboardInterrupt), listen(path) as lsock:
         print(f"memgated listening on {path}", flush=True)
-        Server(lsock, Admission(a.reserve)).serve_forever()
+        Server(lsock, Admission(a.reserve, watchdog=a.watchdog)).serve_forever()
     return 0
 
 

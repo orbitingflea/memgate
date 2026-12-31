@@ -33,7 +33,7 @@ def _wait_until(done: Callable[[], bool]) -> None:
 @pytest.fixture
 def job() -> Iterator[tuple[TaggedJob, subprocess.Popen[str]]]:
     """A tagged job of four processes that share 40M."""
-    job = TaggedJob(unit(1), os.getpid())
+    job = TaggedJob(unit(os.getpid()), os.getpid())
     env = {**os.environ, "MEMRUN_JOB": job.unit}
     cmd = [sys.executable, "-c", SHARE]
     with running(cmd, env=env, text=True, stdout=subprocess.PIPE) as proc:
@@ -68,7 +68,7 @@ def test_job_with_a_cleared_environment_is_measured() -> None:
         assert proc.stdout is not None
         for _ in range(4):
             proc.stdout.readline()
-        job = TaggedJob(unit(1), os.getpid())
+        job = TaggedJob(unit(os.getpid()), os.getpid())
         assert job.sample_non_reclaimable()[0] > 40 * M
         assert job.non_reclaimable() == 0
         children = _proctree.descendants([proc.pid], _proctree.processes())

@@ -271,7 +271,7 @@ def _check_retire_and_signals() -> list[str]:
             )
             return [msg]
 
-    # _wait handles SIGTERM by calling _terminate and returning -SIGTERM (L5)
+    # wait handles SIGTERM by calling _terminate and returning -SIGTERM (L5)
     term_called = [False]
 
     class _RunningProc:
@@ -291,9 +291,9 @@ def _check_retire_and_signals() -> list[str]:
             side_effect=lambda _p, _s: term_called.__setitem__(0, True),
         ),
     ):
-        w_rc = _launch._wait(p_any, s_any)
+        w_rc = _launch.wait(p_any, s_any)
     if w_rc != -signal.SIGTERM or not term_called[0]:
-        return [f"L5 REAL_CODE: _wait SIGTERM gave rc={w_rc}, term={term_called[0]}"]
+        return [f"L5 REAL_CODE: wait SIGTERM gave rc={w_rc}, term={term_called[0]}"]
 
     # systemctl passes SYSTEMCTL_TIMEOUT and returns None on TimeoutExpired (L3)
     seen_timeout: list[Any] = []

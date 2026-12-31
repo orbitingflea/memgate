@@ -110,7 +110,7 @@ def test_launch_drains_leftover_before_reading_peak_and_oom(
 
     monkeypatch.setattr(_launch, "Scope", _Scope)
     monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: _FakeProc(99, 0))
-    monkeypatch.setattr(_launch, "_wait", lambda _p, _s: 0)
+    monkeypatch.setattr(_launch, "wait", lambda _p, _s: 0)
     monkeypatch.setattr(_launch, "_terminate", fake_terminate)
     monkeypatch.setattr(_launch, "_retire", lambda _u, *, exited: False)
     monkeypatch.setattr(_launch, "DRAIN_GRACE", 0.0)
@@ -153,7 +153,7 @@ def test_launch_stats_preserves_signal_exit_when_not_started(
 
     monkeypatch.setattr(_launch, "Scope", _Scope)
     monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: _FakeProc(99, wait_rc))
-    monkeypatch.setattr(_launch, "_wait", lambda _p, _s: wait_rc)
+    monkeypatch.setattr(_launch, "wait", lambda _p, _s: wait_rc)
     monkeypatch.setattr(_launch, "_retire", lambda _u, *, exited: False)
     monkeypatch.setattr(signal, "signal", lambda *_a: None)
     monkeypatch.setattr(signal, "pthread_sigmask", lambda *_a: set())

@@ -7,7 +7,7 @@ from std.List use append-nil, append_assoc
 pub mod Admission
 pub mod Proctree
 pub from Admission use
-    admission-step_queue-returns-clause-fifo_suffix,
+    admission-step_queue-returns-clause-exact_fifo_decisions,
     admission-step_queue-tail-init,
     admission-step_queue-tail-preserved
 pub from Proctree use
@@ -15,10 +15,12 @@ pub from Proctree use
     proctree-descendants-scan-preserved
 from Admission use
     all_within_limit-snoc,
+    decision_jobs-snoc,
     decisions_sound-snoc,
-    job_ids-drop,
-    job_ids-snoc,
-    sum_admitted-snoc
+    queue_jobs-drop,
+    queue_jobs-snoc,
+    sum_admitted-snoc,
+    take_keys-snoc
 
 pub ruleset default_tactic = (
     auto,
@@ -27,6 +29,8 @@ pub ruleset default_tactic = (
     sum_admitted-snoc,
     all_within_limit-snoc,
     decisions_sound-snoc,
-    job_ids-snoc,
-    job_ids-drop
+    decision_jobs-snoc,
+    queue_jobs-snoc,
+    queue_jobs-drop,
+    take_keys-snoc
 )

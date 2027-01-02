@@ -79,19 +79,32 @@ fn split_colon(s: &str) -> Vec<&str> {
     s.split(':').collect()
 }
 
+fn parse_pid(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        panic!("empty pid");
+    }
+    if bytes[0] == b'-' {
+        let _ = parse_u64(&s[1..]);
+        0
+    } else {
+        parse_u64(s)
+    }
+}
+
 fn handle_desc(sections: &[&str]) -> String {
     let root_words = split_words(sections[0]);
     let mut roots: Vec<u64> = Vec::new();
     for w in &root_words[1..] {
-        roots.push(parse_u64(w));
+        roots.push(parse_pid(w));
     }
     let mut procs: Vec<ProcEntry> = Vec::new();
     if sections.len() > 1 {
         for tok in split_words(sections[1]) {
             let parts = split_colon(tok);
             procs.push(ProcEntry {
-                pid: parse_u64(parts[0]),
-                ppid: parse_u64(parts[1]),
+                pid: parse_pid(parts[0]),
+                ppid: parse_pid(parts[1]),
                 live: parse_bool01(parts[2]),
                 rss: parse_u64(parts[3]),
             });
@@ -336,7 +349,8 @@ mod tests {
     #[test]
     fn engine_dispatches_all_verified_protocols() {
         assert_eq!(dispatch_line("DESC 5 | 5:6:1:100 6:5:1:200 7:6:1:300"), "6 7");
-        assert_eq!(dispatch_line("DESC 0 | 1:0:1:100 2:1:1:200"), "EMPTY");
+        assert_eq!(dispatch_line("DESC 0 -1 | 1:0:1:100 -2:1:1:100 2:1:1:200"), "EMPTY");
+        assert_eq!(dispatch_line("DESC -1 5 | -2:5:1:100 0:5:1:100 6:5:1:200"), "6");
         assert_eq!(dispatch_line("PSS 4096 - 20 0"), "4096");
         assert_eq!(dispatch_line("PSS 4096 10 20 5"), "25600");
         assert_eq!(dispatch_line("LIVE 1 3 1"), "1");

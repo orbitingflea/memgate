@@ -132,7 +132,10 @@ pub fn compute_budget(
 /// - Batch reserve safety: `sum_admitted(decisions) <= budget.admissible`.
 /// - No false refusal: every `RefusedImpossible` exceeded `mem_total - reserve` and
 ///   every `RefusedUnfit` exceeded `budget.max_claim`.
-/// - Strict FIFO: `remaining` job IDs are an exact suffix of fit-possible queue IDs.
+/// - Exact FIFO & immediate refusal partition: `decisions` contains every impossible
+///   job (`mem > mem_total - reserve`) as `RefusedImpossible` in exact input order,
+///   followed by the first `k` fit-possible jobs in exact FIFO order as `Admitted` or
+///   `RefusedUnfit`, and `remaining` is the exact `drop k` suffix of fit-possible jobs.
 /// - Head hygiene: if `remaining` is non-empty and its head fits `max_claim`, its
 ///   `unfit_since_ms` is cleared to `None`.
 #[total]
@@ -155,8 +158,14 @@ pub fn step_queue(
     ensures head_hygiene {
         ad.head_fit_cleared budget.now.max_claim result.remaining ≡ true
     }
-    ensures fifo_suffix {
-        (k : ℕ) × (ad.job_ids result.remaining ≡ drop k (ad.possible_ids (budget.now.mem_total - budget.now.reserve) queue.now))
+    ensures exact_fifo_decisions {
+        (k : ℕ) × (
+            ad.decision_jobs result.decisions
+                ≡ ad.impossible_jobs (budget.now.mem_total - budget.now.reserve) queue.now
+                    ++ ad.take_keys k (ad.possible_jobs (budget.now.mem_total - budget.now.reserve) queue.now)
+            × ad.queue_jobs result.remaining
+                ≡ drop k (ad.possible_jobs (budget.now.mem_total - budget.now.reserve) queue.now)
+        )
     }
 {
     let limit = sat_sub(budget.mem_total, budget.reserve);

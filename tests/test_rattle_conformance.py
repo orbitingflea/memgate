@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import random
+import resource
 import signal
 import subprocess
-import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -69,6 +70,16 @@ def test_proctree_descendants_matches_rattle_on_random_and_cyclic_graphs() -> No
                 3: Process(2, False, 30),
             },
         ),
+        (
+            [-1, 0, 5],
+            {
+                -2: Process(5, False, 10),
+                0: Process(5, False, 10),
+                5: Process(6, False, 10),
+                6: Process(5, False, 20),
+            },
+        ),
+        ([-3, 0], {1: Process(-3, False, 10), 2: Process(0, False, 20)}),
     ]
     for roots, procs in adversarial:
         root_s = " ".join(str(r) for r in roots)
@@ -136,6 +147,19 @@ def test_proctree_smaps_pss_matches_rattle(monkeypatch: pytest.MonkeyPatch) -> N
     assert [int(x) for x in outputs] == expected
 
 
+class _FakeProc:
+    pid = 1
+
+    def poll(self) -> int:
+        return 0
+
+    def kill(self) -> None:
+        return None
+
+    def wait(self) -> int:
+        return 0
+
+
 def test_watchdog_state_machine_matches_rattle(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -143,73 +167,93 @@ def test_watchdog_state_machine_matches_rattle(
     cmds: list[str] = []
     expected: list[tuple[int, bool, bool, int, bool]] = []
 
+    monkeypatch.setattr(
+        _watchdog.ctypes,
+        "CDLL",
+        lambda *_a, **_kw: SimpleNamespace(prctl=lambda *_args: 0),
+    )
+    monkeypatch.setattr(_watchdog, "start", lambda *_a, **_kw: _FakeProc())
+    monkeypatch.setattr(_watchdog, "drain", lambda *_a, **_kw: None)
+    monkeypatch.setattr(_watchdog, "warn", lambda _msg: None)
+    monkeypatch.setattr(signal, "pthread_kill", lambda _tid, _sig: None)
+    monkeypatch.setattr(_watchdog.Tree, "_watch", lambda _self: None)
+    monkeypatch.setattr(_watchdog.Tree, "_kill_all", lambda _self: None)
+
     for case_i in range(120):
-        claim = rng.choice([100, 500, 1000])
+        claim = rng.choice([100, 500, 1000]) * 1024
         leader_rc = rng.choice([-15, -9, -2, 0, 1, 2, 125, 127])
         sigterm = rng.choice([False, True])
         has_stats = rng.choice([False, True])
-        rusage = rng.choice([0, 200, 1000, 2500])
+        rusage = rng.choice([0, 200, 1000, 2500]) * 1024
         n_events = rng.randint(0, 6)
 
-        tree = object.__new__(_watchdog.Tree)
-        tree.leader = 1
-        tree.claim = claim
-        tree.peak = 0
-        tree.oom_killed = False
-        tree.failed = False
-        tree._stopped = threading.Event()
-        monkeypatch.setattr(tree, "kill_job", lambda: None)
-
+        events: list[tuple[str, int, int]] = []
         ev_tokens: list[str] = []
         for _ in range(n_events):
             if rng.random() < 0.25:
+                events.append(("E", 0, 0))
                 ev_tokens.append("E")
-                tree.failed = True
             else:
-                rss = rng.choice([0, 200, 500, 800, 1200, 2000])
+                rss = rng.choice([0, 200, 500, 800, 1200, 2000]) * 1024
                 pss = rng.randint(0, rss)
+                events.append(("P", rss, pss))
                 ev_tokens.append(f"P:{rss}:{pss}")
-                live = {2: Process(1, False, rss)}
-                monkeypatch.setattr(tree, "_live", lambda m=live: m)
-                monkeypatch.setattr(
-                    _proctree, "non_reclaimable", lambda _a, _b, v=pss: v
-                )
-                tree.enforce()
 
-        tree._stopped.set()
-        tree.peak = max(tree.peak, min(tree.claim, rusage))
+        captured: list[_watchdog.Tree] = []
 
-        stats_path = tmp_path / f"stats-{case_i}.json"
-        if stats_path.exists():
-            stats_path.unlink()
+        def _fake_wait(
+            _proc: Any,
+            tree: _watchdog.Tree,
+            ev_list: list[tuple[str, int, int]] = events,
+            rc: int = leader_rc,
+            box: list[_watchdog.Tree] = captured,
+        ) -> int:
+            box.append(tree)
+            for kind, rss_v, pss_v in ev_list:
+                if kind == "E":
+                    tree._fail(OSError("injected"))
+                else:
+                    live = {2: Process(1, False, rss_v)}
+                    monkeypatch.setattr(tree, "_live", lambda m=live: m)
+                    monkeypatch.setattr(
+                        _proctree, "non_reclaimable", lambda _a, _b, v=pss_v: v
+                    )
+                    tree.enforce()
+            monkeypatch.setattr(tree, "_live", dict)
+            return rc
+
+        monkeypatch.setattr(_watchdog, "wait", _fake_wait)
+        monkeypatch.setattr(
+            resource,
+            "getrusage",
+            lambda _who, ru=rusage: SimpleNamespace(ru_maxrss=ru // 1024),
+        )
         monkeypatch.setattr(
             signal,
             "sigpending",
             lambda s=sigterm: {signal.SIGTERM} if s else set(),
         )
-        if tree.failed and not tree.oom_killed:
-            exit_code = 125
-            wrote = False
-            stats_oom = False
-            stats_peak = tree.peak
+
+        stats_path = tmp_path / f"stats-{case_i}.json"
+        if stats_path.exists():
+            stats_path.unlink()
+        exit_code = _watchdog.launch(
+            claim,
+            unit(case_i),
+            ["true"],
+            stats_file=str(stats_path) if has_stats else None,
+        )
+        assert len(captured) == 1
+        tree = captured[0]
+        wrote = stats_path.exists()
+        if wrote:
+            data = json.loads(stats_path.read_text())
+            assert data["returncode"] == exit_code
+            stats_oom = bool(data["oom_killed"])
+            stats_peak = int(data["peak_bytes"])
         else:
-            exit_code = _launch.finish(
-                claim,
-                unit(case_i),
-                leader_rc,
-                tree.oom_killed,
-                tree.peak,
-                str(stats_path) if has_stats else None,
-            )
-            wrote = stats_path.exists()
-            if wrote:
-                data = json.loads(stats_path.read_text())
-                assert data["returncode"] == exit_code
-                stats_oom = bool(data["oom_killed"])
-                stats_peak = int(data["peak_bytes"])
-            else:
-                stats_oom = tree.oom_killed
-                stats_peak = tree.peak
+            stats_oom = tree.oom_killed
+            stats_peak = tree.peak
 
         expected.append((exit_code, wrote, stats_oom, stats_peak, tree.failed))
         cmds.append(
@@ -235,6 +279,9 @@ def test_cgroup_exit_resolution_matches_rattle(
 ) -> None:
     cmds: list[str] = []
     expected: list[tuple[int, bool, bool, int]] = []
+    monkeypatch.setattr(_launch, "start", lambda *_a, **_kw: _FakeProc())
+    monkeypatch.setattr(_launch, "drain", lambda *_a, **_kw: None)
+
     idx = 0
     for started in (False, True):
         for leader_rc in (-15, -9, -2, 0, 1, 125):
@@ -246,17 +293,53 @@ def test_cgroup_exit_resolution_matches_rattle(
                         stats_path = tmp_path / f"cg-{idx}.json"
                         if stats_path.exists():
                             stats_path.unlink()
+
+                        class _FakeScope:
+                            def __init__(
+                                self,
+                                _u: str,
+                                _p: str,
+                                *,
+                                s: bool = started,
+                                o: bool = oom,
+                                pk: int = peak,
+                            ) -> None:
+                                self._started = s
+                                self._oom = o
+                                self._peak = pk
+
+                            def capped_at(self, _claim: int) -> bool:
+                                return self._started
+
+                            def memory_events(self) -> dict[str, int]:
+                                return {"oom_kill": 1 if self._oom else 0}
+
+                            def memory_peak(self) -> int:
+                                return self._peak
+
+                            def memory_pressure(self) -> None:
+                                return None
+
+                            def kill_keeper(self) -> None:
+                                return None
+
+                        monkeypatch.setattr(_launch, "Scope", _FakeScope)
+                        monkeypatch.setattr(
+                            _launch, "wait", lambda _p, _s, rc=leader_rc: rc
+                        )
+                        monkeypatch.setattr(
+                            _launch, "_retire", lambda _u, *, exited, o=oom: o
+                        )
                         monkeypatch.setattr(
                             signal,
                             "sigpending",
                             lambda s=sigterm: {signal.SIGTERM} if s else set(),
                         )
-                        eff_rc = leader_rc
-                        eff_stats: str | None = str(stats_path) if has_stats else None
-                        if has_stats and not started:
-                            eff_rc, eff_stats = min(leader_rc, 0) or 125, None
-                        exit_code = _launch.finish(
-                            64 * M, unit(idx), eff_rc, oom, peak, eff_stats
+                        exit_code = _launch.launch(
+                            64 * M,
+                            unit(idx),
+                            ["true"],
+                            stats_file=str(stats_path) if has_stats else None,
                         )
                         wrote = stats_path.exists()
                         if wrote:

@@ -11,8 +11,9 @@ from Rattle.memgate_core.crate.given use
     proctree-contains_u64-given,
     proctree-descendants-given
 from Rattle.memgate_core.specs.Admission use
-    all_within_limit, decisions_sound, head_fit_cleared, job_ids, keep_dying, possible_ids,
-    sat_add_nat, sum_active_occ_sat, sum_admitted, sum_dying_occ_sat, sum_unused_sat
+    all_within_limit, decision_jobs, decisions_sound, head_fit_cleared, impossible_jobs,
+    keep_dying, possible_jobs, queue_jobs, sat_add_nat, sum_active_occ_sat, sum_admitted,
+    sum_dying_occ_sat, sum_unused_sat, take_keys
 from Rattle.memgate_core.specs.Proctree use IsClosedPrefix, Reachable, mem_u64, no_dups, unfound_count
 from native.List use drop
 
@@ -58,13 +59,15 @@ admission-step_queue = record {
     (all_within_limit now.limit now.possible ≡ true) ×
     (sum_admitted now.decisions ≡ 0) ×
     (decisions_sound now.limit now.budget.now.max_claim now.decisions ≡ true) ×
-    (job_ids now.possible ++ possible_ids now.limit now.pass1-iterator ≡ possible_ids now.limit now.queue.now);
+    (decision_jobs now.decisions ++ impossible_jobs now.limit now.pass1-iterator ≡ impossible_jobs now.limit now.queue.now) ×
+    (queue_jobs now.possible ++ possible_jobs now.limit now.pass1-iterator ≡ possible_jobs now.limit now.queue.now);
   pass2 = λ now.
     (now.idx ≤ length now.possible) ×
     (length now.decisions + (length now.possible - now.idx) ≡ length now.queue.now) ×
     (now.remaining ≡ []) ×
     (now.rem_budget + sum_admitted now.decisions ≡ now.budget.now.admissible) ×
-    (decisions_sound now.limit now.budget.now.max_claim now.decisions ≡ true);
+    (decisions_sound now.limit now.budget.now.max_claim now.decisions ≡ true) ×
+    (decision_jobs now.decisions ≡ impossible_jobs now.limit now.queue.now ++ take_keys now.idx (possible_jobs now.limit now.queue.now));
   pass2-measure = λ now. length now.possible - now.idx;
   tail = λ now.
     (now.idx ≤ length now.possible) ×
@@ -73,7 +76,10 @@ admission-step_queue = record {
     (head_fit_cleared now.budget.now.max_claim now.remaining ≡ true) ×
     (now.rem_budget + sum_admitted now.decisions ≡ now.budget.now.admissible) ×
     (decisions_sound now.limit now.budget.now.max_claim now.decisions ≡ true) ×
-    ((k : ℕ) × (job_ids now.remaining ++ job_ids (drop now.idx now.possible) ≡ drop k (possible_ids now.limit now.queue.now))) ×
+    ((k : ℕ) × (
+      decision_jobs now.decisions ≡ impossible_jobs now.limit now.queue.now ++ take_keys k (possible_jobs now.limit now.queue.now) ×
+      queue_jobs now.remaining ++ queue_jobs (drop now.idx now.possible) ≡ drop k (possible_jobs now.limit now.queue.now)
+    )) ×
     (now.idx < length now.possible → 0 < length now.remaining);
   tail-measure = λ now. length now.possible - now.idx;
 }

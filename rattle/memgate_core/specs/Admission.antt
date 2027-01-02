@@ -91,14 +91,39 @@ decisions_sound limit max_claim (d ∷ rest) =
   ] in
   ok && decisions_sound limit max_claim rest
 
-abbrev pub possible_ids : ℕ → List QueueJob → List ℕ
-possible_ids _ [] = []
-possible_ids limit (j ∷ rest) =
-  cond (ltb limit j.mem) (possible_ids limit rest) (j.id ∷ possible_ids limit rest)
+abbrev pub JobKey : Type 0
+JobKey = ℕ × ℕ × Bool
 
-abbrev pub job_ids : List QueueJob → List ℕ
-job_ids [] = []
-job_ids (j ∷ rest) = j.id ∷ job_ids rest
+abbrev pub is_refused_impossible : Decision → Bool
+is_refused_impossible d =
+  elim d.kind [
+    DecisionKind.RefusedImpossible ↦ true
+  | DecisionKind.Admitted ↦ false
+  | DecisionKind.RefusedUnfit ↦ false
+  ]
+
+abbrev pub impossible_jobs : ℕ → List QueueJob → List JobKey
+impossible_jobs _ [] = []
+impossible_jobs limit (j ∷ rest) =
+  cond (ltb limit j.mem) ((j.id, j.mem, true) ∷ impossible_jobs limit rest) (impossible_jobs limit rest)
+
+abbrev pub possible_jobs : ℕ → List QueueJob → List JobKey
+possible_jobs _ [] = []
+possible_jobs limit (j ∷ rest) =
+  cond (ltb limit j.mem) (possible_jobs limit rest) ((j.id, j.mem, false) ∷ possible_jobs limit rest)
+
+abbrev pub decision_jobs : List Decision → List JobKey
+decision_jobs [] = []
+decision_jobs (d ∷ rest) = (d.id, d.mem, is_refused_impossible d) ∷ decision_jobs rest
+
+abbrev pub queue_jobs : List QueueJob → List JobKey
+queue_jobs [] = []
+queue_jobs (j ∷ rest) = (j.id, j.mem, false) ∷ queue_jobs rest
+
+abbrev pub take_keys : ℕ → List JobKey → List JobKey
+take_keys zero _ = []
+take_keys (suc _) [] = []
+take_keys (suc n) (x ∷ rest) = x ∷ take_keys n rest
 
 abbrev pub head_fit_cleared : ℕ → List QueueJob → Bool
 head_fit_cleared _ [] = true

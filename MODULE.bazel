@@ -1,3 +1,12 @@
 module(name = "memgate")
 
+# Pinned to https://github.com/anthropics/rattle commit 3237c1496bb7566637d2bacf51c67d8c984d4e56.
+# Rattle is not in the Bazel Central Registry and requires a bootstrapped
+# `rattle/build/rattle` binary plus sibling `antt/` directory. Point either
+# `third_party/rattle` or `--override_module=rattle=<RATTLE_REPO>/rattle`
+# at that checkout (see rattle/README.md).
 bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "third_party/rattle/rattle",
+)

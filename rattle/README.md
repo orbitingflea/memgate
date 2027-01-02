@@ -11,7 +11,7 @@
 
 - `proctree`: `descendants` returns only strictly positive, duplicate-free PIDs strictly excluding all roots (even under cyclic `/proc` snapshots), is sound (`Reachable`), fixed-point closed/complete (`IsClosed` + `closed_implies_complete`), and terminates on arbitrary graphs. `is_live_process` promotes multithreaded zombie leaders with live threads. `parse_smaps_pss_bytes` and `effective_non_reclaimable` require both `Pss_Anon` and `Pss_Shmem` (or fall back to RSS), subtract `LazyFree` saturating at zero, and guard `* 1024` against overflow.
 - `watchdog`: `WatchdogState` maintains `claim > 0` and `oom_killed => peak > claim` across all methods. `enforce_poll` is a no-op once failed or stopped, uses the RSS fast path when `rss_sum <= claim`, and keeps `peak` and `oom_killed` monotone. `on_error` fails closed; `on_stop` caps `ru_maxrss` at `claim`; `resolve_exit`, `resolve_finish`, and `resolve_cgroup_exit` prove precedence (`oom -> 99`, `failed_without_oom -> 125`, `sigterm -> 143`, signal exit `128 - rc`, unstarted signal preservation).
-- `admission`: `compute_budget` proves unbounded AnTT theorems `bracketing_reserve_safety` (arbitrary `n` active scopes) and `bracketing_no_false_refusal` (arbitrary `n` active and `m` dying scopes, including `u64::MAX` saturation). `step_queue` proves conservation, immediate refusal of impossible claims, `sum_admitted <= admissible`, `decisions_sound`, head `unfit_since_ms` clearing, and strict FIFO suffix preservation. `sweep_dying` and `MetricsState` prove deadline partitioning and job-count conservation.
+- `admission`: `compute_budget` proves unbounded AnTT theorems `bracketing_reserve_safety` (arbitrary `n` active scopes) and `bracketing_no_false_refusal` (arbitrary `n` active and `m` dying scopes, including `u64::MAX` saturation). `step_queue` proves conservation, immediate refusal of impossible claims, `sum_admitted <= admissible`, `decisions_sound`, head `unfit_since_ms` clearing, and `exact_fifo_decisions` (exact `(id, mem, is_refused_impossible)` ordering of all decisions and remaining jobs against the input queue). `sweep_dying` and `MetricsState` prove deadline partitioning and job-count conservation.
 
 ## Internal implementation duties
 
@@ -26,10 +26,12 @@
 
 ## Verification
 
-With the Rattle toolchain installed:
+Clone and bootstrap `https://github.com/anthropics/rattle` at pinned commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` (so `$RATTLE_REPO/rattle/build/rattle` exists, or unpack the matching prebuilt release into `$RATTLE_REPO`), then run with Bazel 9:
 
 ```bash
-bazel test --jobs=2 //...
-bazel build --jobs=2 //rattle/memgate_engine:memgate_engine
+bazel test --override_module=rattle="$RATTLE_REPO/rattle" --jobs=2 //...
+bazel build --override_module=rattle="$RATTLE_REPO/rattle" --jobs=2 //rattle/memgate_engine:memgate_engine
 PYTHONPATH=src pytest -q tests/test_rattle_conformance.py
 ```
+
+If `$RATTLE_REPO` is checked out at `third_party/rattle` (the default `local_path_override` in `MODULE.bazel`) or configured in a host `bazelrc`, the `--override_module` flag may be omitted.

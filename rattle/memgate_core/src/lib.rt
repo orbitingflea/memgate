@@ -1,0 +1,33 @@
+#![targets("x86_64-linux")]
+
+pub mod admission;
+pub mod proctree;
+pub mod watchdog;
+
+#[total]
+pub fn sat_sub(a: u64, b: u64) -> u64
+    ensures { result ≡ a - b }
+{
+    if a > b { a - b } else { 0 }
+}
+
+#[total]
+pub fn sat_add(a: u64, b: u64) -> u64
+    ensures { result ≡ min (a + b) (2 ^ 64 - 1) }
+{
+    let room = u64::MAX - a;
+    if b > room { u64::MAX } else { a + b }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sat_add, sat_sub};
+
+    #[test]
+    fn sat_arith_works() {
+        assert_eq!(sat_sub(10, 3), 7);
+        assert_eq!(sat_sub(3, 10), 0);
+        assert_eq!(sat_add(10, 3), 13);
+        assert_eq!(sat_add(u64::MAX, 1), u64::MAX);
+    }
+}

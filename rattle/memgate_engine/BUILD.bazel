@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+load("@rattle_pin//:pin.bzl", "RATTLE_PINNED_COMMIT")
+
+rattle_binary(
+    name = "memgate_engine",
+    tags = ["rattle-" + RATTLE_PINNED_COMMIT[:12]],
+    deps = [
+        "//rattle/memgate_core",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "memgate_engine_test",
+    size = "small",
+    crate = ":memgate_engine",
+)

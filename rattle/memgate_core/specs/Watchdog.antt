@@ -1,0 +1,4 @@
+from RattleGenerated.Prelude use Bool, cond, ltb, ℕ, ◌≤◌
+
+abbrev pub effective_used : ℕ → ℕ → ℕ → ℕ
+effective_used claim rss_sum pss_sum = cond (ltb claim rss_sum) pss_sum rss_sum

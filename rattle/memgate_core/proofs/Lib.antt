@@ -1,0 +1,36 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from std.List use append-nil, append_assoc
+
+pub mod Admission
+pub mod Proctree
+pub from Admission use
+    admission-step_queue-returns-clause-exact_fifo_decisions,
+    admission-step_queue-tail-init,
+    admission-step_queue-tail-preserved
+pub from Proctree use
+    proctree-descendants-returns-clause-closed,
+    proctree-descendants-scan-preserved
+from Admission use
+    all_within_limit-snoc,
+    decision_jobs-snoc,
+    decisions_sound-snoc,
+    queue_jobs-drop,
+    queue_jobs-snoc,
+    sum_admitted-snoc,
+    take_keys-snoc
+
+pub ruleset default_tactic = (
+    auto,
+    append-nil,
+    append_assoc,
+    sum_admitted-snoc,
+    all_within_limit-snoc,
+    decisions_sound-snoc,
+    decision_jobs-snoc,
+    queue_jobs-snoc,
+    queue_jobs-drop,
+    take_keys-snoc
+)

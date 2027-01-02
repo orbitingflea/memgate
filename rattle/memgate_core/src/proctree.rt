@@ -1,0 +1,185 @@
+//! Verified process-tree PID tracking and non-reclaimable memory accounting.
+
+use crate::{sat_add, sat_sub};
+
+ghost { from native.List use get_elem? as item_at };
+ghost { use Rattle.memgate_core.specs.Proctree as pt };
+
+const MAX_KB_FOR_BYTES: u64 = u64::MAX / 1024;
+
+#[derive(Clone, Copy)]
+pub struct ProcEntry {
+    pub pid: u64,
+    pub ppid: u64,
+    pub live: bool,
+    pub rss: u64,
+}
+
+/// A multithreaded process whose leader thread is Z (zombie) stays live if
+/// another thread in the process is alive (memgate #98).
+#[total]
+pub fn is_live_process(leader_zombie: bool, threads: u64, has_live_sibling: bool) -> bool
+    ensures { result ≡ pt.is_live_spec leader_zombie threads has_live_sibling }
+{
+    if !leader_zombie {
+        true
+    } else {
+        threads > 1 && has_live_sibling
+    }
+}
+
+/// Convert smaps_rollup Pss_Anon, Pss_Shmem, and LazyFree (all in KiB) to
+/// non-reclaimable bytes. Missing Pss_Anon or Pss_Shmem yields None so callers
+/// fall back to RSS (memgate #90).
+#[total]
+pub fn parse_smaps_pss_bytes(
+    pss_anon_kb: Option<u64>,
+    pss_shmem_kb: Option<u64>,
+    lazy_free_kb: u64,
+) -> Option<u64>
+    ensures { result ≡ pt.smaps_pss_spec pss_anon_kb pss_shmem_kb lazy_free_kb }
+{
+    let anon = match pss_anon_kb {
+        Some(v) => v,
+        None => return None,
+    };
+    let shmem = match pss_shmem_kb {
+        Some(v) => v,
+        None => return None,
+    };
+    let net_kb = if anon >= lazy_free_kb {
+        sat_add(anon - lazy_free_kb, shmem)
+    } else {
+        sat_sub(shmem, lazy_free_kb - anon)
+    };
+    if net_kb > MAX_KB_FOR_BYTES {
+        Some(u64::MAX)
+    } else {
+        Some(net_kb * 1024)
+    }
+}
+
+/// Use smaps_rollup PSS when available, otherwise fall back to RSS.
+#[total]
+pub fn effective_non_reclaimable(rss: u64, smaps_pss: Option<u64>) -> u64
+    ensures exact { result ≡ pt.effective_mem_spec rss smaps_pss }
+    ensures bounded {
+        elim smaps_pss [ None ↦ result ≤ rss | Some p ↦ (p ≤ rss → result ≤ rss) ]
+    }
+{
+    match smaps_pss {
+        Some(p) => p,
+        None => rss,
+    }
+}
+
+#[total]
+pub fn contains_u64(xs: &[u64], target: u64) -> bool
+    ensures { result ≡ pt.mem_u64 target xs.now }
+{
+    for &x in xs {
+        if x == target {
+            return true;
+        }
+    }
+    false
+}
+
+/// Compute all descendants strictly below positive roots in `procs`.
+///
+/// Guarantees:
+/// - P1: Every returned PID is strictly positive, and non-positive roots are ignored (#96).
+/// - P2: Strict root exclusion: no root PID is returned, even under cyclic /proc snapshots.
+/// - P3: No duplicate PIDs in the result.
+/// - P4: Soundness: every returned PID is reachable from a positive root in `procs`.
+/// - P5: Completeness: fixed-point closure over `procs` (every reachable non-root PID is returned).
+/// - Total termination on arbitrary graphs, including cycles and self-loops.
+#[total]
+pub fn descendants(roots: &[u64], procs: &[ProcEntry]) -> Vec<u64>
+    ensures positive { (p : ℕ) → pt.mem_u64 p result ≡ true → 0 < p }
+    ensures excludes_roots { (p : ℕ) → pt.mem_u64 p result ≡ true → pt.mem_u64 p roots.now ≡ false }
+    ensures unique { pt.no_dups result ≡ true }
+    ensures sound { (p : ℕ) → pt.mem_u64 p result ≡ true → pt.Reachable roots.now procs.now p }
+    ensures closed { pt.IsClosed roots.now procs.now result }
+{
+    let mut found: Vec<u64> = Vec::new();
+    let mut added = true;
+    'outer: while added {
+        added = false;
+        let mut i: usize = 0;
+        'scan: while i < procs.len() {
+            let e = procs[i];
+            if e.pid > 0
+                && !contains_u64(roots, e.pid)
+                && !contains_u64(&found, e.pid)
+                && e.ppid > 0
+                && (contains_u64(roots, e.ppid) || contains_u64(&found, e.ppid))
+            {
+                found.push(e.pid);
+                added = true;
+            }
+            i += 1;
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ProcEntry, descendants, effective_non_reclaimable, is_live_process, parse_smaps_pss_bytes,
+    };
+
+    #[test]
+    fn multithreaded_zombie_leader_is_live() {
+        assert!(is_live_process(false, 1, false));
+        assert!(!is_live_process(true, 1, false));
+        assert!(!is_live_process(true, 1, true));
+        assert!(!is_live_process(true, 3, false));
+        assert!(is_live_process(true, 3, true));
+    }
+
+    #[test]
+    fn smaps_pss_requires_both_fields_and_saturates() {
+        assert!(matches!(parse_smaps_pss_bytes(None, Some(10), 0), None));
+        assert!(matches!(parse_smaps_pss_bytes(Some(10), None, 0), None));
+        assert!(matches!(parse_smaps_pss_bytes(Some(10), Some(20), 5), Some(25600)));
+        assert!(matches!(parse_smaps_pss_bytes(Some(10), Some(5), 50), Some(0)));
+        assert!(matches!(
+            parse_smaps_pss_bytes(Some(u64::MAX), Some(1), u64::MAX),
+            Some(1024)
+        ));
+        assert_eq!(effective_non_reclaimable(4096, None), 4096);
+        assert_eq!(effective_non_reclaimable(4096, Some(1024)), 1024);
+    }
+
+    #[test]
+    fn descendants_excludes_roots_cycles_and_zero_roots() {
+        let procs = [
+            ProcEntry { pid: 1, ppid: 0, live: true, rss: 100 },
+            ProcEntry { pid: 5, ppid: 1, live: true, rss: 100 },
+            ProcEntry { pid: 6, ppid: 5, live: true, rss: 200 },
+            ProcEntry { pid: 7, ppid: 6, live: true, rss: 300 },
+            ProcEntry { pid: 8, ppid: 1, live: true, rss: 400 },
+        ];
+        let d = descendants(&[5], &procs);
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0], 6);
+        assert_eq!(d[1], 7);
+
+        // Non-positive root 0 must not match ppid == 0 (bug #96).
+        let d0 = descendants(&[0], &procs);
+        assert_eq!(d0.len(), 0);
+
+        // Cyclic /proc snapshot must still terminate and NEVER return the root itself!
+        let cyclic = [
+            ProcEntry { pid: 5, ppid: 6, live: true, rss: 100 },
+            ProcEntry { pid: 6, ppid: 5, live: true, rss: 200 },
+            ProcEntry { pid: 7, ppid: 6, live: true, rss: 300 },
+        ];
+        let dc = descendants(&[5], &cyclic);
+        assert_eq!(dc.len(), 2);
+        assert_eq!(dc[0], 6);
+        assert_eq!(dc[1], 7);
+    }
+}

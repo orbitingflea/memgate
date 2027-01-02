@@ -1,0 +1,18 @@
+module(name = "memgate")
+
+# Pinned to https://github.com/anthropics/rattle commit 3237c1496bb7566637d2bacf51c67d8c984d4e56.
+# Rattle is not in the Bazel Central Registry and requires a bootstrapped
+# `rattle/build/rattle` binary plus sibling `antt/` directory. Run
+# `./rattle/setup.sh` to populate `third_party/rattle`, or pass
+# `--override_module=rattle=<RATTLE_REPO>/rattle` at that exact commit.
+# `rattle_pin` verifies `.git/HEAD` (or its ref) equals the pinned commit and
+# checks SHA-256 checksums of `MODULE.bazel`, `bazel/rules.bzl`, and `build/rattle`
+# (watching those files for changes).
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "third_party/rattle/rattle",
+)
+
+rattle_pin = use_extension("//rattle:pin.bzl", "rattle_pin")
+use_repo(rattle_pin, "rattle_pin")

@@ -71,6 +71,8 @@ class Tree:
         return {pid: proc for pid, proc in job.items() if not proc.zombie}
 
     def enforce(self) -> None:
+        if self.failed or self._stopped.is_set():
+            return
         job = self._live()
         used = sum(proc.rss for proc in job.values())
         if used > self.claim:

@@ -1,0 +1,258 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Admission ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, ltb, max, min, not,
+    refl, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌>◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next
+from Rattle.memgate_core.crate.needs use
+    admission-step_queue-returns-clause-exact_fifo_decisions-goal,
+    admission-step_queue-tail-init-goal,
+    admission-step_queue-tail-preserved-goal
+from Rattle.memgate_core.specs.Admission use
+    DyingBracketed, JobsBracketed, ScopesBracketed, U64_MAX, all_within_limit, decision_jobs,
+    decisions_sound, head_fit_cleared, impossible_jobs, is_refused_impossible, possible_jobs,
+    queue_jobs, sat_add_nat, sum_active_occ_exact, sum_active_occ_sat, sum_admitted, sum_claims,
+    sum_dying_occ_exact, sum_dying_occ_sat, sum_nat, sum_unused_exact, sum_unused_sat, take_keys
+from Rattle.memgate_core.types use
+    admission-Decision as Decision,
+    admission-DecisionKind as DecisionKind,
+    admission-DyingSample as DyingSample,
+    admission-QueueJob as QueueJob,
+    admission-ScopeSample as ScopeSample
+from native.List use drop, drop_of_length-le, get_elem?, length-append
+from std.List use append-nil, append_assoc
+
+-- ============================================================================
+-- Unbounded Bracketing Theorems (arbitrary n active scopes, arbitrary m dying)
+-- ============================================================================
+
+pub sum_unused_sat_eq_exact : (xs : List ScopeSample) →
+  sum_unused_exact xs ≤ U64_MAX →
+  sum_unused_sat xs ≡ sum_unused_exact xs
+sum_unused_sat_eq_exact [] _ = refl
+sum_unused_sat_eq_exact (s ∷ rest) h =
+  let ih = sum_unused_sat_eq_exact rest (omega only (h)) in
+  grind_qf only (h, ih)
+
+pub sum_claims_le_unused_plus_mids : (xs : List ScopeSample) (mids : List ℕ) →
+  JobsBracketed xs mids →
+  sum_claims xs ≤ sum_unused_exact xs + sum_nat mids
+sum_claims_le_unused_plus_mids [] [] _ = omega
+sum_claims_le_unused_plus_mids [] (_ ∷ _) h = absurd h
+sum_claims_le_unused_plus_mids (_ ∷ _) [] h = absurd h
+sum_claims_le_unused_plus_mids (s ∷ ss) (m ∷ ms) h =
+  let ih = sum_claims_le_unused_plus_mids ss ms h.1 in
+  grind_qf only (h.0, ih)
+
+-- Theorem A2 (Unbounded Reserve Safety):
+-- For ANY number of running/surviving scopes under monotone bracketing, any
+-- non-empty admitted batch within `admissible` keeps total committed memory
+-- plus external, dying, and reserve within `mem_total`.
+pub bracketing_reserve_safety :
+  (mem_total mem_available eff_reserve ext dying_mid admit_sum : ℕ) →
+  (active : List ScopeSample) (mids : List ℕ) →
+  JobsBracketed active mids →
+  sum_unused_exact active ≤ U64_MAX →
+  mem_available + ext + sum_nat mids + dying_mid ≤ mem_total →
+  0 < admit_sum →
+  admit_sum ≤ (mem_available - sum_unused_sat active) - eff_reserve →
+  sum_claims active + admit_sum + ext + dying_mid + eff_reserve ≤ mem_total
+bracketing_reserve_safety mem_total mem_available eff_reserve ext dying_mid admit_sum active mids h_br h_fit h_avail h_pos h_adm =
+  let h_eq = sum_unused_sat_eq_exact active h_fit in
+  let h_cl = sum_claims_le_unused_plus_mids active mids h_br in
+  grind_qf only (h_eq, h_cl, h_avail, h_pos, h_adm)
+
+pub sum_active_occ_sat_ge : (xs : List ScopeSample) (mids : List ℕ) →
+  ScopesBracketed xs mids →
+  min (sum_nat mids) U64_MAX ≤ sum_active_occ_sat xs
+sum_active_occ_sat_ge [] [] _ = omega
+sum_active_occ_sat_ge [] (_ ∷ _) h = absurd h
+sum_active_occ_sat_ge (_ ∷ _) [] h = absurd h
+sum_active_occ_sat_ge (s ∷ ss) (m ∷ ms) h =
+  let ih = sum_active_occ_sat_ge ss ms h.1 in
+  grind_qf only (h.0, ih)
+
+pub sum_dying_occ_sat_ge : (ds : List DyingSample) (mids : List ℕ) →
+  DyingBracketed ds mids →
+  min (sum_nat mids) U64_MAX ≤ sum_dying_occ_sat ds
+sum_dying_occ_sat_ge [] [] _ = omega
+sum_dying_occ_sat_ge [] (_ ∷ _) h = absurd h
+sum_dying_occ_sat_ge (_ ∷ _) [] h = absurd h
+sum_dying_occ_sat_ge (d ∷ ds) (m ∷ ms) h =
+  let ih = sum_dying_occ_sat_ge ds ms h.1 in
+  grind_qf only (h.0, ih)
+
+-- Theorem A4 (Unbounded No False Refusal):
+-- For ANY number of active and dying scopes under monotone bracketing, any
+-- claim that fits alongside external memory and reserve satisfies
+-- `claim <= max_claim`, even if saturating u64 addition clips at U64_MAX.
+pub bracketing_no_false_refusal :
+  (mem_total mem_available eff_reserve ext claim : ℕ) →
+  (active : List ScopeSample) (active_mids : List ℕ) →
+  (dying : List DyingSample) (dying_mids : List ℕ) →
+  mem_total ≤ U64_MAX →
+  ScopesBracketed active active_mids →
+  DyingBracketed dying dying_mids →
+  mem_total ≤ mem_available + ext + sum_nat active_mids + sum_nat dying_mids →
+  claim + ext + eff_reserve ≤ mem_total →
+  claim ≤ min mem_total (sat_add_nat mem_available (sat_add_nat (sum_active_occ_sat active) (sum_dying_occ_sat dying))) - eff_reserve
+bracketing_no_false_refusal mem_total mem_available eff_reserve ext claim active active_mids dying dying_mids h_tot h_ab h_db h_cons h_fit =
+  let h_a = sum_active_occ_sat_ge active active_mids h_ab in
+  let h_d = sum_dying_occ_sat_ge dying dying_mids h_db in
+  grind_qf only (h_tot, h_a, h_d, h_cons, h_fit)
+
+-- ============================================================================
+-- Helper lemmas for `step_queue` and `compute_budget`
+-- ============================================================================
+
+pub sum_admitted-snoc : (ds : List Decision) (d : Decision) →
+  sum_admitted (ds ++ [ d ]) ≡ sum_admitted ds + sum_admitted [ d ]
+sum_admitted-snoc [] _ = omega
+sum_admitted-snoc (x ∷ rest) d = grind_qf only (sum_admitted-snoc rest d)
+
+pub all_within_limit-snoc : (limit : ℕ) (xs : List QueueJob) (j : QueueJob) →
+  all_within_limit limit (xs ++ [ j ]) ≡ (all_within_limit limit xs && not (ltb limit j.mem))
+all_within_limit-snoc _ [] _ = grind_qf
+all_within_limit-snoc limit (x ∷ rest) j =
+  grind_qf only (all_within_limit-snoc limit rest j)
+
+pub all_within_limit-at : (limit : ℕ) (xs : List QueueJob) (i : ℕ) (j : QueueJob) →
+  all_within_limit limit xs ≡ true →
+  get_elem? xs i ≡ Some j →
+  not (ltb limit j.mem) ≡ true
+all_within_limit-at _ [] zero _ _ h_at = absurd (grind_qf only (h_at))
+all_within_limit-at _ [] (suc _) _ _ h_at = absurd (grind_qf only (h_at))
+all_within_limit-at limit (x ∷ rest) zero j h_all h_at = grind_qf only (h_all, h_at)
+all_within_limit-at limit (x ∷ rest) (suc k) j h_all h_at =
+  all_within_limit-at limit rest k j (grind_qf only (h_all)) h_at
+
+pub decisions_sound-snoc : (limit max_claim : ℕ) (ds : List Decision) (d : Decision) →
+  decisions_sound limit max_claim (ds ++ [ d ]) ≡
+    (decisions_sound limit max_claim ds && decisions_sound limit max_claim [ d ])
+decisions_sound-snoc _ _ [] _ = grind_qf
+decisions_sound-snoc limit max_claim (x ∷ rest) d =
+  grind_qf only (decisions_sound-snoc limit max_claim rest d)
+
+pub decision_jobs-snoc : (ds : List Decision) (d : Decision) →
+  decision_jobs (ds ++ [ d ]) ≡ decision_jobs ds ++ [ (d.id, d.mem, is_refused_impossible d) ]
+decision_jobs-snoc [] _ = refl
+decision_jobs-snoc (_ ∷ rest) d = grind_qf only (decision_jobs-snoc rest d)
+
+pub queue_jobs-snoc : (xs : List QueueJob) (j : QueueJob) →
+  queue_jobs (xs ++ [ j ]) ≡ queue_jobs xs ++ [ (j.id, j.mem, false) ]
+queue_jobs-snoc [] _ = refl
+queue_jobs-snoc (_ ∷ rest) j = grind_qf only (queue_jobs-snoc rest j)
+
+pub queue_jobs-drop : (n : ℕ) (xs : List QueueJob) →
+  queue_jobs (drop n xs) ≡ drop n (queue_jobs xs)
+queue_jobs-drop zero _ = refl
+queue_jobs-drop (suc _) [] = refl
+queue_jobs-drop (suc k) (_ ∷ rest) = queue_jobs-drop k rest
+
+pub take_keys-snoc : (n : ℕ) (xs : List QueueJob) (j : QueueJob) →
+  get_elem? xs n ≡ Some j →
+  take_keys (n + 1) (queue_jobs xs) ≡ take_keys n (queue_jobs xs) ++ [ (j.id, j.mem, false) ]
+take_keys-snoc zero [] _ h_at = absurd (grind_qf only (h_at))
+take_keys-snoc zero (_ ∷ _) _ h_at = grind_qf only (h_at)
+take_keys-snoc (suc _) [] _ h_at = absurd (grind_qf only (h_at))
+take_keys-snoc (suc k) (_ ∷ rest) j h_at = grind_qf only (take_keys-snoc k rest j h_at)
+
+pub head_fit_cleared-snoc : (max_claim : ℕ) (xs : List QueueJob) (j : QueueJob) →
+  0 < length xs →
+  head_fit_cleared max_claim xs ≡ true →
+  head_fit_cleared max_claim (xs ++ [ j ]) ≡ true
+head_fit_cleared-snoc _ [] _ h_len _ = absurd (omega only (h_len))
+head_fit_cleared-snoc _ (_ ∷ _) _ _ h_ok = h_ok
+
+-- ============================================================================
+-- Goal proofs for `step_queue`
+-- ============================================================================
+
+pub admission-step_queue-tail-init {𝓁} : admission-step_queue-tail-init-goal {𝓁}
+admission-step_queue-tail-init known =
+  let h_jobs_eq : queue_jobs known.pass1.possible ≡ possible_jobs known.sat_sub-limit.result known.args.queue.now =
+        grind_qf only (known.pass1.invariant.5, known.next.ensures.value, known.in-None.is, append-nil (queue_jobs known.pass1.possible)) in
+  elim known.after-pass2.branch [
+    inl way ↦
+      let h_mem_ok = all_within_limit-at known.sat_sub-limit.result known.pass1.possible known.pass2.idx way.element-value.value
+            known.pass1.invariant.1 (grind_qf only (way.deref-head.ensures.value, way.element-value.is)) in
+      let h_drop = drop_next known.pass1.possible known.pass2.idx {x = way.element-value.value} (grind_qf only (way.deref-head.ensures.value, way.element-value.is)) in
+      (
+        omega only (way.pass2-test.is, known.len.ensures.value, way.idx.is, way.idx-is),
+        grind_qf only (known.pass2.invariant.1, way.pass2-test.is, known.len.ensures.value, known.new-remaining.ensures.value, way.push-else-now_ms-since.ensures.value, way.remaining-is, way.idx.is, way.idx-is),
+        grind_qf only (known.new-remaining.ensures.value, way.push-else-now_ms-since.ensures.value, way.remaining-is, h_mem_ok),
+        grind_qf only (known.new-remaining.ensures.value, way.push-else-now_ms-since.ensures.value, way.remaining-is, way.if-mem-max_claim.is),
+        known.pass2.invariant.3,
+        known.pass2.invariant.4,
+        (known.pass2.idx,
+         (known.pass2.invariant.5,
+          grind_qf only (known.new-remaining.ensures.value, way.push-else-now_ms-since.ensures.value, way.remaining-is, way.idx.is, way.idx-is, h_drop, h_jobs_eq, queue_jobs-drop known.pass2.idx known.pass1.possible))),
+        λ _. grind_qf only (known.new-remaining.ensures.value, way.push-else-now_ms-since.ensures.value, way.remaining-is)
+      )
+  | inr (inl way) ↦
+      let h_mem_ok = all_within_limit-at known.sat_sub-limit.result known.pass1.possible known.pass2.idx way.element-value.value
+            known.pass1.invariant.1 (grind_qf only (way.deref-head.ensures.value, way.element-value.is)) in
+      let h_drop = drop_next known.pass1.possible known.pass2.idx {x = way.element-value.value} (grind_qf only (way.deref-head.ensures.value, way.element-value.is)) in
+      (
+        omega only (way.pass2-test.is, known.len.ensures.value, way.idx.is, way.idx-is),
+        grind_qf only (known.pass2.invariant.1, way.pass2-test.is, known.len.ensures.value, known.new-remaining.ensures.value, way.push-then-mem-rem_budget.ensures.value, way.remaining-is, way.idx.is, way.idx-is),
+        grind_qf only (known.new-remaining.ensures.value, way.push-then-mem-rem_budget.ensures.value, way.remaining-is, h_mem_ok),
+        grind_qf only (known.new-remaining.ensures.value, way.push-then-mem-rem_budget.ensures.value, way.remaining-is),
+        known.pass2.invariant.3,
+        known.pass2.invariant.4,
+        (known.pass2.idx,
+         (known.pass2.invariant.5,
+          grind_qf only (known.new-remaining.ensures.value, way.push-then-mem-rem_budget.ensures.value, way.remaining-is, way.idx.is, way.idx-is, h_drop, h_jobs_eq, queue_jobs-drop known.pass2.idx known.pass1.possible))),
+        λ _. grind_qf only (known.new-remaining.ensures.value, way.push-then-mem-rem_budget.ensures.value, way.remaining-is)
+      )
+  | inr (inr way) ↦
+      (
+        grind_qf only (known.pass2.invariant.0, way.idx-is),
+        grind_qf only (known.pass2.invariant.1, known.new-remaining.ensures.value, way.remaining-is, way.idx-is),
+        grind_qf only (known.new-remaining.ensures.value, way.remaining-is),
+        grind_qf only (known.new-remaining.ensures.value, way.remaining-is),
+        known.pass2.invariant.3,
+        known.pass2.invariant.4,
+        (known.pass2.idx,
+         (known.pass2.invariant.5,
+          grind_qf only (known.new-remaining.ensures.value, way.remaining-is, way.idx-is, h_jobs_eq, queue_jobs-drop known.pass2.idx known.pass1.possible))),
+        λ h_lt. absurd (omega only (h_lt, way.pass2-test.is, known.len.ensures.value, way.idx-is))
+      )
+  ]
+
+pub admission-step_queue-tail-preserved {𝓁} : admission-step_queue-tail-preserved-goal {𝓁}
+admission-step_queue-tail-preserved known =
+  let inv = known.tail.invariant in
+  let h_at : get_elem? known.pass1.possible known.tail.idx ≡ Some known.element-value.value =
+        grind_qf only (known.deref.ensures.value, known.element-value.is) in
+  let h_mem_ok = all_within_limit-at known.sat_sub-limit.result known.pass1.possible known.tail.idx known.element-value.value
+        known.pass1.invariant.1 h_at in
+  let h_drop = drop_next known.pass1.possible known.tail.idx h_at in
+  let h_nonempty : 0 < length known.tail.remaining =
+        inv.7 (omega only (known.tail-test.is, known.len-2.ensures.value)) in
+  let h_head = head_fit_cleared-snoc known.args.budget.now.max_claim known.tail.remaining known.element-value.value h_nonempty inv.3 in
+  (
+    omega only (known.tail-test.is, known.len-2.ensures.value, known.idx.is),
+    grind_qf only (inv.1, known.tail-test.is, known.len-2.ensures.value, known.push-2.ensures.value, known.idx.is, length-append known.tail.remaining [ known.element-value.value ]),
+    grind_qf only (inv.2, h_mem_ok, known.push-2.ensures.value, all_within_limit-snoc known.sat_sub-limit.result known.tail.remaining known.element-value.value),
+    grind_qf only (known.push-2.ensures.value, h_head),
+    inv.4,
+    inv.5,
+    (inv.6.0,
+     (inv.6.1.0,
+      grind_qf only (inv.6.1.1, known.push-2.ensures.value, known.idx.is, h_drop,
+        queue_jobs-snoc known.tail.remaining known.element-value.value,
+        append_assoc (queue_jobs known.tail.remaining) [ (known.element-value.value.id, known.element-value.value.mem, false) ] (queue_jobs (drop (known.tail.idx + 1) known.pass1.possible))))),
+    λ _. grind_qf only (h_nonempty, known.push-2.ensures.value, length-append known.tail.remaining [ known.element-value.value ])
+  )
+
+pub admission-step_queue-returns-clause-exact_fifo_decisions {𝓁} : admission-step_queue-returns-clause-exact_fifo_decisions-goal {𝓁}
+admission-step_queue-returns-clause-exact_fifo_decisions known =
+  let inv = known.tail.invariant in
+  let h_drop_nil : drop known.tail.idx known.pass1.possible ≡ [] =
+        drop_of_length-le known.pass1.possible (omega only (known.tail-test.is, known.len-2.ensures.value)) in
+  (inv.6.0,
+   (grind_qf only (inv.6.1.0, known.sat_sub-limit.ensures.value),
+    grind_qf only (inv.6.1.1, h_drop_nil, known.sat_sub-limit.ensures.value, append-nil (queue_jobs known.tail.remaining))))

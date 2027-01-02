@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import subprocess
@@ -444,12 +445,31 @@ os._exit(rc)
     assert json.loads(stats.read_text())["oom_killed"] is False
 
 
+def _is_disk_backed(path: Path) -> bool:
+    class _Statfs(ctypes.Structure):
+        _fields_ = [("f_type", ctypes.c_long), ("_pad", ctypes.c_byte * 256)]
+
+    st = _Statfs()
+    if ctypes.CDLL(None).statfs(os.fsencode(path), ctypes.byref(st)) != 0:
+        return False
+    return st.f_type not in (0x01021994, 0x858458F6)
+
+
 def test_watchdog_credits_private_lazyfree_with_shared_clean_file_pages(
     tmp_path: Path,
 ) -> None:
-    backing = tmp_path / "clean.bin"
+    backing_dir = next(
+        (
+            d
+            for d in (tmp_path, Path("/var/tmp"))
+            if os.access(d, os.W_OK) and _is_disk_backed(d)
+        ),
+        None,
+    )
+    if backing_dir is None:
+        pytest.skip("needs disk-backed directory for clean file mapping")
     worker = f"""
-import ctypes, mmap, os, time
+import ctypes, mmap, os, tempfile, time
 libc = ctypes.CDLL(None, use_errno=True)
 M = 1 << 20
 chunk = 4 * M
@@ -462,7 +482,7 @@ def make_lazyfree():
         if libc.madvise(ctypes.c_void_p(base + off), ctypes.c_size_t(chunk), 8) != 0:
             raise OSError(ctypes.get_errno(), "madvise")
     return lf
-with open({str(backing)!r}, "w+b") as f:
+with tempfile.TemporaryFile(dir={str(backing_dir)!r}) as f:
     f.write(b"\\x01" * (32 * M))
     f.flush()
     os.fsync(f.fileno())

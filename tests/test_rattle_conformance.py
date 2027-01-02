@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import random
 import resource
@@ -45,8 +46,7 @@ def test_proctree_descendants_matches_rattle_on_random_and_cyclic_graphs() -> No
     cmds: list[str] = []
     expected: list[set[int]] = []
 
-    # Adversarial cyclic & non-positive root cases
-    adversarial: list[tuple[list[int], dict[int, Process]]] = [
+    cases: list[tuple[list[int], dict[int, Process]]] = [
         (
             [5],
             {
@@ -84,24 +84,16 @@ def test_proctree_descendants_matches_rattle_on_random_and_cyclic_graphs() -> No
         ),
         ([-3, 0], {1: Process(-3, False, 10), 2: Process(0, False, 20)}),
     ]
-    for roots, procs in adversarial:
-        root_s = " ".join(str(r) for r in roots)
-        proc_s = " ".join(
-            f"{pid}:{p.parent}:{0 if p.zombie else 1}:{p.rss}"
-            for pid, p in procs.items()
-        )
-        cmds.append(f"DESC {root_s} | {proc_s}")
-        expected.append(_proctree.descendants(roots, procs))
-
     for _ in range(150):
         n = rng.randint(1, 16)
-        pids = list(range(1, n + 1))
         procs = {
             pid: Process(rng.randint(0, n), rng.random() < 0.2, rng.randint(0, 1000))
-            for pid in pids
+            for pid in range(1, n + 1)
         }
-        k = rng.randint(1, 3)
-        roots = [rng.randint(0, n + 2) for _ in range(k)]
+        roots = [rng.randint(0, n + 2) for _ in range(rng.randint(1, 3))]
+        cases.append((roots, procs))
+
+    for roots, procs in cases:
         root_s = " ".join(str(r) for r in roots)
         proc_s = " ".join(
             f"{pid}:{p.parent}:{0 if p.zombie else 1}:{p.rss}"
@@ -141,11 +133,15 @@ def test_proctree_smaps_pss_matches_rattle(monkeypatch: pytest.MonkeyPatch) -> N
             lines.append(f"LazyFree: {lazy} kB")
         payload = ("\n".join(lines) + "\n").encode()
         monkeypatch.setattr(_proctree, "_read_smaps_rollup", lambda _p, b=payload: b)
-        expected.append(_proctree.non_reclaimable({1}, {1: Process(0, False, rss)}))
+        procs = {1: Process(0, False, rss)}
+        bounds = _proctree._pid_non_reclaimable_bounds(1, procs)
+        assert _proctree.non_reclaimable({1}, procs) == bounds[1]
+        expected.append(bounds)
         toks = " ".join("-" if v is None else str(v) for v in opts)
         cmds.append(f"PSS {rss} {toks} {lazy}")
 
-    assert [int(x) for x in _run_engine(cmds)] == expected
+    got = [tuple(int(v) for v in line.split()) for line in _run_engine(cmds)]
+    assert got == expected
 
 
 class _FakeProc:
@@ -166,7 +162,7 @@ def test_watchdog_state_machine_matches_rattle(
 ) -> None:
     rng = random.Random(20270103)
     cmds: list[str] = []
-    expected: list[tuple[int, bool, bool, int, bool, str]] = []
+    expected: list[tuple[int, bool, bool, bool, int, bool, str]] = []
 
     monkeypatch.setattr(
         _watchdog.ctypes,
@@ -182,6 +178,7 @@ def test_watchdog_state_machine_matches_rattle(
         claim = rng.choice([100, 500, 1000]) * 1024
         leader_rc = rng.choice([-15, -9, -2, 0, 1, 2, 125, 127])
         sigterm = rng.choice([False, True])
+        timed_out = rng.choice([False, True])
         has_stats = rng.choice([False, True])
         rusage = rng.choice([0, 200, 1000, 2500]) * 1024
         n_events = rng.randint(0, 6)
@@ -217,13 +214,17 @@ def test_watchdog_state_machine_matches_rattle(
         def _fake_wait(
             _proc: Any,
             tree: _watchdog.Tree,
+            *,
+            timeout: float | None = None,
             ev_list: list[tuple[str, int, int]] = events,
             rc: int = leader_rc,
+            to: bool = timed_out,
             box: list[_watchdog.Tree] = captured,
             acts: list[str] = py_actions,
             k_ctr: list[int] = kills,
             s_ctr: list[int] = signals_sent,
-        ) -> int:
+        ) -> int | None:
+            assert timeout == (1.0 if to else None)
             box.append(tree)
             for kind, rss_v, pss_v in ev_list:
                 before_k, before_s = k_ctr[0], s_ctr[0]
@@ -256,7 +257,7 @@ def test_watchdog_state_machine_matches_rattle(
                         assert k_ctr[0] == before_k
                         acts.append("C")
             monkeypatch.setattr(tree, "_live", dict)
-            return rc
+            return None if to else rc
 
         monkeypatch.setattr(_watchdog, "wait", _fake_wait)
         monkeypatch.setattr(
@@ -278,6 +279,7 @@ def test_watchdog_state_machine_matches_rattle(
             unit(case_i),
             ["true"],
             stats_file=str(stats_path) if has_stats else None,
+            timeout=1.0 if timed_out else None,
         )
         assert len(captured) == 1
         tree = captured[0]
@@ -286,17 +288,21 @@ def test_watchdog_state_machine_matches_rattle(
             data = json.loads(stats_path.read_text())
             assert data["returncode"] == exit_code
             stats_oom = bool(data["oom_killed"])
+            stats_to = bool(data["timed_out"])
             stats_peak = int(data["peak_bytes"])
         else:
             stats_oom = tree.oom_killed
+            stats_to = (
+                not tree.failed and not tree.oom_killed and not sigterm and timed_out
+            )
             stats_peak = tree.peak
 
         action_str = ",".join(py_actions) if py_actions else "-"
         expected.append(
-            (exit_code, wrote, stats_oom, stats_peak, tree.failed, action_str)
+            (exit_code, wrote, stats_oom, stats_to, stats_peak, tree.failed, action_str)
         )
         cmds.append(
-            f"WATCHDOG {claim} {leader_rc} {int(sigterm)} {int(has_stats)} {rusage} | {' '.join(ev_tokens)}"
+            f"WATCHDOG {claim} {leader_rc} {int(sigterm)} {int(timed_out)} {int(has_stats)} {rusage} | {' '.join(ev_tokens)}"
         )
 
     outputs = _run_engine(cmds)
@@ -307,9 +313,10 @@ def test_watchdog_state_machine_matches_rattle(
             int(parts[0]),
             parts[1] == "1",
             parts[2] == "1",
-            int(parts[3]),
-            parts[4] == "1",
-            parts[5],
+            parts[3] == "1",
+            int(parts[4]),
+            parts[5] == "1",
+            parts[6],
         )
         assert got == exp, f"case {idx}: {cmds[idx]!r} -> rattle={got} python={exp}"
 
@@ -318,85 +325,81 @@ def test_cgroup_exit_resolution_matches_rattle(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     cmds: list[str] = []
-    expected: list[tuple[int, bool, bool, int]] = []
+    expected: list[tuple[int, bool, bool, bool, int]] = []
     monkeypatch.setattr(_launch, "start", lambda *_a, **_kw: _FakeProc())
     monkeypatch.setattr(_launch, "drain", lambda *_a, **_kw: None)
 
-    idx = 0
-    for started in (False, True):
-        for leader_rc in (-15, -9, -2, 0, 1, 125):
-            for oom in (False, True):
-                for sigterm in (False, True):
-                    for has_stats in (False, True):
-                        idx += 1
-                        peak = 64 * M if (started and has_stats) else 0
-                        stats_path = tmp_path / f"cg-{idx}.json"
-                        if stats_path.exists():
-                            stats_path.unlink()
+    class _FakeScope:
+        def __init__(self, _u: str, _p: str) -> None:
+            pass
 
-                        class _FakeScope:
-                            def __init__(
-                                self,
-                                _u: str,
-                                _p: str,
-                                *,
-                                s: bool = started,
-                                o: bool = oom,
-                                pk: int = peak,
-                            ) -> None:
-                                self._started = s
-                                self._oom = o
-                                self._peak = pk
+        def capped_at(self, _claim: int) -> bool:
+            return state[0]
 
-                            def capped_at(self, _claim: int) -> bool:
-                                return self._started
+        def memory_events(self) -> dict[str, int]:
+            return {"oom_kill": 1 if state[1] else 0}
 
-                            def memory_events(self) -> dict[str, int]:
-                                return {"oom_kill": 1 if self._oom else 0}
+        def memory_peak(self) -> int:
+            return state[2]
 
-                            def memory_peak(self) -> int:
-                                return self._peak
+        def memory_pressure(self) -> None:
+            return None
 
-                            def memory_pressure(self) -> None:
-                                return None
+        def kill_keeper(self) -> None:
+            return None
 
-                            def kill_keeper(self) -> None:
-                                return None
+    state: tuple[bool, bool, int] = (False, False, 0)
+    monkeypatch.setattr(_launch, "Scope", _FakeScope)
 
-                        monkeypatch.setattr(_launch, "Scope", _FakeScope)
-                        monkeypatch.setattr(
-                            _launch, "wait", lambda _p, _s, rc=leader_rc: rc
-                        )
-                        monkeypatch.setattr(
-                            _launch, "_retire", lambda _u, *, exited, o=oom: o
-                        )
-                        monkeypatch.setattr(
-                            signal,
-                            "sigpending",
-                            lambda s=sigterm: {signal.SIGTERM} if s else set(),
-                        )
-                        exit_code = _launch.launch(
-                            64 * M,
-                            unit(idx),
-                            ["true"],
-                            stats_file=str(stats_path) if has_stats else None,
-                        )
-                        wrote = stats_path.exists()
-                        if wrote:
-                            data = json.loads(stats_path.read_text())
-                            assert data["returncode"] == exit_code
-                            assert data["oom_killed"] is oom
-                            assert data["peak_bytes"] == peak
-                        expected.append((exit_code, wrote, oom, peak))
-                        cmds.append(
-                            f"CGROUP_EXIT {int(started)} {leader_rc} {int(oom)} {int(sigterm)} {int(has_stats)} {peak}"
-                        )
+    flags = (False, True)
+    for idx, (started, leader_rc, oom, sigterm, timed_out, has_stats) in enumerate(
+        itertools.product(flags, (-15, -9, -2, 0, 1, 125), flags, flags, flags, flags),
+        1,
+    ):
+        peak = 64 * M if (started and has_stats) else 0
+        state = (started, oom, peak)
+        stats_path = tmp_path / f"cg-{idx}.json"
+        if stats_path.exists():
+            stats_path.unlink()
+        monkeypatch.setattr(
+            _launch,
+            "wait",
+            lambda _p, _s, *, timeout=None, rc=leader_rc, to=timed_out: (
+                None if to else rc
+            ),
+        )
+        monkeypatch.setattr(_launch, "_retire", lambda _u, *, exited, o=oom: o)
+        monkeypatch.setattr(
+            signal,
+            "sigpending",
+            lambda s=sigterm: {signal.SIGTERM} if s else set(),
+        )
+        exit_code = _launch.launch(
+            64 * M,
+            unit(idx),
+            ["true"],
+            stats_file=str(stats_path) if has_stats else None,
+            timeout=1.0 if timed_out else None,
+        )
+        wrote = stats_path.exists()
+        eff_to = not oom and not sigterm and timed_out
+        if wrote:
+            data = json.loads(stats_path.read_text())
+            assert data["returncode"] == exit_code
+            assert data["oom_killed"] is oom
+            assert data["timed_out"] is eff_to
+            assert data["peak_bytes"] == peak
+        expected.append((exit_code, wrote, oom, eff_to, peak))
+        cmds.append(
+            f"CGROUP_EXIT {int(started)} {leader_rc} {int(oom)} "
+            f"{int(sigterm)} {int(timed_out)} {int(has_stats)} {peak}"
+        )
 
     outputs = _run_engine(cmds)
     assert len(outputs) == len(expected)
     for i, (out, exp) in enumerate(zip(outputs, expected, strict=True)):
         p = out.split()
-        got = (int(p[0]), p[1] == "1", p[2] == "1", int(p[3]))
+        got = (int(p[0]), p[1] == "1", p[2] == "1", p[3] == "1", int(p[4]))
         assert got == exp, f"case {i}: {cmds[i]!r} -> rattle={got} python={exp}"
 
 
@@ -454,7 +457,15 @@ def _run_admission_case(rng: random.Random, case_dir: Path) -> tuple[
         sc.mkdir()
         (sc / "job").mkdir()
         active_scopes.append(sc)
-        adm.running.append(_make_running_job(f"r{i}", claim, Scope(u, str(sc)), now_s))
+        adm.running.append(
+            Job(
+                name=f"r{i}",
+                mem=claim,
+                scope=Scope(u, str(sc)),
+                queued=now_s,
+                started=now_s,
+            )
+        )
 
     for i in range(n_dying):
         sb = rng.choice([0, 32, 64, 128]) * M
@@ -557,7 +568,3 @@ def test_admission_budget_and_fifo_step_matches_rattle(tmp_path: Path) -> None:
             got_dec,
             got_rem,
         ) == exp, f"case {idx}: {cmds[idx]!r}\n  rattle={(got_budget, got_dec, got_rem)}\n  python={exp}"
-
-
-def _make_running_job(name: str, mem: int, scope: Scope, now: float) -> Job:
-    return Job(name=name, mem=mem, scope=scope, queued=now, started=now)

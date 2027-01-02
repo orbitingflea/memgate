@@ -559,3 +559,24 @@ def test_kill_jobs_without_pidfd_deduplicates_overlapping_pids(
 
     _proctree.kill_jobs([j1, j2])
     assert sorted(killed) == [10, 11, 12]
+
+
+def test_sample_jobs_skips_process_scan_when_only_empty_dying(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    u1, u2 = (
+        f"empty-{os.getpid()}-00000001.scope",
+        f"empty-{os.getpid()}-00000002.scope",
+    )
+    dying = [TaggedJob(u1, 1), TaggedJob(u2, 2)]
+    monkeypatch.setattr(
+        _proctree, "_tagged_by_unit", lambda units: {u: set() for u in units}
+    )
+    monkeypatch.setattr(
+        _proctree,
+        "processes",
+        lambda: pytest.fail(
+            "processes() should not run with no running or tagged jobs"
+        ),
+    )
+    assert _proctree.sample_jobs([], dying) == ([], [0, 0])

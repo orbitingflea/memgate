@@ -223,3 +223,24 @@ def test_watchdog_enforces_limit_when_leader_thread_exits() -> None:
     )
     assert res.returncode == 99
     assert "MemoryMax" in res.stderr
+
+
+def test_read_environ_falls_back_on_empty_or_exiting_sibling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payloads: dict[str, bytes | Exception] = {
+        "/proc/100/environ": b"",
+        "/proc/100/status": b"Name:\tapp\nState:\tZ (zombie)\nThreads:\t3\n",
+        "/proc/100/task/101/environ": PermissionError(),
+        "/proc/100/task/102/environ": b"MEMRUN_JOB=job-1-deadbeef.scope\0",
+    }
+
+    def fake_read(path: str) -> bytes:
+        val = payloads[path]
+        if isinstance(val, Exception):
+            raise val
+        return val
+
+    monkeypatch.setattr(_proctree, "read_bytes", fake_read)
+    monkeypatch.setattr(_proctree, "_other_tids", lambda _pid: ["101", "102"])
+    assert _proctree._read_environ("100") == b"MEMRUN_JOB=job-1-deadbeef.scope\0"

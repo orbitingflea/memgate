@@ -43,20 +43,27 @@ def _read_smaps_rollup(pid: int) -> bytes:
             raise ProcessLookupError from None
         for tid in tids:
             with contextlib.suppress(FileNotFoundError, ProcessLookupError):
-                return read_bytes(f"/proc/{pid}/task/{tid}/smaps_rollup")
+                if raw := read_bytes(f"/proc/{pid}/task/{tid}/smaps_rollup"):
+                    return raw
         raise
 
 
 def _read_environ(pid: str) -> bytes:
     try:
-        return read_bytes(f"/proc/{pid}/environ")
+        raw = read_bytes(f"/proc/{pid}/environ")
+        if raw:
+            return raw
     except PermissionError:
         if os.stat(f"/proc/{pid}").st_uid != UID:
             raise
-        for tid in _other_tids(pid):
-            with contextlib.suppress(FileNotFoundError, ProcessLookupError):
-                return read_bytes(f"/proc/{pid}/task/{tid}/environ")
-        raise
+    status = read_bytes(f"/proc/{pid}/status")
+    if b"\nState:\tZ" not in status or (find_int(status, b"\nThreads:") or 1) <= 1:
+        return b""
+    for tid in _other_tids(pid):
+        with contextlib.suppress(OSError):
+            if raw := read_bytes(f"/proc/{pid}/task/{tid}/environ"):
+                return raw
+    return b""
 
 
 def processes() -> dict[int, Process]:

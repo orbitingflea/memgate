@@ -195,7 +195,9 @@ def _parse_smaps_pss(raw: bytes) -> int | None:
     if anon is None or shmem is None:
         return None
     lazy = find_int(buf, b"\nLazyFree:") or 0
-    return max(0, anon + shmem - lazy) * 1024
+    if lazy > 0 and (anon_rss := find_int(buf, b"\nAnonymous:")) is not None:
+        anon = min(anon, max(0, anon_rss - lazy))
+    return max(0, anon + shmem) * 1024
 
 
 def smaps_rollup_supported() -> bool:

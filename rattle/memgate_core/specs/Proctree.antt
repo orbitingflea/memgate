@@ -15,11 +15,16 @@ abbrev pub is_live_spec : Bool → ℕ → Bool → Bool
 is_live_spec leader_zombie threads has_live_sibling =
   cond leader_zombie (ltb 1 threads && has_live_sibling) true
 
-abbrev pub smaps_pss_spec : Option ℕ → Option ℕ → ℕ → Option ℕ
-smaps_pss_spec None _ _ = None
-smaps_pss_spec (Some _) None _ = None
-smaps_pss_spec (Some anon) (Some shmem) lazy =
-  let net_kb = (anon + shmem) - lazy in
+abbrev pub smaps_adj_anon : ℕ → Option ℕ → ℕ → ℕ
+smaps_adj_anon anon None _ = anon
+smaps_adj_anon anon (Some anon_rss) lazy =
+  cond (ltb 0 lazy) (min anon (anon_rss - lazy)) anon
+
+abbrev pub smaps_pss_spec : Option ℕ → Option ℕ → Option ℕ → ℕ → Option ℕ
+smaps_pss_spec None _ _ _ = None
+smaps_pss_spec (Some _) None _ _ = None
+smaps_pss_spec (Some anon) (Some shmem) anon_rss lazy =
+  let net_kb = smaps_adj_anon anon anon_rss lazy + shmem in
   cond (ltb MAX_KB net_kb) (Some U64_MAX) (Some (net_kb * 1024))
 
 abbrev pub effective_mem_spec : ℕ → Option ℕ → ℕ

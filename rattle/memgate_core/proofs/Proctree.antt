@@ -10,7 +10,8 @@ from Rattle.memgate_core.crate.needs use
     proctree-descendants-returns-clause-closed-goal,
     proctree-descendants-scan-preserved-goal
 from Rattle.memgate_core.specs.Proctree use
-    IsClosed, IsClosedPrefix, Reachable, mem_u64, no_dups, reach_root, reach_step, unfound_count
+    IsClosed, IsClosedPrefix, Reachable, mem_u64, no_dups, reach_root, reach_step, smaps_adj_anon,
+    unfound_count
 from Rattle.memgate_core.types use proctree-ProcEntry as ProcEntry
 from native.List use get_elem?
 from std.Bool use false≢true
@@ -50,6 +51,26 @@ closed_implies_complete roots procs found h_closed _ (reach_root i e h_at h_pos 
   h_closed i e h_at h_pos h_not_root h_ppos (inl h_in_root)
 closed_implies_complete roots procs found h_closed _ (reach_step i e h_at h_pos h_not_root h_ppos prev) =
   h_closed i e h_at h_pos h_not_root h_ppos (inr (closed_implies_complete roots procs found h_closed e.ppid prev))
+
+pub smaps_adj_anon-sound-some : (anon rss live_anon lazy : ℕ) →
+  live_anon ≤ anon →
+  live_anon + lazy ≤ rss →
+  live_anon ≤ smaps_adj_anon anon (Some rss) lazy
+smaps_adj_anon-sound-some anon rss live_anon lazy h_pss h_rss = grind_qf
+
+pub smaps_adj_anon-sound-none : (anon live_anon lazy : ℕ) →
+  live_anon ≤ anon →
+  live_anon ≤ smaps_adj_anon anon None lazy
+smaps_adj_anon-sound-none _ _ _ h_pss = h_pss
+
+pub smaps_adj_anon-le-pss : (anon lazy : ℕ) (anon_rss : Option ℕ) →
+  smaps_adj_anon anon anon_rss lazy ≤ anon
+smaps_adj_anon-le-pss _ _ None = omega
+smaps_adj_anon-le-pss anon lazy (Some rss) = grind_qf
+
+pub smaps_adj_anon-exact-unshared : (anon lazy : ℕ) →
+  smaps_adj_anon anon (Some anon) lazy ≡ anon - lazy
+smaps_adj_anon-exact-unshared anon lazy = grind_qf
 
 pub proctree-descendants-returns-clause-closed {𝓁} : proctree-descendants-returns-clause-closed-goal {𝓁}
 proctree-descendants-returns-clause-closed known j e h_at h_pos h_not_root h_ppos h_par =

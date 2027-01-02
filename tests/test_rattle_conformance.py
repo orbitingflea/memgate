@@ -118,24 +118,28 @@ def test_proctree_descendants_matches_rattle_on_random_and_cyclic_graphs() -> No
 
 
 def test_proctree_smaps_pss_matches_rattle(monkeypatch: pytest.MonkeyPatch) -> None:
-    cases: list[tuple[int, int | None, int | None, int]] = [
-        (4096, None, None, 0),
-        (4096, 10, None, 0),
-        (4096, None, 10, 0),
-        (4096, 10, 20, 0),
-        (4096, 10, 20, 5),
-        (4096, 10, 5, 50),
-        (0, 0, 0, 0),
-        (8192, 100, 250, 12),
+    cases: list[tuple[int, int | None, int | None, int | None, int]] = [
+        (4096, None, None, None, 0),
+        (4096, 10, None, 10, 0),
+        (4096, None, 10, 10, 0),
+        (4096, 10, 20, 10, 0),
+        (4096, 10, 20, 10, 5),
+        (4096, 30, 5, 65, 40),
+        (4096, 10, 20, 10, 50),
+        (4096, 30, 5, None, 40),
+        (4096, 20, 5, 80, 40),
+        (0, 0, 0, 0, 0),
     ]
     cmds: list[str] = []
     expected: list[int] = []
-    for rss, anon, shmem, lazy in cases:
+    for rss, anon, shmem, anon_rss, lazy in cases:
         lines = ["0-1 ---p 0 0:0 0 [rollup]"]
         if anon is not None:
             lines.append(f"Pss_Anon: {anon} kB")
         if shmem is not None:
             lines.append(f"Pss_Shmem: {shmem} kB")
+        if anon_rss is not None:
+            lines.append(f"Anonymous: {anon_rss} kB")
         if lazy:
             lines.append(f"LazyFree: {lazy} kB")
         payload = ("\n".join(lines) + "\n").encode()
@@ -144,7 +148,8 @@ def test_proctree_smaps_pss_matches_rattle(monkeypatch: pytest.MonkeyPatch) -> N
         expected.append(_proctree.non_reclaimable(procs, procs))
         a_s = "-" if anon is None else str(anon)
         s_s = "-" if shmem is None else str(shmem)
-        cmds.append(f"PSS {rss} {a_s} {s_s} {lazy}")
+        r_s = "-" if anon_rss is None else str(anon_rss)
+        cmds.append(f"PSS {rss} {a_s} {s_s} {r_s} {lazy}")
 
     outputs = _run_engine(cmds)
     assert [int(x) for x in outputs] == expected

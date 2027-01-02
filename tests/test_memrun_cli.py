@@ -31,8 +31,11 @@ CMD = ("--", "true")
         (("--mem", "1M", *CMD), 2),
         (RUN, 2),
         (CMD, 2),
+        ((*STATUS, "--mem", ""), 2),
         ((*STATUS, "--stats-file", "s"), 2),
+        ((*STATUS, "--stats-file", ""), 2),
         ((*STATUS, "--name", "n"), 2),
+        ((*STATUS, "--name", ""), 2),
         ((*STATUS, "--quiet"), 2),
         ((*STATUS, *CMD), 2),
         ((*STATUS, "--format", "yaml"), 2),
@@ -147,7 +150,7 @@ def test_main_returns_in_process_without_os_exit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(memrun, "run", lambda *a, **kw: 11)
-    monkeypatch.setattr(memrun, "status", lambda _sock: 0)
+    monkeypatch.setattr(memrun, "status", lambda _sock, **_kw: 0)
     monkeypatch.setattr(
         os,
         "_exit",
@@ -523,3 +526,25 @@ def test_wait_timeout_validates_before_nested_exec(
         assert ok.value.code == 0 and len(exec_calls) == 1
     finally:
         signal.signal(signal.SIGPIPE, prev_sigpipe)
+
+
+def test_protocol_rejects_unknown_event_and_bad_utf8_status(tmp_path: Path) -> None:
+    sock_path = str(tmp_path / "s")
+    replies = iter([b'{"event": "mystery"}\n', b"\xff\xfe\n"])
+
+    def handle(conn: socket.socket, _stop: threading.Event) -> None:
+        conn.sendall(next(replies))
+
+    lsock, stop, thread = _run_mock_claim_server(sock_path, handle)
+    try:
+        with pytest.raises(SystemExit) as claim_exc:
+            memrun.run(sock_path, "64M", None, True, ["true"])
+        assert claim_exc.value.code == 97
+
+        with pytest.raises(SystemExit) as status_exc:
+            memrun.status(sock_path)
+        assert status_exc.value.code == 97
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+        lsock.close()

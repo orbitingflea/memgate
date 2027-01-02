@@ -89,6 +89,8 @@ def _claim(
                     deadline = time.monotonic() + wait_timeout
                 if not quiet and wait_timeout != 0:
                     warn(f"queued at position {event['position']}")
+            else:
+                fail(97, "daemon stopped")
     except (OSError, ValueError, KeyError):
         fail(97, "daemon stopped")
 
@@ -96,7 +98,7 @@ def _claim(
 def run(
     sock_arg: str | None,
     mem: str,
-    name: str,
+    name: str | None,
     quiet: bool,
     argv: Sequence[str],
     *,
@@ -152,14 +154,15 @@ STATUS_FORMATS = ("json", "text", "prometheus")
 def status(sock_arg: str | None, *, fmt: str = "json") -> int:
     if fmt not in STATUS_FORMATS:
         raise ValueError(f"bad status format {fmt!r}")
-    reply = ""
+    raw = b""
     with connect(socket_path(sock_arg)) as sock, contextlib.suppress(OSError):
         sock.sendall(b'{"op": "status"}\n')
-        with sock.makefile() as f:
-            reply = f.readline().strip()
-    if not reply:
+        with sock.makefile("rb") as f:
+            raw = f.readline().strip()
+    if not raw:
         fail(97, "daemon stopped")
     try:
+        reply = raw.decode("utf-8")
         data = json.loads(reply)
     except ValueError:
         fail(97, "daemon returned truncated status")
@@ -205,7 +208,6 @@ def main(argv: Sequence[str]) -> int:
     )
     parser.add_argument(
         "--name",
-        default="",
         help="Label for the job in daemon status (default: command name)",
     )
     parser.add_argument(
@@ -236,19 +238,17 @@ def main(argv: Sequence[str]) -> int:
     a = parser.parse_args(argv)
     if a.status:
         if (
-            a.mem
-            or a.name
+            a.mem is not None
+            or a.name is not None
             or a.quiet
-            or a.stats_file
+            or a.stats_file is not None
             or a.pass_fd
             or a.wait_timeout is not None
             or a.timeout is not None
             or a.argv
         ):
             parser.error("--status cannot be combined with run options or a command")
-        if a.format is None:
-            return status(a.socket)
-        return status(a.socket, fmt=a.format)
+        return status(a.socket, fmt=a.format or "json")
     if a.format is not None:
         parser.error("--format requires --status")
     if not a.mem:

@@ -34,6 +34,38 @@ def test_parse_sizes() -> None:
             common.parse_reserve(spec, 2 * M)
 
 
+def test_parse_duration() -> None:
+    assert common.parse_duration("0") == 0.0
+    assert common.parse_duration("0s") == 0.0
+    assert common.parse_duration("0ms") == 0.0
+    assert common.parse_duration("500ms") == pytest.approx(0.5)
+    assert common.parse_duration("500MS") == pytest.approx(0.5)
+    assert common.parse_duration(".5") == pytest.approx(0.5)
+    assert common.parse_duration(" 1.5s ") == pytest.approx(1.5)
+    assert common.parse_duration("2m") == pytest.approx(120.0)
+    assert common.parse_duration("1.5h") == pytest.approx(5400.0)
+    assert common.parse_duration("1d") == pytest.approx(86400.0)
+    for spec in [
+        "",
+        " ",
+        ".",
+        "1.",
+        "-1",
+        "-5s",
+        "inf",
+        "nan",
+        "1e3",
+        "1e3s",
+        "9" * 400 + "d",
+        "10x",
+        "10sec",
+        "10 s",
+        "1m30s",
+    ]:
+        with pytest.raises(ValueError):
+            common.parse_duration(spec)
+
+
 def test_mem_limits_cgroup_cap(tmp_path: Path) -> None:
     total, _ = common.mem_limits(str(tmp_path))
     (tmp_path / "memory.max").write_text(f"{16 * M}\n")

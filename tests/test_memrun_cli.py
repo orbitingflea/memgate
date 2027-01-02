@@ -38,6 +38,10 @@ CMD = ("--", "true")
         (("--format", "text"), 2),
         ((*RUN, "--format", "text", *CMD), 2),
         ((*RUN, "--format", "json", *CMD), 2),
+        ((*RUN, "--wait-timeout", "-1s", *CMD), 2),
+        ((*RUN, "--wait-timeout", "bad", *CMD), 2),
+        ((*STATUS, "--wait-timeout", "5s"), 2),
+        ((*STATUS, "--wait-timeout", ""), 2),
     ],
 )
 def test_exit_codes_without_daemon(
@@ -323,3 +327,180 @@ def test_memrun_defers_heavy_imports_until_non_nested_run() -> None:
         text=True,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def _run_mock_claim_server(
+    sock_path: str,
+    handler: object,
+) -> tuple[socket.socket, threading.Event, threading.Thread]:
+    stop = threading.Event()
+    lsock = socket.socket(socket.AF_UNIX)
+    lsock.bind(sock_path)
+    lsock.listen(4)
+    lsock.settimeout(0.05)
+
+    def serve() -> None:
+        assert callable(handler)
+        while not stop.is_set():
+            try:
+                conn, _ = lsock.accept()
+            except TimeoutError:
+                continue
+            with conn:
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = conn.recv(memgated.MAX_REQUEST)
+                    if not chunk:
+                        break
+                    buf += chunk
+                if buf:
+                    handler(conn, stop)
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    return lsock, stop, thread
+
+
+def test_wait_timeout_zero_handles_admitted_refused_and_queued(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    sock_path = str(tmp_path / "s")
+    launched: list[int] = []
+    replies = iter(
+        [
+            b'{"event": "admitted"}\n',
+            b'{"event": "refused", "max_claim": 100}\n',
+            b'{"event": "queued", "position": 2}\n',
+            b'{"event": "queued", "position": 1}\n{"event": "admitted"}\n',
+        ]
+    )
+    monkeypatch.setattr(_launch, "launch", lambda *a, **kw: (launched.append(1), 0)[1])
+
+    def handle(conn: socket.socket, stop: threading.Event) -> None:
+        conn.sendall(next(replies))
+        while not stop.is_set():
+            conn.settimeout(0.05)
+            try:
+                if not conn.recv(16):
+                    break
+            except TimeoutError:
+                continue
+
+    lsock, stop, thread = _run_mock_claim_server(sock_path, handle)
+    try:
+        assert memrun.run(sock_path, "64M", "", False, ["true"], wait_timeout="0") == 0
+        with pytest.raises(SystemExit) as refused:
+            memrun.run(sock_path, "64M", "", False, ["true"], wait_timeout="0s")
+        assert refused.value.code == 98
+
+        stats = tmp_path / "stats.json"
+        with pytest.raises(SystemExit) as timed_out:
+            memrun.run(
+                sock_path,
+                "64M",
+                "",
+                False,
+                ["true"],
+                stats_file=str(stats),
+                wait_timeout=" 0 ",
+            )
+        assert timed_out.value.code == 124
+        assert not stats.exists()
+
+        assert memrun.run(sock_path, "64M", "", False, ["true"], wait_timeout="0") == 0
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+        lsock.close()
+
+    assert len(launched) == 2
+    err = capfd.readouterr().err
+    assert "timed out waiting for admission after 0" in err
+    assert "queued at position" not in err
+
+
+def test_wait_timeout_positive_admits_times_out_and_handles_disconnect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sock_path = str(tmp_path / "s")
+    launched: list[int] = []
+    modes = iter(["admit_soon", "refuse_soon", "hang", "drop", "huge_admit"])
+    monkeypatch.setattr(_launch, "launch", lambda *a, **kw: (launched.append(1), 0)[1])
+
+    def handle(conn: socket.socket, stop: threading.Event) -> None:
+        mode = next(modes)
+        conn.sendall(b'{"event": "queued", "position": 1}\n')
+        if mode == "admit_soon":
+            stop.wait(0.02)
+            conn.sendall(b'{"event": "admitted"}\n')
+        elif mode == "refuse_soon":
+            stop.wait(0.02)
+            conn.sendall(b'{"event": "refused", "max_claim": 100}\n')
+        elif mode == "huge_admit":
+            stop.wait(0.02)
+            conn.sendall(b'{"event": "admitted"}\n')
+        elif mode == "drop":
+            stop.wait(0.02)
+            return
+        else:
+            conn.settimeout(0.05)
+            while not stop.is_set():
+                try:
+                    if not conn.recv(16):
+                        break
+                except TimeoutError:
+                    continue
+
+    lsock, stop, thread = _run_mock_claim_server(sock_path, handle)
+    try:
+        assert (
+            memrun.run(sock_path, "64M", "", True, ["true"], wait_timeout="500ms") == 0
+        )
+        with pytest.raises(SystemExit) as refused:
+            memrun.run(sock_path, "64M", "", True, ["true"], wait_timeout="500ms")
+        assert refused.value.code == 98
+
+        with pytest.raises(SystemExit) as timed_out:
+            memrun.run(sock_path, "64M", "", True, ["true"], wait_timeout="40ms")
+        assert timed_out.value.code == 124
+
+        with pytest.raises(SystemExit) as dropped:
+            memrun.run(sock_path, "64M", "", True, ["true"], wait_timeout="500ms")
+        assert dropped.value.code == 97
+
+        assert (
+            memrun.run(sock_path, "64M", "", True, ["true"], wait_timeout="1000000d")
+            == 0
+        )
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+        lsock.close()
+
+    assert len(launched) == 2
+
+
+def test_wait_timeout_validates_before_nested_exec(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exec_calls: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(memrun, "in_job", lambda: True)
+    monkeypatch.setattr(
+        os,
+        "execv",
+        lambda path, argv: (
+            exec_calls.append((path, list(argv))),
+            (_ for _ in ()).throw(SystemExit(0)),
+        ),
+    )
+
+    with pytest.raises(SystemExit) as bad:
+        memrun.main(["--mem", "64M", "--wait-timeout", "-1s", "--", "true"])
+    assert bad.value.code == 2 and not exec_calls
+
+    with pytest.raises(SystemExit) as ok:
+        memrun.main(["--mem", "64M", "--wait-timeout", "0", "--", "true"])
+    assert ok.value.code == 0 and len(exec_calls) == 1

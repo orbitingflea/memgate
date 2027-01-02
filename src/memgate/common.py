@@ -20,6 +20,13 @@ SELF_CGROUP = "/proc/self/cgroup"
 SLICE = f"{CGROUP_ROOT}/user.slice/user-{UID}.slice/user@{UID}.service"
 SLICE += "/memgate.slice"
 UNITS = {"k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40}
+DURATION_UNITS = {
+    "ms": 0.001,
+    "s": 1.0,
+    "m": 60.0,
+    "h": 3600.0,
+    "d": 86400.0,
+}
 MEMINFO = "/proc/meminfo"
 NONRECLAIM = ["active_anon", "inactive_anon", "unevictable", "kernel", "sock"]
 _NONRECLAIM_NEEDLES = tuple(f"\n{k}".encode() for k in NONRECLAIM)
@@ -44,6 +51,15 @@ def parse_size(spec: str) -> int:
     if not m or not math.isfinite(size := float(m[1]) * UNITS.get(m[2], 1)):
         raise ValueError(f"bad size {spec!r}")
     return int(size)
+
+
+def parse_duration(spec: str) -> float:
+    m = re.fullmatch(r"([0-9]*\.?[0-9]+)(ms|[smhd])?", spec.strip().lower())
+    if not m or not math.isfinite(
+        seconds := float(m[1]) * DURATION_UNITS.get(m[2], 1.0)
+    ):
+        raise ValueError(f"bad duration {spec!r}")
+    return seconds
 
 
 def parse_claim(spec: str) -> int:

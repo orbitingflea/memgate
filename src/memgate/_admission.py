@@ -6,10 +6,10 @@ import dataclasses
 import os
 import time
 from collections.abc import Callable
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 from memgate._cgroup import Scope
-from memgate._proctree import TaggedJob
+from memgate._proctree import TaggedJob, kill_jobs, sample_jobs
 from memgate.common import MIN_CLAIM, SLICE, mem_limits, parse_reserve
 
 KILL_WINDOW = 2.0
@@ -133,8 +133,13 @@ class Admission:
     def step(self) -> list[tuple[Job, dict[str, Any]]]:
         """Admit or refuse what can be decided now, in order."""
         now = self.mono_clock()
-        for scope, deadline in list(self.dying.items()):
-            scope.kill()
+        dying_items = list(self.dying.items())
+        if self.watchdog:
+            kill_jobs(cast(list[TaggedJob], [scope for scope, _ in dying_items]))
+        else:
+            for scope, _ in dying_items:
+                scope.kill()
+        for scope, deadline in dying_items:
             if now >= deadline:
                 del self.dying[scope]
         self._prune_surviving()
@@ -191,6 +196,11 @@ class Admission:
         dying = list(self.dying)
 
         def sample() -> tuple[list[int], list[int]]:
+            if self.watchdog:
+                return sample_jobs(
+                    cast(list[TaggedJob], running),
+                    cast(list[TaggedJob], dying),
+                )
             jobs: list[int] = []
             scopes: list[int] = []
             for scope in running:

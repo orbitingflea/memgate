@@ -9,6 +9,7 @@ use memgate_core::admission::{
 };
 use memgate_core::proctree::{
     ProcEntry, descendants, effective_non_reclaimable, is_live_process, parse_smaps_pss_bytes,
+    parse_smaps_pss_lower_bytes,
 };
 use memgate_core::watchdog::{EnforceAction, WatchdogState, resolve_cgroup_exit};
 
@@ -131,9 +132,12 @@ fn handle_pss(words: &[&str]) -> String {
     let anon_rss = parse_opt_u64(words[4]);
     let shared_clean = parse_opt_u64(words[5]);
     let lazy = parse_u64(words[6]);
-    let pss = parse_smaps_pss_bytes(anon, shmem, anon_rss, shared_clean, lazy);
-    let eff = effective_non_reclaimable(rss, pss);
-    format!("{eff}")
+    let lo = effective_non_reclaimable(rss, parse_smaps_pss_lower_bytes(anon, shmem, lazy));
+    let hi = effective_non_reclaimable(
+        rss,
+        parse_smaps_pss_bytes(anon, shmem, anon_rss, shared_clean, lazy),
+    );
+    format!("{lo} {hi}")
 }
 
 fn handle_live(words: &[&str]) -> String {
@@ -153,8 +157,9 @@ fn handle_watchdog(sections: &[&str]) -> String {
     }
     let leader_rc = parse_i32(hdr[2]);
     let sigterm = parse_bool01(hdr[3]);
-    let has_stats = parse_bool01(hdr[4]);
-    let rusage = parse_u64(hdr[5]);
+    let timed_out = parse_bool01(hdr[4]);
+    let has_stats = parse_bool01(hdr[5]);
+    let rusage = parse_u64(hdr[6]);
 
     let mut state = WatchdogState::new(claim);
     let mut actions = String::new();
@@ -181,13 +186,14 @@ fn handle_watchdog(sections: &[&str]) -> String {
         actions.push('-');
     }
     state.on_stop(rusage);
-    let dec = state.resolve_exit(leader_rc, sigterm, has_stats);
+    let dec = state.resolve_exit(leader_rc, sigterm, timed_out, has_stats);
     let ws = if dec.write_stats { 1 } else { 0 };
     let oom = if dec.stats_oom { 1 } else { 0 };
+    let to = if dec.stats_timed_out { 1 } else { 0 };
     let failed = if state.failed { 1 } else { 0 };
     format!(
-        "{} {} {} {} {} {}",
-        dec.exit_code, ws, oom, dec.stats_peak, failed, actions
+        "{} {} {} {} {} {} {}",
+        dec.exit_code, ws, oom, to, dec.stats_peak, failed, actions
     )
 }
 
@@ -198,11 +204,13 @@ fn handle_cgroup_exit(words: &[&str]) -> String {
         parse_bool01(words[3]),
         parse_bool01(words[4]),
         parse_bool01(words[5]),
-        parse_u64(words[6]),
+        parse_bool01(words[6]),
+        parse_u64(words[7]),
     );
     let ws = if dec.write_stats { 1 } else { 0 };
     let oom = if dec.stats_oom { 1 } else { 0 };
-    format!("{} {} {} {}", dec.exit_code, ws, oom, dec.stats_peak)
+    let to = if dec.stats_timed_out { 1 } else { 0 };
+    format!("{} {} {} {} {}", dec.exit_code, ws, oom, to, dec.stats_peak)
 }
 
 fn handle_admit(sections: &[&str]) -> String {
@@ -353,22 +361,28 @@ mod tests {
         assert_eq!(dispatch_line("DESC 5 | 5:6:1:100 6:5:1:200 7:6:1:300"), "6 7");
         assert_eq!(dispatch_line("DESC 0 -1 | 1:0:1:100 -2:1:1:100 2:1:1:200"), "EMPTY");
         assert_eq!(dispatch_line("DESC -1 5 | -2:5:1:100 0:5:1:100 6:5:1:200"), "6");
-        assert_eq!(dispatch_line("PSS 4096 - 20 20 0 0"), "4096");
-        assert_eq!(dispatch_line("PSS 4096 10 20 10 0 5"), "25600");
-        assert_eq!(dispatch_line("PSS 4096 30 5 65 40 40"), "30720");
-        assert_eq!(dispatch_line("PSS 4096 60 20 100 10 40"), "51200");
+        assert_eq!(dispatch_line("PSS 4096 - 20 20 0 0"), "4096 4096");
+        assert_eq!(dispatch_line("PSS 4096 10 20 10 0 5"), "25600 25600");
+        assert_eq!(dispatch_line("PSS 4096 30 5 65 40 40"), "5120 30720");
+        assert_eq!(dispatch_line("PSS 4096 60 20 100 10 40"), "40960 51200");
         assert_eq!(dispatch_line("LIVE 1 3 1"), "1");
         assert_eq!(dispatch_line("LIVE 1 1 1"), "0");
         assert_eq!(
-            dispatch_line("WATCHDOG 1000 0 1 1 5000 | P:800:700 P:1500:1200 E"),
-            "99 1 1 1200 1 C,K,E"
+            dispatch_line("WATCHDOG 1000 0 1 1 1 5000 | P:800:700 P:1500:1200 E"),
+            "99 1 1 0 1200 1 C,K,E"
         );
         assert_eq!(
-            dispatch_line("WATCHDOG 1000 0 0 1 5000 | P:400:400 E"),
-            "125 0 0 1000 1 C,E"
+            dispatch_line("WATCHDOG 1000 0 0 1 1 5000 | P:400:400 E"),
+            "125 0 0 0 1000 1 C,E"
         );
-        assert_eq!(dispatch_line("CGROUP_EXIT 0 -9 0 0 1 0"), "137 0 0 0");
-        assert_eq!(dispatch_line("CGROUP_EXIT 0 0 0 0 1 0"), "125 0 0 0");
+        assert_eq!(
+            dispatch_line("WATCHDOG 1000 0 0 1 1 5000 | P:400:400"),
+            "124 1 0 1 1000 0 C"
+        );
+        assert_eq!(dispatch_line("CGROUP_EXIT 0 -9 0 0 0 1 0"), "137 0 0 0 0");
+        assert_eq!(dispatch_line("CGROUP_EXIT 0 0 0 0 0 1 0"), "125 0 0 0 0");
+        assert_eq!(dispatch_line("CGROUP_EXIT 0 0 0 0 1 1 0"), "124 0 0 1 0");
+        assert_eq!(dispatch_line("CGROUP_EXIT 1 0 0 0 1 1 50"), "124 1 0 1 50");
         assert_eq!(
             dispatch_line("ADMIT 1000 5000 1000 400 100 | | | 1:500:0:- 2:100:0:- 3:901:0:-"),
             "BUDGET 300 0 300 | DEC 3:RI | REM 1:1000 2:-"

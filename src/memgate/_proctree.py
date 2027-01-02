@@ -6,6 +6,7 @@ import contextlib
 import errno
 import os
 import signal
+import threading
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from typing import NamedTuple
 
@@ -125,22 +126,111 @@ def _read_environ(pid: str) -> bytes:
     return b""
 
 
+class _ChildrenUnsupported(Exception):
+    pass
+
+
+_SUBTREE_PASSES = 4
+
+
+def _parse_process(pid: str) -> tuple[Process, bool]:
+    buf = read_bytes(f"/proc/{pid}/status")
+    parent = find_int(buf, b"\nPPid:") or 0
+    leader_zombie = b"\nState:\tZ" in buf
+    zombie = leader_zombie
+    if zombie and (find_int(buf, b"\nThreads:") or 1) > 1:
+        task_buf = _live_task_status(pid)
+        if task_buf is not None:
+            buf, zombie = task_buf, False
+    fields = (b"\nRssAnon:", b"\nRssShmem:")
+    rss = sum(find_int(buf, field) or 0 for field in fields) * 1024
+    return Process(parent, zombie, rss), leader_zombie
+
+
+def _children_supported() -> bool:
+    try:
+        read_bytes(f"/proc/self/task/{threading.get_native_id()}/children")
+    except (FileNotFoundError, PermissionError):
+        return False
+    return True
+
+
+def _read_task_children(pid: int, *, is_root: bool) -> tuple[list[int], bool]:
+    self_tid = (
+        str(threading.get_native_id()) if is_root and pid == os.getpid() else None
+    )
+    try:
+        tids = [t for t in os.listdir(f"/proc/{pid}/task") if t.isdigit()]
+    except (FileNotFoundError, ProcessLookupError):
+        if is_root:
+            raise
+        return [], True
+    kids: list[int] = []
+    unstable = False
+    for tid in tids:
+        try:
+            raw = read_bytes(f"/proc/{pid}/task/{tid}/children")
+        except (FileNotFoundError, ProcessLookupError):
+            if tid == self_tid or (is_root and not _children_supported()):
+                raise _ChildrenUnsupported from None
+            unstable = True
+            continue
+        except PermissionError:
+            if tid == self_tid or (is_root and not _children_supported()):
+                raise _ChildrenUnsupported from None
+            raise
+        kids.extend(int(tok) for tok in raw.split())
+    return kids, unstable
+
+
 def processes() -> dict[int, Process]:
     procs: dict[int, Process] = {}
     for name in os.listdir("/proc"):
         if name.isdigit():
             with contextlib.suppress(OSError):
-                buf = read_bytes(f"/proc/{name}/status")
-                parent = find_int(buf, b"\nPPid:") or 0
-                zombie = b"\nState:\tZ" in buf
-                if zombie and (find_int(buf, b"\nThreads:") or 1) > 1:
-                    task_buf = _live_task_status(name)
-                    if task_buf is not None:
-                        buf, zombie = task_buf, False
-                fields = (b"\nRssAnon:", b"\nRssShmem:")
-                rss = sum(find_int(buf, field) or 0 for field in fields) * 1024
-                procs[int(name)] = Process(parent, zombie, rss)
+                procs[int(name)] = _parse_process(name)[0]
     return procs
+
+
+def subtree(root: int) -> dict[int, Process]:
+    """Return every descendant of root via /proc task children, or fall back to processes()."""
+    if root <= 0:
+        return {}
+    try:
+        prev_pids: set[int] | None = None
+        for _ in range(_SUBTREE_PASSES):
+            found: dict[int, Process] = {}
+            accepted = {root}
+            root_kids, unstable = _read_task_children(root, is_root=True)
+            pending = list(root_kids)
+            while pending:
+                pid = pending.pop()
+                if pid <= 0 or pid in accepted:
+                    continue
+                try:
+                    proc, leader_zombie = _parse_process(str(pid))
+                except (FileNotFoundError, ProcessLookupError):
+                    unstable = True
+                    continue
+                if proc.parent not in accepted:
+                    continue
+                found[pid] = proc
+                accepted.add(pid)
+                if leader_zombie:
+                    unstable = True
+                if not proc.zombie:
+                    kids, kid_unstable = _read_task_children(pid, is_root=False)
+                    unstable = unstable or kid_unstable
+                    pending.extend(kids)
+            root_kids_after, root_unstable = _read_task_children(root, is_root=True)
+            grew = root_unstable or not (set(root_kids_after) <= accepted)
+            if not grew and (not unstable or set(found) == prev_pids):
+                return found
+            prev_pids = set(found)
+    except _ChildrenUnsupported:
+        pass
+    procs = processes()
+    return {pid: procs[pid] for pid in descendants([root], procs)}
 
 
 def _descendants_from_children(

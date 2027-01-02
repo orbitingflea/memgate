@@ -38,6 +38,8 @@ pip install .
 memgated --reserve 15%
 memrun --mem 2G -- pytest -q
 memrun --status
+memrun --status --format text
+memrun --status --format prometheus
 ```
 
 ## License

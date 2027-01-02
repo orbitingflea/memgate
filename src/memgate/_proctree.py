@@ -6,7 +6,7 @@ import contextlib
 import errno
 import os
 import signal
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from typing import NamedTuple
 
 from memgate.common import UID, UNIT_RE, find_int, read_bytes
@@ -62,6 +62,23 @@ def _pidfd_supported() -> bool:
     finally:
         os.close(fd)
     return True
+
+
+def _open_pidfd(pid: int) -> int | None:
+    try:
+        return os.pidfd_open(pid)
+    except OSError as e:
+        if e.errno in (errno.EMFILE, errno.ENFILE):
+            raise
+        return None
+
+
+def _kill_pidfd(fd: int) -> None:
+    try:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+    finally:
+        os.close(fd)
 
 
 def _children(procs: Mapping[int, Process]) -> dict[int, list[int]]:
@@ -217,45 +234,46 @@ class TaggedJob(NamedTuple):
                         tagged.add(int(name))
         return tagged
 
-    def _kill_subtree(
-        self,
-        pid: int,
-        fd: int,
-        start: int,
-        children: Mapping[int, list[int]],
-        seen: set[int],
-    ) -> None:
+    def _pin_root(self, pid: int, tag: bytes) -> tuple[int, int] | None:
+        fd = _open_pidfd(pid)
+        if fd is None:
+            return None
         try:
-            for child in children.get(pid, ()):
-                if child <= 0 or child in seen:
-                    continue
-                try:
-                    child_fd = os.pidfd_open(child)
-                except OSError as e:
-                    if e.errno in (errno.EMFILE, errno.ENFILE):
-                        raise
-                    continue
-                try:
-                    stat = _stat_info(child)
-                    verified = (
-                        stat is not None
-                        and stat[0] == pid
-                        and stat[1] >= start
-                        and _pidfd_alive(fd)
-                    )
-                except BaseException:
-                    os.close(child_fd)
-                    raise
-                if not verified:
-                    os.close(child_fd)
-                    continue
-                assert stat is not None
-                seen.add(child)
-                self._kill_subtree(child, child_fd, stat[1], children, seen)
-        finally:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            raw = _read_environ(str(pid))
+            stat = _stat_info(pid)
+            if tag in b"\0" + raw and stat is not None and _pidfd_alive(fd):
+                return fd, stat[1]
+        except OSError as e:
             os.close(fd)
+            if e.errno in (errno.EMFILE, errno.ENFILE):
+                raise
+            return None
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+        return None
+
+    def _pin_child(
+        self, child: int, parent: int, parent_fd: int, parent_start: int
+    ) -> tuple[int, int] | None:
+        fd = _open_pidfd(child)
+        if fd is None:
+            return None
+        try:
+            stat = _stat_info(child)
+            if (
+                stat is not None
+                and stat[0] == parent
+                and stat[1] >= parent_start
+                and _pidfd_alive(parent_fd)
+            ):
+                return fd, stat[1]
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+        return None
 
     def _measure(self, *roots: int) -> int:
         tagged, procs = self._tagged(), processes()
@@ -279,35 +297,58 @@ class TaggedJob(NamedTuple):
         children = _children(procs)
         tag = self._tag()
         seen: set[int] = set()
+        rejected: set[int] = set()
+        stack: list[tuple[int, int, int, Iterator[int]]] = []
+        active_child: int | None = None
         try:
-            for pid in tagged:
-                if pid <= 0 or pid in seen:
+            for root in tagged:
+                if root <= 0 or root in seen or root in rejected:
                     continue
-                try:
-                    fd = os.pidfd_open(pid)
-                except OSError as e:
-                    if e.errno in (errno.EMFILE, errno.ENFILE):
-                        raise
+                pinned = self._pin_root(root, tag)
+                if pinned is None:
+                    rejected.add(root)
                     continue
-                try:
-                    raw = _read_environ(str(pid))
-                    stat = _stat_info(pid)
-                    verified = (
-                        tag in b"\0" + raw and stat is not None and _pidfd_alive(fd)
+                seen.add(root)
+                stack.append((root, pinned[0], pinned[1], iter(children.get(root, ()))))
+                while stack:
+                    parent, parent_fd, parent_start, pending = stack[-1]
+                    child = next(pending, None)
+                    if child is None:
+                        stack.pop()
+                        _kill_pidfd(parent_fd)
+                        continue
+                    if child <= 0 or child in seen or child in rejected:
+                        continue
+                    active_child = child
+                    pinned_child = self._pin_child(
+                        child, parent, parent_fd, parent_start
                     )
-                except OSError as e:
-                    os.close(fd)
-                    if e.errno in (errno.EMFILE, errno.ENFILE):
-                        raise
-                    continue
-                except BaseException:
-                    os.close(fd)
-                    raise
-                if not verified:
-                    os.close(fd)
-                    continue
-                assert stat is not None
-                seen.add(pid)
-                self._kill_subtree(pid, fd, stat[1], children, seen)
-        except (OSError, RecursionError):
-            kill((tagged | descendants(tagged, procs)) - seen)
+                    active_child = None
+                    if pinned_child is None:
+                        rejected.add(child)
+                        continue
+                    seen.add(child)
+                    stack.append(
+                        (
+                            child,
+                            pinned_child[0],
+                            pinned_child[1],
+                            iter(children.get(child, ())),
+                        )
+                    )
+        except OSError:
+            fallback_roots: set[int] = set()
+            if active_child is not None:
+                fallback_roots.add(active_child)
+            while stack:
+                _, fd, _, pending = stack.pop()
+                fallback_roots.update(pending)
+                _kill_pidfd(fd)
+            blocked = seen | rejected
+            fallback_roots = (fallback_roots | tagged) - blocked
+            unblocked = {p: proc for p, proc in procs.items() if p not in blocked}
+            kill(fallback_roots | descendants(fallback_roots, unblocked))
+        finally:
+            while stack:
+                _, fd, _, _ = stack.pop()
+                os.close(fd)

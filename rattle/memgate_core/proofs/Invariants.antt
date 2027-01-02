@@ -1,0 +1,84 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, min, not, true, ℕ, ◌&&◌,
+    ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌>◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.memgate_core.crate.given use
+    admission-compute_budget-given,
+    admission-step_queue-given,
+    admission-sweep_dying-given,
+    proctree-contains_u64-given,
+    proctree-descendants-given
+from Rattle.memgate_core.specs.Admission use
+    all_within_limit, decisions_sound, head_fit_cleared, job_ids, keep_dying, possible_ids,
+    sat_add_nat, sum_active_occ_sat, sum_admitted, sum_dying_occ_sat, sum_unused_sat
+from Rattle.memgate_core.specs.Proctree use IsClosedPrefix, Reachable, mem_u64, no_dups, unfound_count
+from native.List use drop
+
+abbrev pub proctree-contains_u64 {𝓁} : proctree-contains_u64-given {𝓁, _}
+proctree-contains_u64 = record {
+  loop-x = λ now. mem_u64 now.target now.xs.now ≡ mem_u64 now.target now.x-iterator;
+}
+
+abbrev pub proctree-descendants {𝓁} : proctree-descendants-given {𝓁, _}
+proctree-descendants = record {
+  outer = λ now.
+    ((p : ℕ) → mem_u64 p now.found ≡ true → 0 < p) ×
+    ((p : ℕ) → mem_u64 p now.found ≡ true → mem_u64 p now.roots.now ≡ false) ×
+    (no_dups now.found ≡ true) ×
+    ((p : ℕ) → mem_u64 p now.found ≡ true → Reachable now.roots.now now.procs.now p) ×
+    (now.added ≡ false → IsClosedPrefix now.roots.now now.procs.now now.found (length now.procs.now));
+  outer-measure = λ now. 2 * unfound_count now.procs now.found + cond now.added 1 0;
+  scan = λ now.
+    (now.i ≤ length now.procs.now) ×
+    ((p : ℕ) → mem_u64 p now.found ≡ true → 0 < p) ×
+    ((p : ℕ) → mem_u64 p now.found ≡ true → mem_u64 p now.roots.now ≡ false) ×
+    (no_dups now.found ≡ true) ×
+    ((p : ℕ) → mem_u64 p now.found ≡ true → Reachable now.roots.now now.procs.now p) ×
+    (now.added ≡ false → IsClosedPrefix now.roots.now now.procs.now now.found now.i) ×
+    (unfound_count now.procs.now now.found ≤ unfound_count now.procs.now now.found-initial) ×
+    (now.added ≡ true → unfound_count now.procs.now now.found < unfound_count now.procs.now now.found-initial);
+  scan-measure = λ now. length now.procs - now.i;
+}
+
+abbrev pub admission-compute_budget {𝓁} : admission-compute_budget-given {𝓁, _}
+admission-compute_budget = record {
+  loop-s = λ now.
+    (sat_add_nat now.unused (sum_unused_sat now.s-iterator) ≡ sum_unused_sat now.active.now) ×
+    (sat_add_nat now.active_occ (sum_active_occ_sat now.s-iterator) ≡ sum_active_occ_sat now.active.now);
+  loop-d = λ now.
+    sat_add_nat now.dying_occ (sum_dying_occ_sat now.d-iterator) ≡ sum_dying_occ_sat now.dying.now;
+}
+
+abbrev pub admission-step_queue {𝓁} : admission-step_queue-given {𝓁, _}
+admission-step_queue = record {
+  pass1 = λ now.
+    (length now.decisions + length now.possible + length now.pass1-iterator ≡ length now.queue.now) ×
+    (all_within_limit now.limit now.possible ≡ true) ×
+    (sum_admitted now.decisions ≡ 0) ×
+    (decisions_sound now.limit now.budget.now.max_claim now.decisions ≡ true) ×
+    (job_ids now.possible ++ possible_ids now.limit now.pass1-iterator ≡ possible_ids now.limit now.queue.now);
+  pass2 = λ now.
+    (now.idx ≤ length now.possible) ×
+    (length now.decisions + (length now.possible - now.idx) ≡ length now.queue.now) ×
+    (now.remaining ≡ []) ×
+    (now.rem_budget + sum_admitted now.decisions ≡ now.budget.now.admissible) ×
+    (decisions_sound now.limit now.budget.now.max_claim now.decisions ≡ true);
+  pass2-measure = λ now. length now.possible - now.idx;
+  tail = λ now.
+    (now.idx ≤ length now.possible) ×
+    (length now.decisions + length now.remaining + (length now.possible - now.idx) ≡ length now.queue.now) ×
+    (all_within_limit now.limit now.remaining ≡ true) ×
+    (head_fit_cleared now.budget.now.max_claim now.remaining ≡ true) ×
+    (now.rem_budget + sum_admitted now.decisions ≡ now.budget.now.admissible) ×
+    (decisions_sound now.limit now.budget.now.max_claim now.decisions ≡ true) ×
+    ((k : ℕ) × (job_ids now.remaining ++ job_ids (drop now.idx now.possible) ≡ drop k (possible_ids now.limit now.queue.now))) ×
+    (now.idx < length now.possible → 0 < length now.remaining);
+  tail-measure = λ now. length now.possible - now.idx;
+}
+
+abbrev pub admission-sweep_dying {𝓁} : admission-sweep_dying-given {𝓁, _}
+admission-sweep_dying = record {
+  sweep = λ now. now.kept ++ keep_dying now.now_ms now.sweep-iterator ≡ keep_dying now.now_ms now.dying.now;
+}

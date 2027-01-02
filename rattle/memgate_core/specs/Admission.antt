@@ -1,0 +1,111 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, max, min, not, true, ℕ, ◌&&◌,
+    ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.memgate_core.types use
+    admission-Decision as Decision,
+    admission-DecisionKind as DecisionKind,
+    admission-DyingEntry as DyingEntry,
+    admission-DyingSample as DyingSample,
+    admission-QueueJob as QueueJob,
+    admission-ScopeSample as ScopeSample
+from native.List use drop, get_elem?
+
+abbrev pub U64_MAX : ℕ
+U64_MAX = 2 ^ 64 - 1
+
+abbrev pub sat_add_nat : ℕ → ℕ → ℕ
+sat_add_nat a b = min (a + b) U64_MAX
+
+abbrev pub sum_nat : List ℕ → ℕ
+sum_nat [] = 0
+sum_nat (x ∷ xs) = x + sum_nat xs
+
+abbrev pub sum_claims : List ScopeSample → ℕ
+sum_claims [] = 0
+sum_claims (s ∷ rest) = s.claim + sum_claims rest
+
+abbrev pub sum_unused_exact : List ScopeSample → ℕ
+sum_unused_exact [] = 0
+sum_unused_exact (s ∷ rest) = (s.claim - min s.job_before s.job_after) + sum_unused_exact rest
+
+abbrev pub sum_unused_sat : List ScopeSample → ℕ
+sum_unused_sat [] = 0
+sum_unused_sat (s ∷ rest) = sat_add_nat (s.claim - min s.job_before s.job_after) (sum_unused_sat rest)
+
+abbrev pub sum_active_occ_exact : List ScopeSample → ℕ
+sum_active_occ_exact [] = 0
+sum_active_occ_exact (s ∷ rest) = max s.scope_before s.scope_after + sum_active_occ_exact rest
+
+abbrev pub sum_dying_occ_exact : List DyingSample → ℕ
+sum_dying_occ_exact [] = 0
+sum_dying_occ_exact (d ∷ rest) = max d.scope_before d.scope_after + sum_dying_occ_exact rest
+
+abbrev pub sum_active_occ_sat : List ScopeSample → ℕ
+sum_active_occ_sat [] = 0
+sum_active_occ_sat (s ∷ rest) = sat_add_nat (max s.scope_before s.scope_after) (sum_active_occ_sat rest)
+
+abbrev pub sum_dying_occ_sat : List DyingSample → ℕ
+sum_dying_occ_sat [] = 0
+sum_dying_occ_sat (d ∷ rest) = sat_add_nat (max d.scope_before d.scope_after) (sum_dying_occ_sat rest)
+
+-- Pairwise bracketing assumptions for unbounded reserve safety & no false refusal.
+abbrev pub JobsBracketed : List ScopeSample → List ℕ → Type 0
+JobsBracketed [] [] = ℕ → ℕ
+JobsBracketed (s ∷ ss) (m ∷ ms) = (min s.job_before s.job_after ≤ m) × JobsBracketed ss ms
+JobsBracketed [] (_ ∷ _) = ⊥
+JobsBracketed (_ ∷ _) [] = ⊥
+
+abbrev pub ScopesBracketed : List ScopeSample → List ℕ → Type 0
+ScopesBracketed [] [] = ℕ → ℕ
+ScopesBracketed (s ∷ ss) (m ∷ ms) = (m ≤ max s.scope_before s.scope_after) × ScopesBracketed ss ms
+ScopesBracketed [] (_ ∷ _) = ⊥
+ScopesBracketed (_ ∷ _) [] = ⊥
+
+abbrev pub DyingBracketed : List DyingSample → List ℕ → Type 0
+DyingBracketed [] [] = ℕ → ℕ
+DyingBracketed (d ∷ ds) (m ∷ ms) = (m ≤ max d.scope_before d.scope_after) × DyingBracketed ds ms
+DyingBracketed [] (_ ∷ _) = ⊥
+DyingBracketed (_ ∷ _) [] = ⊥
+
+abbrev pub sum_admitted : List Decision → ℕ
+sum_admitted [] = 0
+sum_admitted (d ∷ rest) =
+  elim d.kind [
+    DecisionKind.Admitted ↦ d.mem + sum_admitted rest
+  | DecisionKind.RefusedImpossible ↦ sum_admitted rest
+  | DecisionKind.RefusedUnfit ↦ sum_admitted rest
+  ]
+
+abbrev pub all_within_limit : ℕ → List QueueJob → Bool
+all_within_limit _ [] = true
+all_within_limit limit (j ∷ rest) = not (ltb limit j.mem) && all_within_limit limit rest
+
+abbrev pub decisions_sound : ℕ → ℕ → List Decision → Bool
+decisions_sound _ _ [] = true
+decisions_sound limit max_claim (d ∷ rest) =
+  let ok : Bool = elim d.kind [
+    DecisionKind.Admitted ↦ true
+  | DecisionKind.RefusedImpossible ↦ ltb limit d.mem
+  | DecisionKind.RefusedUnfit ↦ ltb max_claim d.mem
+  ] in
+  ok && decisions_sound limit max_claim rest
+
+abbrev pub possible_ids : ℕ → List QueueJob → List ℕ
+possible_ids _ [] = []
+possible_ids limit (j ∷ rest) =
+  cond (ltb limit j.mem) (possible_ids limit rest) (j.id ∷ possible_ids limit rest)
+
+abbrev pub job_ids : List QueueJob → List ℕ
+job_ids [] = []
+job_ids (j ∷ rest) = j.id ∷ job_ids rest
+
+abbrev pub head_fit_cleared : ℕ → List QueueJob → Bool
+head_fit_cleared _ [] = true
+head_fit_cleared max_claim (h ∷ _) =
+  cond (ltb max_claim h.mem) true (elim h.unfit_since_ms [ None ↦ true | Some _ ↦ false ])
+
+abbrev pub keep_dying : ℕ → List DyingEntry → List DyingEntry
+keep_dying _ [] = []
+keep_dying now_ms (d ∷ rest) =
+  cond (ltb now_ms d.deadline_ms) (d ∷ keep_dying now_ms rest) (keep_dying now_ms rest)

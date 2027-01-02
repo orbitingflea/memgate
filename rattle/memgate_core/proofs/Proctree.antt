@@ -1,0 +1,139 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Proctree ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, ltb, min, not, refl,
+    true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌>◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.memgate_core.crate.needs use
+    proctree-descendants-returns-clause-closed-goal,
+    proctree-descendants-scan-preserved-goal
+from Rattle.memgate_core.specs.Proctree use
+    IsClosed, IsClosedPrefix, Reachable, mem_u64, no_dups, reach_root, reach_step, unfound_count
+from Rattle.memgate_core.types use proctree-ProcEntry as ProcEntry
+from native.List use get_elem?
+from std.Bool use false≢true
+from std.Path use subst, sym, ◌∙◌
+
+pub mem_u64-snoc : (p y : ℕ) (xs : List ℕ) → mem_u64 p (xs ++ [ y ]) ≡ (mem_u64 p xs || eqb y p)
+mem_u64-snoc _ _ [] = grind_qf
+mem_u64-snoc p y (x ∷ rest) = grind_qf (mem_u64-snoc p y rest)
+
+pub no_dups-snoc : (xs : List ℕ) (y : ℕ) → no_dups xs ≡ true → mem_u64 y xs ≡ false → no_dups (xs ++ [ y ]) ≡ true
+no_dups-snoc [] _ _ _ = refl
+no_dups-snoc (x ∷ rest) y h_nd h_mem =
+  grind_qf (mem_u64-snoc x y rest, no_dups-snoc rest y (grind_qf only (h_nd)) (grind_qf only (h_mem)))
+
+pub unfound_count-snoc-le : (procs : List ProcEntry) (found : List ℕ) (y : ℕ) →
+  unfound_count procs (found ++ [ y ]) ≤ unfound_count procs found
+unfound_count-snoc-le [] _ _ = omega
+unfound_count-snoc-le (e ∷ rest) found y =
+  grind_qf (mem_u64-snoc e.pid y found, unfound_count-snoc-le rest found y)
+
+pub unfound_count-snoc-lt : (procs : List ProcEntry) (found : List ℕ) (i : ℕ) (e : ProcEntry) →
+  get_elem? procs i ≡ Some e →
+  mem_u64 e.pid found ≡ false →
+  unfound_count procs (found ++ [ e.pid ]) < unfound_count procs found
+unfound_count-snoc-lt [] _ zero _ h_at _ = absurd (grind_qf only (h_at))
+unfound_count-snoc-lt [] _ (suc _) _ h_at _ = absurd (grind_qf only (h_at))
+unfound_count-snoc-lt (x ∷ rest) found zero e h_at h_miss =
+  grind_qf (mem_u64-snoc x.pid e.pid found, unfound_count-snoc-le rest found e.pid)
+unfound_count-snoc-lt (x ∷ rest) found (suc k) e h_at h_miss =
+  grind_qf (mem_u64-snoc x.pid e.pid found, unfound_count-snoc-lt rest found k e h_at h_miss)
+
+-- Completeness theorem: any fixed-point closed set contains every reachable descendant.
+pub closed_implies_complete : (roots : List ℕ) (procs : List ProcEntry) (found : List ℕ) →
+  IsClosed roots procs found →
+  (p : ℕ) → Reachable roots procs p → mem_u64 p found ≡ true
+closed_implies_complete roots procs found h_closed _ (reach_root i e h_at h_pos h_not_root h_ppos h_in_root) =
+  h_closed i e h_at h_pos h_not_root h_ppos (inl h_in_root)
+closed_implies_complete roots procs found h_closed _ (reach_step i e h_at h_pos h_not_root h_ppos prev) =
+  h_closed i e h_at h_pos h_not_root h_ppos (inr (closed_implies_complete roots procs found h_closed e.ppid prev))
+
+pub proctree-descendants-returns-clause-closed {𝓁} : proctree-descendants-returns-clause-closed-goal {𝓁}
+proctree-descendants-returns-clause-closed known j e h_at h_pos h_not_root h_ppos h_par =
+  known.outer.invariant.4 known.outer-test.is j e (at_bound known.args.procs.now j h_at) h_at h_pos h_not_root h_ppos h_par
+
+pub proctree-descendants-scan-preserved {𝓁} : proctree-descendants-scan-preserved-goal {𝓁}
+proctree-descendants-scan-preserved known =
+  let inv = known.scan.invariant in
+  elim known.after-if-pid-gt0.branch [
+    inl way ↦
+      let eq_found : known.after-if-pid-gt0.found ≡ known.scan.found ++ [ known.element-procs.value.pid ] =
+            way.found-is ∙ way.push.ensures.value in
+      let e = known.element-procs.value in
+      let h_not_found : mem_u64 e.pid known.scan.found ≡ false =
+            grind_qf only (way.deref.ensures.value, way.contains_u64-then-not-contains_u64.ensures.value, way.if-not-contains_u64-then-not-contains_u64.is) in
+      let h_not_root : mem_u64 e.pid known.args.roots.now ≡ false =
+            grind_qf only (way.contains_u64.ensures.value, way.if-not-contains_u64.is) in
+      let h_reach_e : Reachable known.args.roots.now known.args.procs.now e.pid =
+            elim way.after-if-contains_u64.branch [
+              inl w1 ↦
+                reach_root known.scan.i e known.element-procs.is way.if-pid-gt0.is h_not_root way.if-ppid-gt0.is
+                  (grind_qf only (way.contains_u64-then-ppid-gt0.ensures.value, w1.if-contains_u64.is))
+            | inr w2 ↦
+                let h_ppid_in : mem_u64 e.ppid known.scan.found ≡ true =
+                      grind_qf only (w2.deref-else-contains_u64.ensures.value, w2.contains_u64-else-contains_u64.ensures.value, w2.if-contains_u64-else-contains_u64.is) in
+                reach_step known.scan.i e known.element-procs.is way.if-pid-gt0.is h_not_root way.if-ppid-gt0.is
+                  (inv.4 e.ppid h_ppid_in)
+            ] in
+      let h_lt : unfound_count known.args.procs.now (known.scan.found ++ [ e.pid ]) < unfound_count known.args.procs.now known.scan.found =
+            unfound_count-snoc-lt known.args.procs.now known.scan.found known.scan.i e known.element-procs.is h_not_found in
+      (
+        omega only (known.scan-test.is, known.len.ensures.value, known.i.is),
+        λ p h_in.
+          let h_or : (mem_u64 p known.scan.found ≡ true) ⊎ (p ≡ e.pid) =
+                grind_qf only (eq_found, h_in, mem_u64-snoc p e.pid known.scan.found) in
+          elim h_or [ inl h_old ↦ inv.1 p h_old | inr h_eq ↦ grind_qf only (h_eq, way.if-pid-gt0.is) ],
+        λ p h_in.
+          let h_or : (mem_u64 p known.scan.found ≡ true) ⊎ (p ≡ e.pid) =
+                grind_qf only (eq_found, h_in, mem_u64-snoc p e.pid known.scan.found) in
+          elim h_or [ inl h_old ↦ inv.2 p h_old | inr h_eq ↦ grind_qf only (h_eq, h_not_root) ],
+        grind_qf only (eq_found, no_dups-snoc known.scan.found e.pid inv.3 h_not_found),
+        λ p h_in.
+          let h_or : (mem_u64 p known.scan.found ≡ true) ⊎ (p ≡ e.pid) =
+                grind_qf only (eq_found, h_in, mem_u64-snoc p e.pid known.scan.found) in
+          elim h_or [
+            inl h_old ↦ inv.4 p h_old
+          | inr h_eq ↦ subst (λ x. Reachable known.args.roots.now known.args.procs.now x) (sym h_eq) h_reach_e
+          ],
+        λ h_false. absurd (false≢true (sym h_false ∙ way.added-is)),
+        grind_qf only (eq_found, h_lt, inv.6),
+        λ _. grind_qf only (eq_found, h_lt, inv.6)
+      )
+  | inr way ↦
+      (
+        omega only (known.scan-test.is, known.len.ensures.value, known.i.is),
+        λ p h_in. inv.1 p (grind_qf only (way.found-is, h_in)),
+        λ p h_in. inv.2 p (grind_qf only (way.found-is, h_in)),
+        grind_qf only (way.found-is, inv.3),
+        λ p h_in. inv.4 p (grind_qf only (way.found-is, h_in)),
+        λ h_false j e h_j h_at h_pos h_not_root h_ppos h_par.
+          let h_scan_false : known.scan.added ≡ false = sym way.added-is ∙ h_false in
+          let h_cases : (j < known.scan.i) ⊎ (j ≡ known.scan.i) = omega only (h_j, known.i.is) in
+          elim h_cases [
+            inl h_lt ↦
+              let h_par_old : (mem_u64 e.ppid known.args.roots.now ≡ true) ⊎ (mem_u64 e.ppid known.scan.found ≡ true) =
+                    elim h_par [ inl hr ↦ inl hr | inr hf ↦ inr (grind_qf only (way.found-is, hf)) ] in
+              grind_qf only (way.found-is, inv.5 h_scan_false j e h_lt h_at h_pos h_not_root h_ppos h_par_old)
+          | inr h_eq ↦
+              let h_e_eq : e ≡ known.element-procs.value =
+                    grind_qf only (h_eq, h_at, known.element-procs.is) in
+              elim way.not-then-pid-gt0.branch [
+                inl w1 ↦ absurd (grind_qf only (h_e_eq, h_pos, w1.if-pid-gt0.is))
+              | inr (inl w2) ↦ absurd (grind_qf only (h_e_eq, h_not_root, w2.contains_u64.ensures.value, w2.if-not-contains_u64.is))
+              | inr (inr (inl w3)) ↦
+                  grind_qf only (way.found-is, h_e_eq, w3.deref.ensures.value, w3.contains_u64-then-not-contains_u64.ensures.value, w3.if-not-contains_u64-then-not-contains_u64.is)
+              | inr (inr (inr (inl w4))) ↦ absurd (grind_qf only (h_e_eq, h_ppos, w4.if-ppid-gt0.is))
+              | inr (inr (inr (inr w5))) ↦
+                  elim h_par [
+                    inl hr ↦ absurd (grind_qf only (h_e_eq, hr, w5.contains_u64-then-ppid-gt0.ensures.value, w5.if-contains_u64.is))
+                  | inr hf ↦ absurd (grind_qf only (way.found-is, h_e_eq, hf, w5.deref-else-contains_u64.ensures.value, w5.contains_u64-else-contains_u64.ensures.value, w5.if-contains_u64-else-contains_u64.is))
+                  ]
+              ]
+          ],
+        grind_qf only (way.found-is, inv.6),
+        λ h_true. grind_qf only (way.found-is, inv.7 (sym way.added-is ∙ h_true))
+      )
+  ]

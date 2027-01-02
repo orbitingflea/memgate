@@ -1,0 +1,443 @@
+//! Verified unbounded bracketing budget, FIFO admission stepper, dying sweep,
+//! and metrics conservation for `memgate._admission`.
+
+use crate::{sat_add, sat_sub};
+
+ghost { use Rattle.memgate_core.specs.Admission as ad };
+ghost { from native.List use drop, get_elem? as item_at };
+
+#[derive(Clone, Copy)]
+pub struct ScopeSample {
+    pub claim: u64,
+    pub job_before: u64,
+    pub job_after: u64,
+    pub scope_before: u64,
+    pub scope_after: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct DyingSample {
+    pub scope_before: u64,
+    pub scope_after: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Budget {
+    pub mem_total: u64,
+    pub mem_available: u64,
+    pub reserve: u64,
+    pub max_claim: u64,
+    pub unused_claims: u64,
+    pub admissible: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct QueueJob {
+    pub id: u64,
+    pub mem: u64,
+    pub queued_ms: u64,
+    pub unfit_since_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub enum DecisionKind {
+    Admitted,
+    RefusedImpossible,
+    RefusedUnfit,
+}
+
+#[derive(Clone, Copy)]
+pub struct Decision {
+    pub id: u64,
+    pub mem: u64,
+    pub kind: DecisionKind,
+}
+
+#[derive(Drop)]
+pub struct StepOutput {
+    pub decisions: Vec<Decision>,
+    pub remaining: Vec<QueueJob>,
+}
+
+#[derive(Clone, Copy)]
+pub struct DyingEntry {
+    pub id: u64,
+    pub deadline_ms: u64,
+}
+
+/// Exact bracketing budget computation matching `Admission._sample_budget()`.
+///
+/// Unbounded theorems in `proofs/Admission.antt` prove:
+/// - `bracketing_reserve_safety`: for arbitrary `n` active scopes under monotone
+///   sampling, any admitted batch within `result.admissible` keeps
+///   `sum(claims) + admit_sum + ext + dying_mid + reserve <= mem_total`.
+/// - `bracketing_no_false_refusal`: for arbitrary `n` active and `m` dying scopes,
+///   any claim with `claim + ext + reserve <= mem_total` satisfies `claim <= result.max_claim`.
+#[total]
+pub fn compute_budget(
+    mem_total: u64,
+    mem_available: u64,
+    reserve: u64,
+    active: &[ScopeSample],
+    dying: &[DyingSample],
+) -> Budget
+    ensures total_preserved { result.mem_total ≡ mem_total }
+    ensures avail_preserved { result.mem_available ≡ mem_available }
+    ensures reserve_clamped { result.reserve ≡ min reserve mem_total }
+    ensures unused_exact { result.unused_claims ≡ ad.sum_unused_sat active.now }
+    ensures max_claim_exact {
+        result.max_claim ≡
+            (min mem_total (ad.sat_add_nat mem_available (ad.sat_add_nat (ad.sum_active_occ_sat active.now) (ad.sum_dying_occ_sat dying.now))))
+            - min reserve mem_total
+    }
+    ensures admissible_exact {
+        result.admissible ≡ (mem_available - ad.sum_unused_sat active.now) - min reserve mem_total
+    }
+{
+    let eff_reserve = if reserve < mem_total { reserve } else { mem_total };
+    let mut unused: u64 = 0;
+    let mut active_occ: u64 = 0;
+    for &s in active {
+        let min_job = if s.job_before < s.job_after { s.job_before } else { s.job_after };
+        let u = sat_sub(s.claim, min_job);
+        unused = sat_add(unused, u);
+        let max_scope = if s.scope_before > s.scope_after { s.scope_before } else { s.scope_after };
+        active_occ = sat_add(active_occ, max_scope);
+    }
+    let mut dying_occ: u64 = 0;
+    for &d in dying {
+        let max_d = if d.scope_before > d.scope_after { d.scope_before } else { d.scope_after };
+        dying_occ = sat_add(dying_occ, max_d);
+    }
+    let occupied = sat_add(active_occ, dying_occ);
+    let avail_plus_occ = sat_add(mem_available, occupied);
+    let capped = if mem_total < avail_plus_occ { mem_total } else { avail_plus_occ };
+    let max_claim = sat_sub(capped, eff_reserve);
+    let admissible = sat_sub(sat_sub(mem_available, unused), eff_reserve);
+    Budget {
+        mem_total,
+        mem_available,
+        reserve: eff_reserve,
+        max_claim,
+        unused_claims: unused,
+        admissible,
+    }
+}
+
+/// Exact two-pass strict FIFO admission stepper matching `Admission.step()`.
+///
+/// Guarantees for arbitrary queue length `n`:
+/// - Conservation: `decisions.len() + remaining.len() == queue.len()`.
+/// - Immediate impossible refusal: no job left in `remaining` exceeds `mem_total - reserve`.
+/// - Batch reserve safety: `sum_admitted(decisions) <= budget.admissible`.
+/// - No false refusal: every `RefusedImpossible` exceeded `mem_total - reserve` and
+///   every `RefusedUnfit` exceeded `budget.max_claim`.
+/// - Strict FIFO: `remaining` job IDs are an exact suffix of fit-possible queue IDs.
+/// - Head hygiene: if `remaining` is non-empty and its head fits `max_claim`, its
+///   `unfit_since_ms` is cleared to `None`.
+#[total]
+pub fn step_queue(
+    now_ms: u64,
+    refuse_grace_ms: u64,
+    budget: &Budget,
+    queue: &[QueueJob],
+) -> StepOutput
+    ensures conservation { length result.decisions + length result.remaining ≡ length queue.now }
+    ensures no_impossible_left {
+        ad.all_within_limit (budget.now.mem_total - budget.now.reserve) result.remaining ≡ true
+    }
+    ensures admitted_within_admissible {
+        ad.sum_admitted result.decisions ≤ budget.now.admissible
+    }
+    ensures no_false_refusal {
+        ad.decisions_sound (budget.now.mem_total - budget.now.reserve) budget.now.max_claim result.decisions ≡ true
+    }
+    ensures head_hygiene {
+        ad.head_fit_cleared budget.now.max_claim result.remaining ≡ true
+    }
+    ensures fifo_suffix {
+        (k : ℕ) × (ad.job_ids result.remaining ≡ drop k (ad.possible_ids (budget.now.mem_total - budget.now.reserve) queue.now))
+    }
+{
+    let limit = sat_sub(budget.mem_total, budget.reserve);
+    let mut decisions: Vec<Decision> = Vec::new();
+    let mut possible: Vec<QueueJob> = Vec::new();
+    'pass1: for &job in queue {
+        if job.mem > limit {
+            decisions.push(Decision {
+                id: job.id,
+                mem: job.mem,
+                kind: DecisionKind::RefusedImpossible,
+            });
+        } else {
+            possible.push(job);
+        }
+    }
+
+    let mut remaining: Vec<QueueJob> = Vec::new();
+    let mut rem_budget = budget.admissible;
+    let mut idx: usize = 0;
+    'pass2: while idx < possible.len() {
+        let mut head = possible[idx];
+        if head.mem > budget.max_claim {
+            let since = match head.unfit_since_ms {
+                Some(t) => t,
+                None => now_ms,
+            };
+            head.unfit_since_ms = Some(since);
+            if now_ms >= since && now_ms - since >= refuse_grace_ms {
+                decisions.push(Decision {
+                    id: head.id,
+                    mem: head.mem,
+                    kind: DecisionKind::RefusedUnfit,
+                });
+                idx += 1;
+            } else {
+                remaining.push(head);
+                idx += 1;
+                break;
+            }
+        } else {
+            head.unfit_since_ms = None;
+            if head.mem > rem_budget {
+                remaining.push(head);
+                idx += 1;
+                break;
+            } else {
+                rem_budget = rem_budget - head.mem;
+                decisions.push(Decision {
+                    id: head.id,
+                    mem: head.mem,
+                    kind: DecisionKind::Admitted,
+                });
+                idx += 1;
+            }
+        }
+    }
+    'tail: while idx < possible.len() {
+        remaining.push(possible[idx]);
+        idx += 1;
+    }
+
+    StepOutput { decisions, remaining }
+}
+
+/// Sweep dying scopes whose `KILL_WINDOW` deadline has elapsed.
+#[total]
+pub fn sweep_dying(now_ms: u64, dying: &[DyingEntry]) -> Vec<DyingEntry>
+    ensures { result ≡ ad.keep_dying now_ms dying.now }
+{
+    let mut kept: Vec<DyingEntry> = Vec::new();
+    'sweep: for &d in dying {
+        if now_ms < d.deadline_ms {
+            kept.push(d);
+        }
+    }
+    kept
+}
+
+/// Job accounting metrics with proved conservation invariants:
+/// - `admitted == released + running`
+/// - `submitted == queued + admitted + refused + cancelled`
+#[derive(Drop)]
+pub struct MetricsState {
+    pub submitted: u64,
+    pub queued: u64,
+    pub running: u64,
+    pub admitted: u64,
+    pub refused: u64,
+    pub released: u64,
+    pub cancelled: u64,
+    ghost run_conservation: { admitted ≡ released + running },
+    ghost total_conservation: { submitted ≡ queued + admitted + refused + cancelled },
+}
+
+impl MetricsState {
+    #[total]
+    pub fn new() -> MetricsState
+        ensures {
+            result.submitted ≡ 0
+                × result.queued ≡ 0
+                × result.running ≡ 0
+                × result.admitted ≡ 0
+                × result.refused ≡ 0
+                × result.released ≡ 0
+                × result.cancelled ≡ 0
+        }
+    {
+        MetricsState {
+            submitted: 0,
+            queued: 0,
+            running: 0,
+            admitted: 0,
+            refused: 0,
+            released: 0,
+            cancelled: 0,
+        }
+    }
+
+    #[total]
+    pub fn on_submit(&mut self)
+        requires { self.old.submitted < 2 ^ 64 - 1 }
+        ensures {
+            self.new.submitted ≡ self.old.submitted + 1
+                × self.new.queued ≡ self.old.queued + 1
+                × self.new.running ≡ self.old.running
+                × self.new.admitted ≡ self.old.admitted
+                × self.new.refused ≡ self.old.refused
+                × self.new.released ≡ self.old.released
+                × self.new.cancelled ≡ self.old.cancelled
+        }
+    {
+        self.submitted += 1;
+        self.queued += 1;
+    }
+
+    #[total]
+    pub fn on_admit(&mut self)
+        requires { 0 < self.old.queued }
+        ensures {
+            self.new.submitted ≡ self.old.submitted
+                × self.new.queued + 1 ≡ self.old.queued
+                × self.new.admitted ≡ self.old.admitted + 1
+                × self.new.running ≡ self.old.running + 1
+                × self.new.refused ≡ self.old.refused
+                × self.new.released ≡ self.old.released
+                × self.new.cancelled ≡ self.old.cancelled
+        }
+    {
+        self.queued -= 1;
+        self.admitted += 1;
+        self.running += 1;
+    }
+
+    #[total]
+    pub fn on_refuse(&mut self)
+        requires { 0 < self.old.queued }
+        ensures {
+            self.new.submitted ≡ self.old.submitted
+                × self.new.queued + 1 ≡ self.old.queued
+                × self.new.running ≡ self.old.running
+                × self.new.admitted ≡ self.old.admitted
+                × self.new.refused ≡ self.old.refused + 1
+                × self.new.released ≡ self.old.released
+                × self.new.cancelled ≡ self.old.cancelled
+        }
+    {
+        self.queued -= 1;
+        self.refused += 1;
+    }
+
+    #[total]
+    pub fn on_cancel(&mut self)
+        requires { 0 < self.old.queued }
+        ensures {
+            self.new.submitted ≡ self.old.submitted
+                × self.new.queued + 1 ≡ self.old.queued
+                × self.new.running ≡ self.old.running
+                × self.new.admitted ≡ self.old.admitted
+                × self.new.refused ≡ self.old.refused
+                × self.new.released ≡ self.old.released
+                × self.new.cancelled ≡ self.old.cancelled + 1
+        }
+    {
+        self.queued -= 1;
+        self.cancelled += 1;
+    }
+
+    #[total]
+    pub fn on_release(&mut self)
+        requires { 0 < self.old.running }
+        ensures {
+            self.new.submitted ≡ self.old.submitted
+                × self.new.queued ≡ self.old.queued
+                × self.new.running + 1 ≡ self.old.running
+                × self.new.admitted ≡ self.old.admitted
+                × self.new.refused ≡ self.old.refused
+                × self.new.released ≡ self.old.released + 1
+                × self.new.cancelled ≡ self.old.cancelled
+        }
+    {
+        self.running -= 1;
+        self.released += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DecisionKind, DyingEntry, DyingSample, MetricsState, QueueJob, ScopeSample,
+        compute_budget, step_queue, sweep_dying,
+    };
+
+    #[test]
+    fn bracketing_budget_matches_memgate_cases() {
+        // Growing job gets no credit: job_before=0, job_after=400, claim=600 -> unused=600
+        let active = [ScopeSample {
+            claim: 600,
+            job_before: 0,
+            job_after: 400,
+            scope_before: 0,
+            scope_after: 400,
+        }];
+        let b = compute_budget(1000, 600, 100, &active, &[]);
+        assert_eq!(b.unused_claims, 600);
+        assert_eq!(b.max_claim, 900);
+        assert_eq!(b.admissible, 0);
+
+        // Dying scope keeps max_claim high (no false refusal)
+        let dying = [DyingSample { scope_before: 400, scope_after: 0 }];
+        let b2 = compute_budget(1000, 400, 100, &[], &dying);
+        assert_eq!(b2.max_claim, 700);
+        assert_eq!(b2.admissible, 300);
+    }
+
+    #[test]
+    fn fifo_step_refuses_impossible_and_respects_grace() {
+        let b = compute_budget(1000, 400, 100, &[], &[]);
+        // max_claim = 300, admissible = 300, limit = 900
+        let q = [
+            QueueJob { id: 1, mem: 500, queued_ms: 0, unfit_since_ms: None },
+            QueueJob { id: 2, mem: 100, queued_ms: 0, unfit_since_ms: None },
+            QueueJob { id: 3, mem: 901, queued_ms: 0, unfit_since_ms: None },
+        ];
+        // First step: job 3 refused immediately; job 1 marked unfit at t=1000, blocks job 2.
+        let r1 = step_queue(1000, 5000, &b, &q);
+        assert_eq!(r1.decisions.len(), 1);
+        assert_eq!(r1.decisions[0].id, 3);
+        assert!(matches!(r1.decisions[0].kind, DecisionKind::RefusedImpossible));
+        assert_eq!(r1.remaining.len(), 2);
+        assert_eq!(r1.remaining[0].id, 1);
+        assert!(matches!(r1.remaining[0].unfit_since_ms, Some(1000)));
+        assert_eq!(r1.remaining[1].id, 2);
+
+        // After REFUSE_GRACE (t=6000): job 1 refused unfit, job 2 admitted.
+        let r2 = step_queue(6000, 5000, &b, &r1.remaining);
+        assert_eq!(r2.decisions.len(), 2);
+        assert_eq!(r2.decisions[0].id, 1);
+        assert!(matches!(r2.decisions[0].kind, DecisionKind::RefusedUnfit));
+        assert_eq!(r2.decisions[1].id, 2);
+        assert!(matches!(r2.decisions[1].kind, DecisionKind::Admitted));
+        assert_eq!(r2.remaining.len(), 0);
+    }
+
+    #[test]
+    fn dying_sweep_and_metrics_conservation() {
+        let ds = [
+            DyingEntry { id: 1, deadline_ms: 2000 },
+            DyingEntry { id: 2, deadline_ms: 3000 },
+        ];
+        let kept = sweep_dying(2000, &ds);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, 2);
+
+        let mut m = MetricsState::new();
+        m.on_submit();
+        m.on_submit();
+        m.on_admit();
+        m.on_cancel();
+        m.on_release();
+        assert_eq!(m.running, 0);
+        assert_eq!(m.queued, 0);
+    }
+}

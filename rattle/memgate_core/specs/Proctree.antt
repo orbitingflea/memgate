@@ -1,0 +1,77 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, min, not, true, ℕ, ◌&&◌,
+    ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.memgate_core.types use proctree-ProcEntry as ProcEntry
+from native.List use get_elem?
+
+abbrev pub U64_MAX : ℕ
+U64_MAX = 2 ^ 64 - 1
+
+abbrev pub MAX_KB : ℕ
+MAX_KB = U64_MAX / 1024
+
+abbrev pub is_live_spec : Bool → ℕ → Bool → Bool
+is_live_spec leader_zombie threads has_live_sibling =
+  cond leader_zombie (ltb 1 threads && has_live_sibling) true
+
+abbrev pub smaps_pss_spec : Option ℕ → Option ℕ → ℕ → Option ℕ
+smaps_pss_spec None _ _ = None
+smaps_pss_spec (Some _) None _ = None
+smaps_pss_spec (Some anon) (Some shmem) lazy =
+  let total_kb = min (anon + shmem) U64_MAX in
+  let net_kb = total_kb - lazy in
+  cond (ltb MAX_KB net_kb) (Some U64_MAX) (Some (net_kb * 1024))
+
+abbrev pub effective_mem_spec : ℕ → Option ℕ → ℕ
+effective_mem_spec rss None = rss
+effective_mem_spec _ (Some p) = p
+
+abbrev pub mem_u64 : ℕ → List ℕ → Bool
+mem_u64 _ [] = false
+mem_u64 x (y ∷ rest) = cond (eqb y x) true (mem_u64 x rest)
+
+abbrev pub no_dups : List ℕ → Bool
+no_dups [] = true
+no_dups (x ∷ rest) = not (mem_u64 x rest) && no_dups rest
+
+abbrev pub unfound_count : List ProcEntry → List ℕ → ℕ
+unfound_count [] _ = 0
+unfound_count (e ∷ rest) found = cond (mem_u64 e.pid found) 0 1 + unfound_count rest found
+
+pub data Reachable (roots : List ℕ) (procs : List ProcEntry) : ℕ → Type 0 where
+  reach_root : (i : ℕ) (e : ProcEntry) →
+    get_elem? procs i ≡ Some e →
+    0 < e.pid →
+    mem_u64 e.pid roots ≡ false →
+    0 < e.ppid →
+    mem_u64 e.ppid roots ≡ true →
+    Reachable roots procs e.pid
+  reach_step : (i : ℕ) (e : ProcEntry) →
+    get_elem? procs i ≡ Some e →
+    0 < e.pid →
+    mem_u64 e.pid roots ≡ false →
+    0 < e.ppid →
+    Reachable roots procs e.ppid →
+    Reachable roots procs e.pid
+
+abbrev pub IsClosedPrefix : List ℕ → List ProcEntry → List ℕ → ℕ → Type 0
+IsClosedPrefix roots procs found bound =
+  (j : ℕ) (e : ProcEntry) →
+  j < bound →
+  get_elem? procs j ≡ Some e →
+  0 < e.pid →
+  mem_u64 e.pid roots ≡ false →
+  0 < e.ppid →
+  (mem_u64 e.ppid roots ≡ true ⊎ mem_u64 e.ppid found ≡ true) →
+  mem_u64 e.pid found ≡ true
+
+abbrev pub IsClosed : List ℕ → List ProcEntry → List ℕ → Type 0
+IsClosed roots procs found =
+  (j : ℕ) (e : ProcEntry) →
+  get_elem? procs j ≡ Some e →
+  0 < e.pid →
+  mem_u64 e.pid roots ≡ false →
+  0 < e.ppid →
+  (mem_u64 e.ppid roots ≡ true ⊎ mem_u64 e.ppid found ≡ true) →
+  mem_u64 e.pid found ≡ true

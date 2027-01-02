@@ -1,0 +1,378 @@
+//! Verified watchdog and cgroup enforcement exit-resolution protocol.
+
+ghost { use Rattle.memgate_core.specs.Watchdog as wd };
+
+#[derive(Clone, Copy)]
+pub enum EnforceAction {
+    Continue,
+    KillOom,
+    Noop,
+}
+
+#[derive(Clone, Copy)]
+pub enum FailAction {
+    KillAllAndSignalMain,
+}
+
+#[derive(Clone, Copy)]
+pub struct ExitDecision {
+    pub exit_code: i32,
+    pub write_stats: bool,
+    pub stats_oom: bool,
+    pub stats_peak: u64,
+}
+
+/// Pure state machine for memgate's polling watchdog (`_watchdog.Tree`).
+///
+/// Struct invariants:
+/// - `claim > 0`
+/// - `oom_killed == true` implies `peak > claim`
+#[derive(Drop)]
+pub struct WatchdogState {
+    pub claim: u64,
+    pub peak: u64,
+    pub oom_killed: bool,
+    pub failed: bool,
+    pub stopped: bool,
+    ghost claim_pos: { 0 < claim },
+    ghost oom_means_over: { oom_killed ≡ true → claim < peak },
+}
+
+impl WatchdogState {
+    #[total]
+    pub fn new(claim: u64) -> WatchdogState
+        requires { 0 < claim }
+        ensures {
+            result.claim ≡ claim
+                × result.peak ≡ 0
+                × result.oom_killed ≡ false
+                × result.failed ≡ false
+                × result.stopped ≡ false
+        }
+    {
+        WatchdogState {
+            claim,
+            peak: 0,
+            oom_killed: false,
+            failed: false,
+            stopped: false,
+        }
+    }
+
+    /// Enforce one polling sample (`rss_sum` fast path, `pss_sum` refinement).
+    #[total]
+    pub fn enforce_poll(&mut self, rss_sum: u64, pss_sum: u64) -> EnforceAction
+        ensures preserves_claim { self.new.claim ≡ self.old.claim }
+        ensures preserves_failed { self.new.failed ≡ self.old.failed }
+        ensures preserves_stopped { self.new.stopped ≡ self.old.stopped }
+        ensures peak_mono { self.old.peak ≤ self.new.peak }
+        ensures oom_mono { self.old.oom_killed ≡ true → self.new.oom_killed ≡ true }
+        ensures active_peak {
+            self.old.failed ≡ false →
+            self.old.stopped ≡ false →
+            self.new.peak ≡ max self.old.peak (wd.effective_used self.old.claim rss_sum pss_sum)
+        }
+        ensures fast_path_sound {
+            self.old.failed ≡ false →
+            self.old.stopped ≡ false →
+            pss_sum ≤ rss_sum →
+            self.old.claim < pss_sum →
+            (result ≡ types.watchdog-EnforceAction.KillOom × self.new.oom_killed ≡ true)
+        }
+        ensures over_triggers_kill {
+            self.old.failed ≡ false →
+            self.old.stopped ≡ false →
+            ((result ≡ types.watchdog-EnforceAction.KillOom)
+                ↔ (self.old.claim < wd.effective_used self.old.claim rss_sum pss_sum))
+        }
+        ensures inactive_noop {
+            (self.old.failed ≡ true ⊎ self.old.stopped ≡ true) →
+            (result ≡ types.watchdog-EnforceAction.Noop
+                × self.new.peak ≡ self.old.peak
+                × self.new.oom_killed ≡ self.old.oom_killed)
+        }
+    {
+        if self.failed || self.stopped {
+            return EnforceAction::Noop;
+        }
+        let used = if rss_sum <= self.claim { rss_sum } else { pss_sum };
+        if used > self.peak {
+            self.peak = used;
+        }
+        if used > self.claim {
+            self.oom_killed = true;
+            EnforceAction::KillOom
+        } else {
+            EnforceAction::Continue
+        }
+    }
+
+    /// Fail closed when the watchdog encounters an error (memgate #92).
+    #[total]
+    pub fn on_error(&mut self) -> FailAction
+        ensures fails_closed {
+            self.new.failed ≡ true
+                × result ≡ types.watchdog-FailAction.KillAllAndSignalMain
+        }
+        ensures preserves_other {
+            self.new.claim ≡ self.old.claim
+                × self.new.peak ≡ self.old.peak
+                × self.new.oom_killed ≡ self.old.oom_killed
+                × self.new.stopped ≡ self.old.stopped
+        }
+    {
+        self.failed = true;
+        FailAction::KillAllAndSignalMain
+    }
+
+    /// Finalize peak on watchdog stop using `ru_maxrss`, capped at `claim` so
+    /// file-cache pages never inflate peak above the claim.
+    #[total]
+    pub fn on_stop(&mut self, rusage_largest: u64)
+        ensures marked_stopped { self.new.stopped ≡ true }
+        ensures peak_mono { self.old.peak ≤ self.new.peak }
+        ensures peak_exact {
+            self.new.peak ≡ max self.old.peak (min self.old.claim rusage_largest)
+        }
+        ensures rusage_never_exceeds_claim {
+            self.old.peak ≤ self.old.claim → self.new.peak ≤ self.old.claim
+        }
+        ensures preserves_flags {
+            self.new.claim ≡ self.old.claim
+                × self.new.oom_killed ≡ self.old.oom_killed
+                × self.new.failed ≡ self.old.failed
+        }
+    {
+        self.stopped = true;
+        let capped = if rusage_largest < self.claim {
+            rusage_largest
+        } else {
+            self.claim
+        };
+        if capped > self.peak {
+            self.peak = capped;
+        }
+    }
+
+    #[total]
+    pub fn should_drain(&self) -> bool
+        ensures { result ≡ not self.now.failed }
+    {
+        !self.failed
+    }
+
+    #[total]
+    pub fn job_populated_visible(&self, raw_populated: bool) -> bool
+        ensures { result ≡ cond self.now.failed false raw_populated }
+    {
+        if self.failed { false } else { raw_populated }
+    }
+
+    /// Resolve final exit code and stats output for watchdog mode.
+    ///
+    /// Precedence:
+    /// 1. Watchdog failure without OOM -> exit 125, no stats written (#92).
+    /// 2. OOM kill -> exit 99, stats written with `oom_killed = true`.
+    /// 3. Pending SIGTERM -> exit 143, stats written with `oom_killed = false`.
+    /// 4. Leader exit / signal -> `rc` if `>= 0` else `128 - rc`.
+    #[total]
+    pub fn resolve_exit(
+        &self,
+        leader_rc: i32,
+        sigterm_pending: bool,
+        has_stats_file: bool,
+    ) -> ExitDecision
+        requires { (pos 0 -ℤ pos 127) ≤ℤ leader_rc × leader_rc ≤ℤ pos 255 }
+        ensures fail_closed_no_oom {
+            self.now.failed ≡ true →
+            self.now.oom_killed ≡ false →
+            (result.exit_code ≡ pos 125 × result.write_stats ≡ false × result.stats_oom ≡ false)
+        }
+        ensures oom_precedence {
+            self.now.oom_killed ≡ true →
+            (result.exit_code ≡ pos 99 × result.write_stats ≡ has_stats_file × result.stats_oom ≡ true)
+        }
+        ensures sigterm_precedence {
+            self.now.failed ≡ false →
+            self.now.oom_killed ≡ false →
+            sigterm_pending ≡ true →
+            (result.exit_code ≡ pos 143 × result.write_stats ≡ has_stats_file × result.stats_oom ≡ false)
+        }
+        ensures normal_or_signal {
+            self.now.failed ≡ false →
+            self.now.oom_killed ≡ false →
+            sigterm_pending ≡ false →
+            (result.write_stats ≡ has_stats_file
+                × result.stats_oom ≡ false
+                × ((pos 0 ≤ℤ leader_rc → result.exit_code ≡ leader_rc)
+                    × (leader_rc <ℤ pos 0 → result.exit_code ≡ pos 128 -ℤ leader_rc)))
+        }
+        ensures peak_forwarded { result.stats_peak ≡ self.now.peak }
+        ensures exit_code_range { pos 0 ≤ℤ result.exit_code × result.exit_code ≤ℤ pos 255 }
+    {
+        if self.failed && !self.oom_killed {
+            return ExitDecision {
+                exit_code: 125,
+                write_stats: false,
+                stats_oom: false,
+                stats_peak: self.peak,
+            };
+        }
+        resolve_finish(leader_rc, self.oom_killed, sigterm_pending, has_stats_file, self.peak)
+    }
+}
+
+/// Pure exit-status resolution matching `_launch.finish()`.
+#[total]
+pub fn resolve_finish(
+    rc: i32,
+    oom: bool,
+    sigterm_pending: bool,
+    has_stats_file: bool,
+    peak: u64,
+) -> ExitDecision
+    requires { (pos 0 -ℤ pos 127) ≤ℤ rc × rc ≤ℤ pos 255 }
+    ensures oom_precedence {
+        oom ≡ true →
+        (result.exit_code ≡ pos 99 × result.write_stats ≡ has_stats_file × result.stats_oom ≡ true)
+    }
+    ensures sigterm_precedence {
+        oom ≡ false →
+        sigterm_pending ≡ true →
+        (result.exit_code ≡ pos 143 × result.write_stats ≡ has_stats_file × result.stats_oom ≡ false)
+    }
+    ensures normal_or_signal {
+        oom ≡ false →
+        sigterm_pending ≡ false →
+        (result.write_stats ≡ has_stats_file
+            × result.stats_oom ≡ false
+            × ((pos 0 ≤ℤ rc → result.exit_code ≡ rc)
+                × (rc <ℤ pos 0 → result.exit_code ≡ pos 128 -ℤ rc)))
+    }
+    ensures peak_forwarded { result.stats_peak ≡ peak }
+    ensures exit_code_range { pos 0 ≤ℤ result.exit_code × result.exit_code ≤ℤ pos 255 }
+{
+    let effective_rc = if oom {
+        99
+    } else if sigterm_pending {
+        -15
+    } else {
+        rc
+    };
+    let status = if effective_rc >= 0 {
+        effective_rc
+    } else {
+        128 - effective_rc
+    };
+    ExitDecision {
+        exit_code: status,
+        write_stats: has_stats_file,
+        stats_oom: oom,
+        stats_peak: peak,
+    }
+}
+
+/// Pure exit-status resolution for systemd cgroup mode (`_launch.launch`),
+/// preserving external signal kills when an unstarted stats-mode guard exits
+/// while rewriting non-signal unstarted exits to 125 without writing stats (L4).
+#[total]
+pub fn resolve_cgroup_exit(
+    started: bool,
+    leader_rc: i32,
+    oom: bool,
+    sigterm_pending: bool,
+    has_stats_file: bool,
+    peak: u64,
+) -> ExitDecision
+    requires { (pos 0 -ℤ pos 127) ≤ℤ leader_rc × leader_rc ≤ℤ pos 255 }
+    ensures unstarted_stats_no_file {
+        has_stats_file ≡ true →
+        started ≡ false →
+        result.write_stats ≡ false
+    }
+    ensures unstarted_signal_preserved {
+        has_stats_file ≡ true →
+        started ≡ false →
+        oom ≡ false →
+        sigterm_pending ≡ false →
+        leader_rc <ℤ pos 0 →
+        result.exit_code ≡ pos 128 -ℤ leader_rc
+    }
+    ensures unstarted_normal_is_125 {
+        has_stats_file ≡ true →
+        started ≡ false →
+        oom ≡ false →
+        sigterm_pending ≡ false →
+        pos 0 ≤ℤ leader_rc →
+        result.exit_code ≡ pos 125
+    }
+    ensures oom_always_99 { oom ≡ true → result.exit_code ≡ pos 99 }
+    ensures exit_code_range { pos 0 ≤ℤ result.exit_code × result.exit_code ≤ℤ pos 255 }
+{
+    let (eff_rc, eff_stats) = if has_stats_file && !started {
+        let guarded_rc = if leader_rc < 0 { leader_rc } else { 125 };
+        (guarded_rc, false)
+    } else {
+        (leader_rc, has_stats_file)
+    };
+    resolve_finish(eff_rc, oom, sigterm_pending, eff_stats, peak)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EnforceAction, FailAction, WatchdogState, resolve_cgroup_exit};
+
+    #[test]
+    fn watchdog_oom_and_fail_closed_precedence() {
+        let mut w = WatchdogState::new(1000);
+        assert!(matches!(w.enforce_poll(800, 700), EnforceAction::Continue));
+        assert_eq!(w.peak, 800);
+        assert!(!w.oom_killed);
+
+        // Shared pages push RSS over claim, but PSS stays under claim -> no OOM.
+        assert!(matches!(w.enforce_poll(1200, 900), EnforceAction::Continue));
+        assert_eq!(w.peak, 900);
+        assert!(!w.oom_killed);
+
+        // Watchdog error fails closed -> exit 125, no stats.
+        assert!(matches!(w.on_error(), FailAction::KillAllAndSignalMain));
+        assert!(!w.should_drain());
+        assert!(!w.job_populated_visible(true));
+        let d_err = w.resolve_exit(0, false, true);
+        assert_eq!(d_err.exit_code, 125);
+        assert!(!d_err.write_stats);
+
+        // If OOM fired before a later watchdog error, OOM still wins with exit 99.
+        let mut w2 = WatchdogState::new(1000);
+        assert!(matches!(w2.enforce_poll(1500, 1200), EnforceAction::KillOom));
+        assert!(w2.oom_killed);
+        assert_eq!(w2.peak, 1200);
+        let _ = w2.on_error();
+        w2.on_stop(5000);
+        assert_eq!(w2.peak, 1200);
+        let d_oom = w2.resolve_exit(0, true, true);
+        assert_eq!(d_oom.exit_code, 99);
+        assert!(d_oom.write_stats);
+        assert!(d_oom.stats_oom);
+    }
+
+    #[test]
+    fn watchdog_rusage_cap_and_sigterm() {
+        let mut w = WatchdogState::new(1000);
+        assert!(matches!(w.enforce_poll(400, 400), EnforceAction::Continue));
+        w.on_stop(5000);
+        assert_eq!(w.peak, 1000);
+        let d_term = w.resolve_exit(0, true, true);
+        assert_eq!(d_term.exit_code, 143);
+        assert!(d_term.write_stats);
+        assert!(!d_term.stats_oom);
+
+        let d_sig = resolve_cgroup_exit(false, -9, false, false, true, 0);
+        assert_eq!(d_sig.exit_code, 137);
+        assert!(!d_sig.write_stats);
+
+        let d_guard = resolve_cgroup_exit(false, 0, false, false, true, 0);
+        assert_eq!(d_guard.exit_code, 125);
+        assert!(!d_guard.write_stats);
+    }
+}

@@ -1,0 +1,360 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read};
+
+use memgate_core::admission::{
+    DecisionKind, DyingEntry, DyingSample, QueueJob, ScopeSample, compute_budget, step_queue,
+    sweep_dying,
+};
+use memgate_core::proctree::{
+    ProcEntry, descendants, effective_non_reclaimable, is_live_process, parse_smaps_pss_bytes,
+};
+use memgate_core::watchdog::{EnforceAction, WatchdogState, resolve_cgroup_exit};
+
+fn parse_u64(s: &str) -> u64 {
+    let mut val: u64 = 0;
+    for &b in s.as_bytes() {
+        if b < b'0' || b > b'9' {
+            panic!("bad u64");
+        }
+        val = val.checked_mul(10).expect("u64 overflow");
+        val = val.checked_add((b - b'0') as u64).expect("u64 overflow");
+    }
+    if s.is_empty() {
+        panic!("empty u64");
+    }
+    val
+}
+
+fn parse_i32(s: &str) -> i32
+    ensures { (pos 0 -ℤ pos 127) ≤ℤ result × result ≤ℤ pos 255 }
+{
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        panic!("empty i32");
+    }
+    let (neg, rest) = if bytes[0] == b'-' {
+        (true, &s[1..])
+    } else {
+        (false, s)
+    };
+    let mag = parse_u64(rest);
+    if neg {
+        if mag > 127 {
+            panic!("i32 out of range");
+        }
+        -(mag as i32)
+    } else {
+        if mag > 255 {
+            panic!("i32 out of range");
+        }
+        mag as i32
+    }
+}
+
+fn parse_opt_u64(s: &str) -> Option<u64> {
+    if s == "-" { None } else { Some(parse_u64(s)) }
+}
+
+fn parse_bool01(s: &str) -> bool {
+    if s == "1" {
+        true
+    } else if s == "0" {
+        false
+    } else {
+        panic!("bad bool");
+    }
+}
+
+fn split_sections(line: &str) -> Vec<&str> {
+    line.split('|').map(|part| part.trim()).collect()
+}
+
+fn split_words(s: &str) -> Vec<&str> {
+    s.split_whitespace().collect()
+}
+
+fn split_colon(s: &str) -> Vec<&str> {
+    s.split(':').collect()
+}
+
+fn handle_desc(sections: &[&str]) -> String {
+    let root_words = split_words(sections[0]);
+    let mut roots: Vec<u64> = Vec::new();
+    for w in &root_words[1..] {
+        roots.push(parse_u64(w));
+    }
+    let mut procs: Vec<ProcEntry> = Vec::new();
+    if sections.len() > 1 {
+        for tok in split_words(sections[1]) {
+            let parts = split_colon(tok);
+            procs.push(ProcEntry {
+                pid: parse_u64(parts[0]),
+                ppid: parse_u64(parts[1]),
+                live: parse_bool01(parts[2]),
+                rss: parse_u64(parts[3]),
+            });
+        }
+    }
+    let found = descendants(&roots, &procs);
+    if found.is_empty() {
+        return String::from("EMPTY");
+    }
+    let mut out = String::new();
+    for (idx, &pid) in found.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(&format!("{pid}"));
+    }
+    out
+}
+
+fn handle_pss(words: &[&str]) -> String {
+    let rss = parse_u64(words[1]);
+    let anon = parse_opt_u64(words[2]);
+    let shmem = parse_opt_u64(words[3]);
+    let lazy = parse_u64(words[4]);
+    let pss = parse_smaps_pss_bytes(anon, shmem, lazy);
+    let eff = effective_non_reclaimable(rss, pss);
+    format!("{eff}")
+}
+
+fn handle_live(words: &[&str]) -> String {
+    let live = is_live_process(
+        parse_bool01(words[1]),
+        parse_u64(words[2]),
+        parse_bool01(words[3]),
+    );
+    if live { String::from("1") } else { String::from("0") }
+}
+
+fn handle_watchdog(sections: &[&str]) -> String {
+    let hdr = split_words(sections[0]);
+    let claim = parse_u64(hdr[1]);
+    if claim == 0 {
+        panic!("claim must be > 0");
+    }
+    let leader_rc = parse_i32(hdr[2]);
+    let sigterm = parse_bool01(hdr[3]);
+    let has_stats = parse_bool01(hdr[4]);
+    let rusage = parse_u64(hdr[5]);
+
+    let mut state = WatchdogState::new(claim);
+    let mut actions = String::new();
+    if sections.len() > 1 {
+        for (idx, tok) in split_words(sections[1]).iter().enumerate() {
+            if idx > 0 {
+                actions.push(',');
+            }
+            if *tok == "E" {
+                let _ = state.on_error();
+                actions.push('E');
+            } else {
+                let parts = split_colon(tok);
+                let act = state.enforce_poll(parse_u64(parts[1]), parse_u64(parts[2]));
+                match act {
+                    EnforceAction::Continue => actions.push('C'),
+                    EnforceAction::KillOom => actions.push('K'),
+                    EnforceAction::Noop => actions.push('N'),
+                }
+            }
+        }
+    }
+    if actions.is_empty() {
+        actions.push('-');
+    }
+    state.on_stop(rusage);
+    let dec = state.resolve_exit(leader_rc, sigterm, has_stats);
+    let ws = if dec.write_stats { 1 } else { 0 };
+    let oom = if dec.stats_oom { 1 } else { 0 };
+    let failed = if state.failed { 1 } else { 0 };
+    format!(
+        "{} {} {} {} {} {}",
+        dec.exit_code, ws, oom, dec.stats_peak, failed, actions
+    )
+}
+
+fn handle_cgroup_exit(words: &[&str]) -> String {
+    let dec = resolve_cgroup_exit(
+        parse_bool01(words[1]),
+        parse_i32(words[2]),
+        parse_bool01(words[3]),
+        parse_bool01(words[4]),
+        parse_bool01(words[5]),
+        parse_u64(words[6]),
+    );
+    let ws = if dec.write_stats { 1 } else { 0 };
+    let oom = if dec.stats_oom { 1 } else { 0 };
+    format!("{} {} {} {}", dec.exit_code, ws, oom, dec.stats_peak)
+}
+
+fn handle_admit(sections: &[&str]) -> String {
+    let hdr = split_words(sections[0]);
+    let now_ms = parse_u64(hdr[1]);
+    let grace_ms = parse_u64(hdr[2]);
+    let total = parse_u64(hdr[3]);
+    let avail = parse_u64(hdr[4]);
+    let reserve = parse_u64(hdr[5]);
+
+    let mut active: Vec<ScopeSample> = Vec::new();
+    if sections.len() > 1 {
+        for tok in split_words(sections[1]) {
+            let p = split_colon(tok);
+            active.push(ScopeSample {
+                claim: parse_u64(p[0]),
+                job_before: parse_u64(p[1]),
+                job_after: parse_u64(p[2]),
+                scope_before: parse_u64(p[3]),
+                scope_after: parse_u64(p[4]),
+            });
+        }
+    }
+
+    let mut dying: Vec<DyingSample> = Vec::new();
+    if sections.len() > 2 {
+        for tok in split_words(sections[2]) {
+            let p = split_colon(tok);
+            dying.push(DyingSample {
+                scope_before: parse_u64(p[0]),
+                scope_after: parse_u64(p[1]),
+            });
+        }
+    }
+
+    let mut queue: Vec<QueueJob> = Vec::new();
+    if sections.len() > 3 {
+        for tok in split_words(sections[3]) {
+            let p = split_colon(tok);
+            queue.push(QueueJob {
+                id: parse_u64(p[0]),
+                mem: parse_u64(p[1]),
+                queued_ms: parse_u64(p[2]),
+                unfit_since_ms: parse_opt_u64(p[3]),
+            });
+        }
+    }
+
+    let budget = compute_budget(total, avail, reserve, &active, &dying);
+    let step = step_queue(now_ms, grace_ms, &budget, &queue);
+
+    let mut dec_s = String::new();
+    for (idx, d) in step.decisions.iter().enumerate() {
+        if idx > 0 {
+            dec_s.push(' ');
+        }
+        let tag = match d.kind {
+            DecisionKind::Admitted => "A",
+            DecisionKind::RefusedImpossible => "RI",
+            DecisionKind::RefusedUnfit => "RU",
+        };
+        dec_s.push_str(&format!("{}:{tag}", d.id));
+    }
+    if dec_s.is_empty() {
+        dec_s.push('-');
+    }
+
+    let mut rem_s = String::new();
+    for (idx, j) in step.remaining.iter().enumerate() {
+        if idx > 0 {
+            rem_s.push(' ');
+        }
+        match j.unfit_since_ms {
+            Some(t) => rem_s.push_str(&format!("{}:{t}", j.id)),
+            None => rem_s.push_str(&format!("{}:-", j.id)),
+        }
+    }
+    if rem_s.is_empty() {
+        rem_s.push('-');
+    }
+
+    format!(
+        "BUDGET {} {} {} | DEC {} | REM {}",
+        budget.max_claim, budget.unused_claims, budget.admissible, dec_s, rem_s
+    )
+}
+
+fn handle_sweep(sections: &[&str]) -> String {
+    let hdr = split_words(sections[0]);
+    let now_ms = parse_u64(hdr[1]);
+    let mut dying: Vec<DyingEntry> = Vec::new();
+    if sections.len() > 1 {
+        for tok in split_words(sections[1]) {
+            let p = split_colon(tok);
+            dying.push(DyingEntry {
+                id: parse_u64(p[0]),
+                deadline_ms: parse_u64(p[1]),
+            });
+        }
+    }
+    let kept = sweep_dying(now_ms, &dying);
+    if kept.is_empty() {
+        return String::from("EMPTY");
+    }
+    let mut out = String::new();
+    for (idx, d) in kept.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(&format!("{}", d.id));
+    }
+    out
+}
+
+fn dispatch_line(line: &str) -> String {
+    let sections = split_sections(line);
+    let words = split_words(sections[0]);
+    match words[0] {
+        "DESC" => handle_desc(&sections),
+        "PSS" => handle_pss(&words),
+        "LIVE" => handle_live(&words),
+        "WATCHDOG" => handle_watchdog(&sections),
+        "CGROUP_EXIT" => handle_cgroup_exit(&words),
+        "ADMIT" => handle_admit(&sections),
+        "SWEEP" => handle_sweep(&sections),
+        _ => panic!("unknown command"),
+    }
+}
+
+fn main() {
+    let mut input = String::new();
+    io::stdin().read_to_string(&mut input).expect("read stdin");
+    for raw in input.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        println!("{}", dispatch_line(line));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dispatch_line;
+
+    #[test]
+    fn engine_dispatches_all_verified_protocols() {
+        assert_eq!(dispatch_line("DESC 5 | 5:6:1:100 6:5:1:200 7:6:1:300"), "6 7");
+        assert_eq!(dispatch_line("DESC 0 | 1:0:1:100 2:1:1:200"), "EMPTY");
+        assert_eq!(dispatch_line("PSS 4096 - 20 0"), "4096");
+        assert_eq!(dispatch_line("PSS 4096 10 20 5"), "25600");
+        assert_eq!(dispatch_line("LIVE 1 3 1"), "1");
+        assert_eq!(dispatch_line("LIVE 1 1 1"), "0");
+        assert_eq!(
+            dispatch_line("WATCHDOG 1000 0 1 1 5000 | P:800:700 P:1500:1200 E"),
+            "99 1 1 1200 1 C,K,E"
+        );
+        assert_eq!(
+            dispatch_line("WATCHDOG 1000 0 0 1 5000 | P:400:400 E"),
+            "125 0 0 1000 1 C,E"
+        );
+        assert_eq!(dispatch_line("CGROUP_EXIT 0 -9 0 0 1 0"), "137 0 0 0");
+        assert_eq!(dispatch_line("CGROUP_EXIT 0 0 0 0 1 0"), "125 0 0 0");
+        assert_eq!(
+            dispatch_line("ADMIT 1000 5000 1000 400 100 | | | 1:500:0:- 2:100:0:- 3:901:0:-"),
+            "BUDGET 300 0 300 | DEC 3:RI | REM 1:1000 2:-"
+        );
+        assert_eq!(dispatch_line("SWEEP 2000 | 1:2000 2:3000"), "2");
+    }
+}

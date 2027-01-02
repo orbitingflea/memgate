@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+rattle_binary(
+    name = "memgate_engine",
+    deps = [
+        "//rattle/memgate_core",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "memgate_engine_test",
+    size = "small",
+    crate = ":memgate_engine",
+)

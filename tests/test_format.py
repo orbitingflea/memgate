@@ -305,3 +305,22 @@ def test_format_text_and_prometheus_with_used_memory() -> None:
     mixed_prom = _format.format_prometheus(mixed)
     assert f"memgate_memory_claimed_bytes {(2 * 1024 + 512) * M}" in mixed_prom
     assert "memgate_memory_used_claims_bytes" not in mixed_prom
+
+
+def test_clean_text_printable_fast_path_matches_fallback() -> None:
+    samples: list[object] = [
+        "",
+        "   ",
+        "  worker-1  ",
+        "a\tb\nc\rd",
+        "\x00\x1b[31mred\x1b[0m",
+        "line\u2028break\u0085next",
+        " café \u00a0 ",
+        12345,
+        None,
+    ]
+    for sample in samples:
+        expected = "".join(
+            ch if ch.isprintable() else " " for ch in str(sample)
+        ).strip()
+        assert _format._clean_text(sample) == expected

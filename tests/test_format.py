@@ -136,6 +136,7 @@ def test_format_prometheus_full_and_legacy_payload() -> None:
         f"memgate_memory_reserve_bytes {2 * 1024 * M}",
         f"memgate_memory_max_claim_bytes {12 * 1024 * M}",
         f"memgate_memory_unused_claims_bytes {3 * 1024 * M}",
+        f"memgate_memory_claimed_bytes {2 * 1024 * M}",
         f"memgate_memory_admissible_bytes {5 * 1024 * M}",
         "memgate_jobs_running 1",
         "memgate_jobs_queued 1",
@@ -150,6 +151,7 @@ def test_format_prometheus_full_and_legacy_payload() -> None:
         "memgate_uptime_seconds 3660",
     }
     assert expected <= lines
+    assert "memgate_memory_used_claims_bytes" not in out
     assert unit(1) not in out and unit(2) not in out
 
     legacy = {
@@ -164,6 +166,8 @@ def test_format_prometheus_full_and_legacy_payload() -> None:
     }
     legacy_out = _format.format_prometheus(legacy)
     assert "memgate_memory_admissible_bytes 0" in legacy_out
+    assert "memgate_memory_claimed_bytes 0" in legacy_out
+    assert "memgate_memory_used_claims_bytes 0" in legacy_out
     assert "memgate_info" not in legacy_out
     assert "memgate_jobs_dying" not in legacy_out
     assert "memgate_jobs_admitted_total" not in legacy_out
@@ -188,6 +192,20 @@ def test_format_prometheus_escapes_mode_label() -> None:
         {**_full_payload(), "mode": 1},
         {**_full_payload(), "metrics": []},
         {**_full_payload(), "running": ["bad"]},
+        {**_full_payload(), "running": [{**_full_payload()["running"][0], "mem": -1}]},
+        {**_full_payload(), "running": [{**_full_payload()["running"][0], "used": -1}]},
+        {
+            **_full_payload(),
+            "running": [{**_full_payload()["running"][0], "used": True}],
+        },
+        {
+            **_full_payload(),
+            "running": [{**_full_payload()["running"][0], "used": "10"}],
+        },
+        {
+            **_full_payload(),
+            "surviving": [{"unit": unit(9), "mem": 64 * M, "used": -5}],
+        },
     ],
 )
 def test_format_rejects_malformed_payloads(bad: dict[str, Any]) -> None:
@@ -234,3 +252,48 @@ def test_format_surviving_scopes_in_text_and_prometheus() -> None:
     bad = {**_full_payload(), "surviving": ["bad"]}
     with pytest.raises(TypeError):
         _format.format_text(bad)
+
+
+def test_format_text_and_prometheus_with_used_memory() -> None:
+    payload = _full_payload()
+    payload["unused_claims"] = (1536 + 384) * M
+    payload["running"] = [
+        {
+            "name": "pytest",
+            "mem": 2 * 1024 * M,
+            "used": 512 * M,
+            "unit": unit(1),
+            "queued_at": 900.0,
+            "started_at": 940.0,
+        }
+    ]
+    payload["surviving"] = [{"unit": unit(9), "mem": 512 * M, "used": 128 * M}]
+
+    text = _format.format_text(payload)
+    lines = text.splitlines()
+    assert (
+        lines[2]
+        == "claims: 640 MiB / 2.5 GiB used | 1.9 GiB unused | 1 running | 1 queued | 1 dying | 1 surviving"
+    )
+    assert any(
+        "512 MiB / 2.0 GiB" in line
+        and "run 1m" in line
+        and f"pytest  ({unit(1)})" in line
+        for line in lines
+    )
+    assert any("128 MiB / 512 MiB" in line and f"({unit(9)})" in line for line in lines)
+
+    prom = _format.format_prometheus(payload)
+    prom_lines = set(prom.splitlines())
+    assert f"memgate_memory_claimed_bytes {(2 * 1024 + 512) * M}" in prom_lines
+    assert f"memgate_memory_used_claims_bytes {(512 + 128) * M}" in prom_lines
+    assert unit(1) not in prom and unit(9) not in prom
+
+    mixed = _full_payload()
+    mixed["surviving"] = [{"unit": unit(9), "mem": 512 * M, "used": 128 * M}]
+    mixed_text = _format.format_text(mixed)
+    assert mixed_text.splitlines()[2].startswith("claims: 3.0 GiB unused |")
+    assert "128 MiB / 512 MiB" in mixed_text
+    mixed_prom = _format.format_prometheus(mixed)
+    assert f"memgate_memory_claimed_bytes {(2 * 1024 + 512) * M}" in mixed_prom
+    assert "memgate_memory_used_claims_bytes" not in mixed_prom

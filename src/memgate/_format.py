@@ -22,6 +22,8 @@ class _Snapshot:
     running: list[Mapping[str, Any]]
     queued: list[Mapping[str, Any]]
     surviving: list[Mapping[str, Any]] | None
+    claimed: int
+    used_claims: int | None
     mode: str | None
     dying: int | None
     metrics: Mapping[str, Any] | None
@@ -32,6 +34,26 @@ def _int(data: Mapping[str, Any], key: str) -> int:
     if type(val) is not int:
         raise TypeError(f"expected int for {key}")
     return val
+
+
+def _nonneg_int(data: Mapping[str, Any], key: str) -> int:
+    val = _int(data, key)
+    if val < 0:
+        raise ValueError(f"expected non-negative int for {key}")
+    return val
+
+
+def _active_totals(active: list[Mapping[str, Any]]) -> tuple[int, int | None]:
+    claimed = 0
+    used_total = 0
+    all_have_used = True
+    for job in active:
+        claimed += _nonneg_int(job, "mem")
+        if "used" in job:
+            used_total += _nonneg_int(job, "used")
+        else:
+            all_have_used = False
+    return claimed, used_total if all_have_used else None
 
 
 def _float(data: Mapping[str, Any], key: str) -> float:
@@ -66,6 +88,7 @@ def _parse_status(data: Mapping[str, Any]) -> _Snapshot:
     running = _jobs(data, "running")
     queued = _jobs(data, "queued")
     surviving = _jobs(data, "surviving") if "surviving" in data else None
+    claimed, used_claims = _active_totals([*running, *(surviving or ())])
 
     mode: str | None = None
     if "mode" in data:
@@ -96,6 +119,8 @@ def _parse_status(data: Mapping[str, Any]) -> _Snapshot:
         running=running,
         queued=queued,
         surviving=surviving,
+        claimed=claimed,
+        used_claims=used_claims,
         mode=mode,
         dying=dying,
         metrics=metrics,
@@ -147,6 +172,14 @@ def _prom_float(value: float) -> str:
     return formatted if formatted and formatted != "-0" else "0"
 
 
+def _fmt_job_mem(job: Mapping[str, Any]) -> str:
+    mem = _fmt_bytes(_nonneg_int(job, "mem"))
+    if "used" in job:
+        used = _fmt_bytes(_nonneg_int(job, "used"))
+        return f"{used:>9} / {mem:<9}"
+    return f"{mem:>9}"
+
+
 def format_text(data: Mapping[str, Any]) -> str:
     """Format a daemon status payload as a concise human-readable summary."""
     snap = _parse_status(data)
@@ -160,11 +193,18 @@ def format_text(data: Mapping[str, Any]) -> str:
         )
     header = f"memgate ({', '.join(header_parts)})" if header_parts else "memgate"
 
-    claims_parts = [
-        f"{_fmt_bytes(snap.unused)} unused",
-        f"{len(snap.running)} running",
-        f"{len(snap.queued)} queued",
-    ]
+    claims_parts: list[str] = []
+    if (snap.running or snap.surviving) and snap.used_claims is not None:
+        claims_parts.append(
+            f"{_fmt_bytes(snap.used_claims)} / {_fmt_bytes(snap.claimed)} used"
+        )
+    claims_parts.extend(
+        (
+            f"{_fmt_bytes(snap.unused)} unused",
+            f"{len(snap.running)} running",
+            f"{len(snap.queued)} queued",
+        )
+    )
     if snap.dying is not None:
         claims_parts.append(f"{snap.dying} dying")
     if snap.surviving:
@@ -205,7 +245,7 @@ def format_text(data: Mapping[str, Any]) -> str:
         lines.append("")
         lines.append(f"running ({len(snap.running)}):")
         for job in snap.running:
-            mem = _fmt_bytes(_int(job, "mem"))
+            mem_col = _fmt_job_mem(job)
             queued_at = _float(job, "queued_at")
             started_at = _float(job, "started_at")
             run_for = _fmt_duration(snap.now - started_at)
@@ -213,7 +253,7 @@ def format_text(data: Mapping[str, Any]) -> str:
             name = _clean_text(job.get("name", "")) or "-"
             unit = _clean_text(job.get("unit", ""))
             lines.append(
-                f"  {mem:>9}  run {run_for:<8}  wait {waited:<8}  {name}  ({unit})"
+                f"  {mem_col}  run {run_for:<8}  wait {waited:<8}  {name}  ({unit})"
             )
 
     if snap.queued:
@@ -230,9 +270,9 @@ def format_text(data: Mapping[str, Any]) -> str:
         lines.append("")
         lines.append(f"surviving ({len(snap.surviving)}):")
         for job in snap.surviving:
-            mem = _fmt_bytes(_int(job, "mem"))
+            mem_col = _fmt_job_mem(job)
             unit = _clean_text(job.get("unit", ""))
-            lines.append(f"  {mem:>9}  ({unit})")
+            lines.append(f"  {mem_col}  ({unit})")
 
     return "\n".join(lines)
 
@@ -288,6 +328,27 @@ def format_prometheus(data: Mapping[str, Any]) -> str:
                 snap.unused,
                 "",
             ),
+            (
+                "memgate_memory_claimed_bytes",
+                "gauge",
+                "Total memory claimed by running and surviving jobs in bytes.",
+                snap.claimed,
+                "",
+            ),
+        )
+    )
+    if snap.used_claims is not None:
+        samples.append(
+            (
+                "memgate_memory_used_claims_bytes",
+                "gauge",
+                "Non-reclaimable memory currently used by running and surviving jobs in bytes.",
+                snap.used_claims,
+                "",
+            )
+        )
+    samples.extend(
+        (
             (
                 "memgate_memory_admissible_bytes",
                 "gauge",

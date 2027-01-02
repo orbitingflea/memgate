@@ -210,19 +210,22 @@ def test_status_format_rejects_invalid_payload(
 
 
 def test_status_formats_end_to_end(
-    path: str, capsys: pytest.CaptureFixture[str]
+    path: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     a, b, c = Conn(path), Conn(path), Conn(path)
     try:
         assert a.claim(1, 600, name="alpha") == {"event": "admitted"}
-        assert b.claim(2, 400, name="beta") == {"event": "queued", "position": 1}
+        (tmp_path / unit(1)).mkdir()
+        (tmp_path / unit(1) / "memory.stat").write_text(f"active_anon {150 * M}\n")
+        assert b.claim(2, 500, name="beta") == {"event": "queued", "position": 1}
         assert c.claim(3, 950, name="huge")["event"] == "refused"
 
         assert memrun.main(["--status", "--format", "text", "--socket", path]) == 0
         text = capsys.readouterr().out
         assert "memgate (systemd, up " in text
+        assert "claims: 150 MiB / 600 MiB used | 450 MiB unused |" in text
         assert "1 admitted | 0 released | 1 refused | 0 cancelled | max queue 1" in text
-        assert f"alpha  ({unit(1)})" in text
+        assert "150 MiB / 600 MiB" in text and f"alpha  ({unit(1)})" in text
         assert f"beta  ({unit(2)})" in text
 
         assert (
@@ -230,6 +233,9 @@ def test_status_formats_end_to_end(
         )
         prom = capsys.readouterr().out
         assert 'memgate_info{mode="systemd"} 1' in prom
+        assert f"memgate_memory_claimed_bytes {600 * M}" in prom
+        assert f"memgate_memory_used_claims_bytes {150 * M}" in prom
+        assert f"memgate_memory_unused_claims_bytes {450 * M}" in prom
         assert "memgate_jobs_running 1" in prom
         assert "memgate_jobs_queued 1" in prom
         assert "memgate_jobs_admitted_total 1" in prom
@@ -446,7 +452,9 @@ def test_restart_recovers_surviving_scope_and_admits_after_exit(
             server.serve_once(0.1)
             server.serve_once(0.1)
             status = st.recv()
-            assert status["surviving"] == [{"unit": unit(1), "mem": 600 * M}]
+            assert status["surviving"] == [
+                {"unit": unit(1), "mem": 600 * M, "used": 100 * M}
+            ]
             assert status["unused_claims"] == 500 * M
 
             (scope_dir / "cgroup.events").write_text("populated 0\n")

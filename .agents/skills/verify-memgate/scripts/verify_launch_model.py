@@ -24,6 +24,7 @@ class LaunchState:
     unit_state: str  # "inactive_success" | "active" | "failed_oom"
     sigterm_pending: bool
     sigterm_before_check: bool
+    timed_out: bool
     rc: int | None
     started: bool | None
     peak_read: int | None
@@ -32,6 +33,7 @@ class LaunchState:
     oom_ever: bool
     stats_written: bool
     stats_oom: bool | None
+    stats_timed_out: bool | None
     stats_peak: int | None
     stats_rc: int | None
     final_rc: int | None
@@ -89,6 +91,7 @@ def _check_mode(mode: str) -> list[str]:
             unit_state=unit_init,
             sigterm_pending=False,
             sigterm_before_check=False,
+            timed_out=False,
             rc=None,
             started=None,
             peak_read=None,
@@ -97,6 +100,7 @@ def _check_mode(mode: str) -> list[str]:
             oom_ever=False,
             stats_written=False,
             stats_oom=None,
+            stats_timed_out=None,
             stats_peak=None,
             stats_rc=None,
             final_rc=None,
@@ -144,6 +148,12 @@ def _check_mode(mode: str) -> list[str]:
                 return [f"[{mode}] L4 MISSING_STATS:\n{_trace(parent, st)}"]
             if st.sigterm_before_check and not st.oom_ever and st.final_rc != 143:
                 return [f"[{mode}] L5 SIGTERM_RC={st.final_rc}:\n{_trace(parent, st)}"]
+            expect_to = st.timed_out and not st.oom_ever and not st.sigterm_before_check
+            if expect_to and st.final_rc != 124:
+                return [f"[{mode}] L6 TIMEOUT_RC={st.final_rc}:\n{_trace(parent, st)}"]
+            if mode == "stats" and st.stats_written and st.stats_timed_out != expect_to:
+                msg = f"[{mode}] L6 TIMEOUT_STATS={st.stats_timed_out}:\n{_trace(parent, st)}"
+                return [msg]
             continue
 
         nxt_list: list[tuple[str, LaunchState]] = []
@@ -273,11 +283,18 @@ def _check_mode(mode: str) -> list[str]:
                 nxt_list.append(
                     ("launch:wait_exit", replace(st, pc="read_capped", rc=code))
                 )
-            elif st.sigterm_pending:
+            else:
+                if st.sigterm_pending:
+                    nxt_list.append(
+                        (
+                            "launch:wait_sigterm",
+                            replace(st, pc="wait_term_sig", sigterm_pending=False),
+                        )
+                    )
                 nxt_list.append(
                     (
-                        "launch:wait_sigterm",
-                        replace(st, pc="wait_term_sig", sigterm_pending=False),
+                        "launch:wait_timeout",
+                        replace(st, pc="wait_term_sig", timed_out=True),
                     )
                 )
         elif st.pc == "wait_term_sig":
@@ -302,7 +319,13 @@ def _check_mode(mode: str) -> list[str]:
             nxt_list.append(
                 (
                     "term:kill_and_wait_empty",
-                    replace(st, pc="read_capped", proc=new_proc, bg=new_bg, rc=-15),
+                    replace(
+                        st,
+                        pc="read_capped",
+                        proc=new_proc,
+                        bg=new_bg,
+                        rc=None if st.timed_out else -15,
+                    ),
                 )
             )
         elif st.pc == "read_capped":
@@ -410,14 +433,16 @@ def _check_mode(mode: str) -> list[str]:
                 )
             )
         elif st.pc == "decide":
-            rc = st.rc
-            assert rc is not None
+            rc = 124 if st.rc is None else st.rc
+            timed_out = st.timed_out
+            if mode == "stats" and not st.started and st.rc is not None:
+                rc = min(st.rc, 0) or 125
             if st.oom_read:
-                rc = 99
+                rc, timed_out = 99, False
             elif st.sigterm_pending:
-                rc = -15
-            elif mode == "stats" and not st.started and rc >= 0:
-                rc = 125
+                rc, timed_out = -15, False
+            elif timed_out:
+                rc = 124
             status = rc if rc >= 0 else 128 - rc
             if mode == "stats" and st.started:
                 nxt_list.append(
@@ -428,6 +453,7 @@ def _check_mode(mode: str) -> list[str]:
                             pc="done",
                             stats_written=True,
                             stats_oom=st.oom_read,
+                            stats_timed_out=timed_out,
                             stats_peak=st.peak_read,
                             stats_rc=status,
                             final_rc=status,

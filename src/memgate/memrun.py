@@ -103,12 +103,16 @@ def run(
     stats_file: str | None = None,
     pass_fds: Sequence[int] = (),
     wait_timeout: str | None = None,
+    timeout: str | None = None,
 ) -> int:
     if not argv:
         fail(2, "missing command after --")
     try:
         claim = parse_claim(mem)
-        timeout = None if wait_timeout is None else parse_duration(wait_timeout)
+        wait_limit = None if wait_timeout is None else parse_duration(wait_timeout)
+        run_limit = None if timeout is None else parse_duration(timeout)
+        if run_limit is not None and run_limit <= 0:
+            raise ValueError(f"timeout {timeout!r} must be positive")
     except ValueError as e:
         fail(2, e)
     if in_job():
@@ -120,17 +124,26 @@ def run(
     name = (name or argv[0])[:256]
     msg: dict[str, object] = {"op": "claim", "mem": claim, "unit": unit, "name": name}
     wait_spec = None if wait_timeout is None else wait_timeout.strip()
+    timeout_spec = None if timeout is None else timeout.strip()
     with connect(socket_path(sock_arg)) as sock:
         event = _claim(
             sock,
             msg,
             quiet=quiet,
-            wait_timeout=timeout,
+            wait_timeout=wait_limit,
             wait_spec=wait_spec,
         )
         if event.get("watchdog"):
             from memgate._watchdog import launch
-        return launch(claim, unit, argv, stats_file=stats_file, pass_fds=pass_fds)
+        return launch(
+            claim,
+            unit,
+            argv,
+            stats_file=stats_file,
+            pass_fds=pass_fds,
+            timeout=run_limit,
+            timeout_spec=timeout_spec,
+        )
 
 
 STATUS_FORMATS = ("json", "text", "prometheus")
@@ -215,6 +228,10 @@ def main(argv: Sequence[str]) -> int:
         "--wait-timeout",
         help="Max time to wait in queue before giving up, e.g. 0, 30s, 2m (exit 124)",
     )
+    parser.add_argument(
+        "--timeout",
+        help="Max time to run the command after admission, e.g. 30s, 5m (exit 124)",
+    )
     parser.add_argument("argv", nargs=argparse.REMAINDER)
     a = parser.parse_args(argv)
     if a.status:
@@ -225,6 +242,7 @@ def main(argv: Sequence[str]) -> int:
             or a.stats_file
             or a.pass_fd
             or a.wait_timeout is not None
+            or a.timeout is not None
             or a.argv
         ):
             parser.error("--status cannot be combined with run options or a command")
@@ -245,6 +263,7 @@ def main(argv: Sequence[str]) -> int:
         stats_file=a.stats_file,
         pass_fds=a.pass_fd,
         wait_timeout=a.wait_timeout,
+        timeout=a.timeout,
     )
 
 

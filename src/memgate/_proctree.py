@@ -39,11 +39,10 @@ def _stat_info(pid: int) -> tuple[int, int] | None:
 
 def _pidfd_alive(fd: int) -> bool:
     try:
-        signal.pidfd_send_signal(fd, 0)
+        with contextlib.suppress(PermissionError):
+            signal.pidfd_send_signal(fd, 0)
     except ProcessLookupError:
         return False
-    except PermissionError:
-        return True
     return True
 
 
@@ -154,8 +153,9 @@ def _parse_status_buf(
         task_buf = live_task()
         if task_buf is not None:
             buf, zombie = task_buf, False
-    fields = (b"\nRssAnon:", b"\nRssShmem:")
-    rss = sum(find_int(buf, field) or 0 for field in fields) * 1024
+    rss = (
+        (find_int(buf, b"\nRssAnon:") or 0) + (find_int(buf, b"\nRssShmem:") or 0)
+    ) * 1024
     return Process(parent, zombie, rss), leader_zombie
 
 
@@ -343,52 +343,30 @@ def _tagged_by_unit(units: Collection[str]) -> dict[str, set[int]]:
     return found
 
 
-class _Rollup(NamedTuple):
-    anon: int
-    shmem: int
-    lazy: int
-    anon_rss: int | None
-    sc: int | None
-
-
-def _parse_rollup(raw: bytes) -> _Rollup | None:
+def _parse_rollup_bounds(raw: bytes) -> tuple[int, int] | None:
     buf = b"\n" + raw + b"\n"
     anon = find_int(buf, b"\nPss_Anon:")
     shmem = find_int(buf, b"\nPss_Shmem:")
     if anon is None or shmem is None:
         return None
-    return _Rollup(
-        anon,
-        shmem,
-        find_int(buf, b"\nLazyFree:") or 0,
-        find_int(buf, b"\nAnonymous:"),
-        find_int(buf, b"\nShared_Clean:"),
-    )
-
-
-def _rollup_bounds(r: _Rollup) -> tuple[int, int]:
-    if r.lazy <= 0:
-        exact = max(0, r.anon + r.shmem) * 1024
+    lazy = find_int(buf, b"\nLazyFree:") or 0
+    if lazy <= 0:
+        exact = max(0, anon + shmem) * 1024
         return exact, exact
-    lo_anon = max(0, r.anon - r.lazy)
-    hi_anon = r.anon
-    if r.anon_rss is not None:
-        hi_anon = min(hi_anon, max(0, r.anon_rss - r.lazy))
-    if r.sc is not None:
-        hi_anon = min(hi_anon, max(0, r.anon - max(0, r.lazy - r.sc)))
+    lo_anon = max(0, anon - lazy)
+    hi_anon = anon
+    if (anon_rss := find_int(buf, b"\nAnonymous:")) is not None:
+        hi_anon = min(hi_anon, max(0, anon_rss - lazy))
+    if (sc := find_int(buf, b"\nShared_Clean:")) is not None:
+        hi_anon = min(hi_anon, max(0, anon - max(0, lazy - sc)))
     hi_anon = max(lo_anon, hi_anon)
-    return max(0, lo_anon + r.shmem) * 1024, max(0, hi_anon + r.shmem) * 1024
-
-
-def _parse_smaps_pss(raw: bytes) -> int | None:
-    r = _parse_rollup(raw)
-    return None if r is None else _rollup_bounds(r)[1]
+    return max(0, lo_anon + shmem) * 1024, max(0, hi_anon + shmem) * 1024
 
 
 def smaps_rollup_supported() -> bool:
     """Return whether /proc/self/smaps_rollup exposes Pss_Anon and Pss_Shmem."""
     try:
-        return _parse_smaps_pss(read_bytes("/proc/self/smaps_rollup")) is not None
+        return _parse_rollup_bounds(read_bytes("/proc/self/smaps_rollup")) is not None
     except (OSError, ValueError):
         return False
 
@@ -412,24 +390,16 @@ def _pid_non_reclaimable_bounds(
     except (FileNotFoundError, ProcessLookupError):
         return 0, 0
     except PermissionError:
-        rss = procs[pid].rss
-        return rss, rss
+        return procs[pid].rss, procs[pid].rss
     if not raw:
         return 0, 0
-    r = _parse_rollup(raw)
-    if r is None:
-        rss = procs[pid].rss
-        return rss, rss
-    return _rollup_bounds(r)
-
-
-def _pid_non_reclaimable(pid: int, procs: Mapping[int, Process]) -> int:
-    return _pid_non_reclaimable_bounds(pid, procs)[1]
+    bounds = _parse_rollup_bounds(raw)
+    return bounds if bounds is not None else (procs[pid].rss, procs[pid].rss)
 
 
 def non_reclaimable(pids: Collection[int], procs: Mapping[int, Process]) -> int:
     """Sum memory the kernel cannot drop, dividing shared pages among their users."""
-    return sum(_pid_non_reclaimable(pid, procs) for pid in pids)
+    return sum(_pid_non_reclaimable_bounds(pid, procs)[1] for pid in pids)
 
 
 def kill(pids: Iterable[int]) -> None:
@@ -453,9 +423,6 @@ class TaggedJob(NamedTuple):
 
     def _tag(self) -> bytes:
         return b"\0MEMRUN_JOB=" + self.unit.encode() + b"\0"
-
-    def _tagged(self) -> set[int]:
-        return _tagged_by_unit((self.unit,))[self.unit]
 
     def _pin_root(self, pid: int, tag: bytes) -> tuple[int, int] | None:
         try:
@@ -497,21 +464,12 @@ class TaggedJob(NamedTuple):
         os.close(fd)
         return None
 
-    def _measure_bounds(self, *roots: int) -> tuple[int, int]:
-        tagged, procs = self._tagged(), processes()
-        pids = _job_pids(tagged, _children(procs), procs, *roots)
-        lo = hi = 0
-        for pid in pids:
-            p_lo, p_hi = _pid_non_reclaimable_bounds(pid, procs)
-            lo += p_lo
-            hi += p_hi
-        return lo, hi
-
     def non_reclaimable(self) -> int:
-        return self._measure_bounds()[1]
+        return sample_jobs((), (self,))[1][0]
 
     def sample_non_reclaimable(self) -> tuple[int, int]:
-        return self._measure_bounds(self.memrun)
+        lo, hi = sample_jobs((self,), ())
+        return lo[0], hi[0]
 
     def _kill_pidfd_tree(
         self,
@@ -525,11 +483,11 @@ class TaggedJob(NamedTuple):
             for root in tagged:
                 if root <= 0 or root in seen:
                     continue
-                pinned = self._pin_root(root, tag)
-                if pinned is None:
+                if (pinned := self._pin_root(root, tag)) is None:
                     continue
+                fd, start = pinned
                 seen.add(root)
-                stack.append((root, pinned[0], pinned[1], iter(children.get(root, ()))))
+                stack.append((root, fd, start, iter(children.get(root, ()))))
                 while stack:
                     parent, parent_fd, parent_start, pending = stack[-1]
                     child = next(pending, None)
@@ -544,14 +502,10 @@ class TaggedJob(NamedTuple):
                     )
                     if pinned_child is None:
                         continue
+                    child_fd, child_start = pinned_child
                     seen.add(child)
                     stack.append(
-                        (
-                            child,
-                            pinned_child[0],
-                            pinned_child[1],
-                            iter(children.get(child, ())),
-                        )
+                        (child, child_fd, child_start, iter(children.get(child, ())))
                     )
         finally:
             while stack:
@@ -559,13 +513,7 @@ class TaggedJob(NamedTuple):
                 os.close(fd)
 
     def kill(self) -> None:
-        if not (tagged := self._tagged()):
-            return
-        children = _children(processes())
-        if not _pidfd_supported():
-            kill(tagged | _descendants_from_children(tagged, children))
-            return
-        self._kill_pidfd_tree(tagged, children)
+        kill_jobs((self,))
 
 
 def sample_jobs(
@@ -610,9 +558,7 @@ def kill_jobs(jobs: Sequence[TaggedJob]) -> None:
         return
     children = _children(processes())
     if not _pidfd_supported():
-        roots: set[int] = set()
-        for _, tagged in active:
-            roots |= tagged
+        roots = {pid for _, tagged in active for pid in tagged}
         kill(roots | _descendants_from_children(roots, children))
         return
     for job, tagged in active:

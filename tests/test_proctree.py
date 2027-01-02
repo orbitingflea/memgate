@@ -141,11 +141,28 @@ def test_smaps_lazyfree_preserves_shared_anon_and_shmem(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cases = [
-        (b"Pss_Anon: 90 kB\nPss_Shmem: 10 kB\nAnonymous: 90 kB\nLazyFree: 40 kB\n", 60),
-        (b"Pss_Anon: 30 kB\nPss_Shmem: 5 kB\nAnonymous: 65 kB\nLazyFree: 40 kB\n", 30),
-        (b"Pss_Anon: 10 kB\nPss_Shmem: 20 kB\nAnonymous: 10 kB\nLazyFree: 50 kB\n", 20),
-        (b"Pss_Anon: 30 kB\nPss_Shmem: 5 kB\nLazyFree: 40 kB\n", 35),
-        (b"Pss_Anon: 20 kB\nPss_Shmem: 5 kB\nAnonymous: 80 kB\nLazyFree: 40 kB\n", 25),
+        (b"Pss_Anon: 90\nPss_Shmem: 10\nAnonymous: 90\nLazyFree: 40\n", 60),
+        (
+            b"Pss_Anon: 30\nPss_Shmem: 5\nAnonymous: 65\nShared_Clean: 40\nPss_Dirty: 25\nLazyFree: 40\n",
+            30,
+        ),
+        (
+            b"Pss_Anon: 100\nPss_Shmem: 0\nAnonymous: 150\nShared_Clean: 6\nPss_Dirty: 50\nLazyFree: 50\n",
+            50,
+        ),
+        (
+            b"Pss_Anon: 100\nPss_Shmem: 0\nAnonymous: 150\nShared_Clean: 0\nLazyFree: 50\n",
+            50,
+        ),
+        (
+            b"Pss_Anon: 10\nPss_Shmem: 20\nAnonymous: 10\nPss_Dirty: 0\nLazyFree: 50\n",
+            20,
+        ),
+        (
+            b"Pss_Anon: 101\nPss_Shmem: 0\nAnonymous: 101\nPss_Dirty: 0\nLazyFree: 1\n",
+            100,
+        ),
+        (b"Pss_Anon: 30\nPss_Shmem: 5\nLazyFree: 40\n", 35),
     ]
     procs = {1: Process(0, False, 999 * 1024)}
     for payload, expected_kb in cases:

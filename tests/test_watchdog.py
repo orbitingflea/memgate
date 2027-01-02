@@ -164,7 +164,8 @@ base = ctypes.addressof(ctypes.c_char.from_buffer(buf))
 for off in range(0, 5 * chunk, chunk):
     for i in range(off, off + chunk, 4096):
         buf[i] = 1
-    assert libc.madvise(ctypes.c_void_p(base + off), ctypes.c_size_t(chunk), 8) == 0
+    if libc.madvise(ctypes.c_void_p(base + off), ctypes.c_size_t(chunk), 8) != 0:
+        raise OSError(ctypes.get_errno(), "madvise")
 r, w = os.pipe()
 pids = []
 for _ in range(3):
@@ -181,7 +182,10 @@ for _ in range(3):
 os.close(w)
 got = b""
 while len(got) < 3:
-    got += os.read(r, 3 - len(got))
+    part = os.read(r, 3 - len(got))
+    if not part:
+        raise RuntimeError("child exited early")
+    got += part
 os.close(r)
 time.sleep(2)
 for pid in pids:
@@ -219,7 +223,8 @@ base = ctypes.addressof(ctypes.c_char.from_buffer(buf))
 for off in range(0, 6 * chunk, chunk):
     for i in range(off, off + chunk, 4096):
         buf[i] = 1
-    assert libc.madvise(ctypes.c_void_p(base + off), ctypes.c_size_t(chunk), 8) == 0
+    if libc.madvise(ctypes.c_void_p(base + off), ctypes.c_size_t(chunk), 8) != 0:
+        raise OSError(ctypes.get_errno(), "madvise")
 time.sleep(0.3)
 """
     body = f"""
@@ -229,6 +234,70 @@ from memgate import _watchdog
 _watchdog.POLL = 0.05
 rc = _watchdog.launch(
     48 << 20,
+    sys.argv[1],
+    [sys.executable, "-c", {worker!r}],
+    stats_file=sys.argv[2],
+)
+os._exit(rc)
+"""
+    rc, err, stats = _run_watchdog_case(tmp_path, body)
+    assert rc == 0, err
+    assert json.loads(stats.read_text())["oom_killed"] is False
+
+
+def test_watchdog_credits_private_lazyfree_with_shared_live_anon(
+    tmp_path: Path,
+) -> None:
+    worker = """
+import ctypes, mmap, os, time
+libc = ctypes.CDLL(None, use_errno=True)
+live = bytearray(30 << 20)
+for i in range(0, len(live), 4096):
+    live[i] = 1
+def alloc_lazy():
+    chunk = 10 << 20
+    buf = mmap.mmap(-1, 2 * chunk, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    base = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+    for off in range(0, 2 * chunk, chunk):
+        for i in range(off, off + chunk, 4096):
+            buf[i] = 2
+        if libc.madvise(ctypes.c_void_p(base + off), ctypes.c_size_t(chunk), 8) != 0:
+            raise OSError(ctypes.get_errno(), "madvise")
+    return buf
+r, w = os.pipe()
+r2, w2 = os.pipe()
+pids = []
+for _ in range(2):
+    pid = os.fork()
+    if pid == 0:
+        os.close(r); os.close(w2)
+        keep = alloc_lazy()
+        os.write(w, b"x")
+        os.read(r2, 1)
+        os._exit(0)
+    pids.append(pid)
+os.close(w); os.close(r2)
+keep = alloc_lazy()
+got = b""
+while len(got) < 2:
+    part = os.read(r, 2 - len(got))
+    if not part:
+        raise RuntimeError("child exited early")
+    got += part
+os.close(r)
+time.sleep(0.3)
+os.write(w2, b"go")
+os.close(w2)
+for pid in pids:
+    os.waitpid(pid, 0)
+"""
+    body = f"""
+import os, sys
+from memgate import _watchdog
+
+_watchdog.POLL = 0.05
+rc = _watchdog.launch(
+    64 << 20,
     sys.argv[1],
     [sys.executable, "-c", {worker!r}],
     stats_file=sys.argv[2],

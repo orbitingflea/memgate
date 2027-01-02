@@ -195,8 +195,15 @@ def _parse_smaps_pss(raw: bytes) -> int | None:
     if anon is None or shmem is None:
         return None
     lazy = find_int(buf, b"\nLazyFree:") or 0
-    if lazy > 0 and (anon_rss := find_int(buf, b"\nAnonymous:")) is not None:
-        anon = min(anon, max(0, anon_rss - lazy))
+    if lazy > 0:
+        adj = anon
+        if (anon_rss := find_int(buf, b"\nAnonymous:")) is not None:
+            adj = min(adj, max(0, anon_rss - lazy))
+        if (shared_clean := find_int(buf, b"\nShared_Clean:")) is not None:
+            adj = min(adj, max(0, anon - max(0, lazy - shared_clean)))
+        if (pss_dirty := find_int(buf, b"\nPss_Dirty:")) is not None:
+            adj = min(adj, max(0, pss_dirty, anon - lazy))
+        anon = adj
     return max(0, anon + shmem) * 1024
 
 

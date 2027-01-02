@@ -1,7 +1,7 @@
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, min, not, true, ℕ, ◌&&◌,
-    ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, max, min, not, true, ℕ,
+    ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from Rattle.memgate_core.types use proctree-ProcEntry as ProcEntry
 from native.List use get_elem?
 
@@ -15,16 +15,31 @@ abbrev pub is_live_spec : Bool → ℕ → Bool → Bool
 is_live_spec leader_zombie threads has_live_sibling =
   cond leader_zombie (ltb 1 threads && has_live_sibling) true
 
-abbrev pub smaps_adj_anon : ℕ → Option ℕ → ℕ → ℕ
-smaps_adj_anon anon None _ = anon
-smaps_adj_anon anon (Some anon_rss) lazy =
-  cond (ltb 0 lazy) (min anon (anon_rss - lazy)) anon
+abbrev pub smaps_bound_rss : ℕ → Option ℕ → ℕ → ℕ
+smaps_bound_rss acc None _ = acc
+smaps_bound_rss acc (Some anon_rss) lazy = min acc (anon_rss - lazy)
 
-abbrev pub smaps_pss_spec : Option ℕ → Option ℕ → Option ℕ → ℕ → Option ℕ
-smaps_pss_spec None _ _ _ = None
-smaps_pss_spec (Some _) None _ _ = None
-smaps_pss_spec (Some anon) (Some shmem) anon_rss lazy =
-  let net_kb = smaps_adj_anon anon anon_rss lazy + shmem in
+abbrev pub smaps_bound_sc : ℕ → ℕ → Option ℕ → ℕ → ℕ
+smaps_bound_sc acc _ None _ = acc
+smaps_bound_sc acc anon (Some shared_clean) lazy = min acc (anon - (lazy - shared_clean))
+
+abbrev pub smaps_bound_dirty : ℕ → ℕ → Option ℕ → ℕ → ℕ
+smaps_bound_dirty acc _ None _ = acc
+smaps_bound_dirty acc anon (Some pss_dirty) lazy = min acc (max pss_dirty (anon - lazy))
+
+abbrev pub smaps_adj_anon : ℕ → Option ℕ → Option ℕ → Option ℕ → ℕ → ℕ
+smaps_adj_anon anon anon_rss shared_clean pss_dirty lazy =
+  cond (ltb 0 lazy)
+    (smaps_bound_dirty
+      (smaps_bound_sc (smaps_bound_rss anon anon_rss lazy) anon shared_clean lazy)
+      anon pss_dirty lazy)
+    anon
+
+abbrev pub smaps_pss_spec : Option ℕ → Option ℕ → Option ℕ → Option ℕ → Option ℕ → ℕ → Option ℕ
+smaps_pss_spec None _ _ _ _ _ = None
+smaps_pss_spec (Some _) None _ _ _ _ = None
+smaps_pss_spec (Some anon) (Some shmem) anon_rss shared_clean pss_dirty lazy =
+  let net_kb = smaps_adj_anon anon anon_rss shared_clean pss_dirty lazy + shmem in
   cond (ltb MAX_KB net_kb) (Some U64_MAX) (Some (net_kb * 1024))
 
 abbrev pub effective_mem_spec : ℕ → Option ℕ → ℕ

@@ -22,16 +22,20 @@
 
 - Monotonic clocks for admission wait/grace deadlines and watchdog polling.
 - Within a single `compute_budget` call, each active or dying scope's non-reclaimable memory is bracketed between its pre- and post-`MemAvailable` samples (no unobserved free-then-reallocate trough).
+- Memory accounting inequalities at the `MemAvailable` sample point:
+  - `bracketing_reserve_safety` assumes `mem_available + ext + sum(active_mid) + dying_mid <= mem_total` and `sum_unused_exact(active) <= u64::MAX`.
+  - `bracketing_no_false_refusal` assumes `mem_total <= mem_available + ext + sum(active_mid) + sum(dying_mid)`.
 - Linux kernel `/proc` and cgroup v2 counters report process memory and liveness faithfully within standard kernel rstat/watermark lag.
 
 ## Verification
 
-Clone and bootstrap `https://github.com/anthropics/rattle` at pinned commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` (so `$RATTLE_REPO/rattle/build/rattle` exists, or unpack the matching prebuilt release into `$RATTLE_REPO`), then run with Bazel 9:
+`rattle/setup.sh` clones and bootstraps `https://github.com/anthropics/rattle` at pinned commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` into `third_party/rattle`, and `rattle/pin.bzl` enforces that exact revision and its file checksums on every Bazel build. From a clean checkout with Bazel 9:
 
 ```bash
-bazel test --override_module=rattle="$RATTLE_REPO/rattle" --jobs=2 //...
-bazel build --override_module=rattle="$RATTLE_REPO/rattle" --jobs=2 //rattle/memgate_engine:memgate_engine
+./rattle/setup.sh
+bazel test --jobs=2 //...
+bazel build --jobs=2 //rattle/memgate_engine:memgate_engine
 PYTHONPATH=src pytest -q tests/test_rattle_conformance.py
 ```
 
-If `$RATTLE_REPO` is checked out at `third_party/rattle` (the default `local_path_override` in `MODULE.bazel`) or configured in a host `bazelrc`, the `--override_module` flag may be omitted.
+If an existing prebuilt Rattle checkout at commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` is already available elsewhere, skip `./rattle/setup.sh` and pass `--override_module=rattle="$RATTLE_REPO/rattle"` to `bazel` (`rattle/pin.bzl` still verifies the checkout's commit and checksums).

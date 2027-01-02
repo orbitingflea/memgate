@@ -19,8 +19,7 @@ abbrev pub smaps_pss_spec : Option ℕ → Option ℕ → ℕ → Option ℕ
 smaps_pss_spec None _ _ = None
 smaps_pss_spec (Some _) None _ = None
 smaps_pss_spec (Some anon) (Some shmem) lazy =
-  let total_kb = min (anon + shmem) U64_MAX in
-  let net_kb = total_kb - lazy in
+  let net_kb = (anon + shmem) - lazy in
   cond (ltb MAX_KB net_kb) (Some U64_MAX) (Some (net_kb * 1024))
 
 abbrev pub effective_mem_spec : ℕ → Option ℕ → ℕ

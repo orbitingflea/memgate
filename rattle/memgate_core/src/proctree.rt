@@ -47,8 +47,11 @@ pub fn parse_smaps_pss_bytes(
         Some(v) => v,
         None => return None,
     };
-    let total_kb = sat_add(anon, shmem);
-    let net_kb = sat_sub(total_kb, lazy_free_kb);
+    let net_kb = if anon >= lazy_free_kb {
+        sat_add(anon - lazy_free_kb, shmem)
+    } else {
+        sat_sub(shmem, lazy_free_kb - anon)
+    };
     if net_kb > MAX_KB_FOR_BYTES {
         Some(u64::MAX)
     } else {
@@ -142,6 +145,10 @@ mod tests {
         assert!(matches!(parse_smaps_pss_bytes(Some(10), None, 0), None));
         assert!(matches!(parse_smaps_pss_bytes(Some(10), Some(20), 5), Some(25600)));
         assert!(matches!(parse_smaps_pss_bytes(Some(10), Some(5), 50), Some(0)));
+        assert!(matches!(
+            parse_smaps_pss_bytes(Some(u64::MAX), Some(1), u64::MAX),
+            Some(1024)
+        ));
         assert_eq!(effective_non_reclaimable(4096, None), 4096);
         assert_eq!(effective_non_reclaimable(4096, Some(1024)), 1024);
     }

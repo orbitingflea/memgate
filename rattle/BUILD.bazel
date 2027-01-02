@@ -1,0 +1,6 @@
+genrule(
+    name = "rattle_pin_check",
+    srcs = ["@rattle_pin//:verified.txt"],
+    outs = ["rattle_pin_verified.txt"],
+    cmd = "cp $< $@",
+)

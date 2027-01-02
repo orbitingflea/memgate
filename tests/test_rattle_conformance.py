@@ -15,17 +15,20 @@ import pytest
 from helpers import M, unit, write_stat
 
 from memgate import _launch, _proctree, _watchdog
-from memgate._admission import REFUSE_GRACE, Admission
+from memgate._admission import REFUSE_GRACE, Admission, Job
 from memgate._cgroup import Scope
 from memgate._proctree import Process
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "bazel-bin" / "rattle" / "memgate_engine" / "memgate_engine"
 
+pytestmark = pytest.mark.skipif(
+    not ENGINE.is_file(),
+    reason=f"verified Rattle engine not built at {ENGINE}",
+)
+
 
 def _run_engine(lines: list[str]) -> list[str]:
-    if not ENGINE.is_file():
-        pytest.skip(f"verified Rattle engine not built at {ENGINE}")
     proc = subprocess.run(
         [str(ENGINE)],
         input="\n".join(lines) + "\n",
@@ -165,7 +168,7 @@ def test_watchdog_state_machine_matches_rattle(
 ) -> None:
     rng = random.Random(20270103)
     cmds: list[str] = []
-    expected: list[tuple[int, bool, bool, int, bool]] = []
+    expected: list[tuple[int, bool, bool, int, bool, str]] = []
 
     monkeypatch.setattr(
         _watchdog.ctypes,
@@ -175,9 +178,7 @@ def test_watchdog_state_machine_matches_rattle(
     monkeypatch.setattr(_watchdog, "start", lambda *_a, **_kw: _FakeProc())
     monkeypatch.setattr(_watchdog, "drain", lambda *_a, **_kw: None)
     monkeypatch.setattr(_watchdog, "warn", lambda _msg: None)
-    monkeypatch.setattr(signal, "pthread_kill", lambda _tid, _sig: None)
     monkeypatch.setattr(_watchdog.Tree, "_watch", lambda _self: None)
-    monkeypatch.setattr(_watchdog.Tree, "_kill_all", lambda _self: None)
 
     for case_i in range(120):
         claim = rng.choice([100, 500, 1000]) * 1024
@@ -200,6 +201,20 @@ def test_watchdog_state_machine_matches_rattle(
                 ev_tokens.append(f"P:{rss}:{pss}")
 
         captured: list[_watchdog.Tree] = []
+        py_actions: list[str] = []
+        kills: list[int] = [0]
+        signals_sent: list[int] = [0]
+
+        monkeypatch.setattr(
+            _watchdog.Tree,
+            "_kill_all",
+            lambda _self, k=kills: k.__setitem__(0, k[0] + 1),
+        )
+        monkeypatch.setattr(
+            signal,
+            "pthread_kill",
+            lambda _tid, _sig, s=signals_sent: s.__setitem__(0, s[0] + 1),
+        )
 
         def _fake_wait(
             _proc: Any,
@@ -207,18 +222,41 @@ def test_watchdog_state_machine_matches_rattle(
             ev_list: list[tuple[str, int, int]] = events,
             rc: int = leader_rc,
             box: list[_watchdog.Tree] = captured,
+            acts: list[str] = py_actions,
+            k_ctr: list[int] = kills,
+            s_ctr: list[int] = signals_sent,
         ) -> int:
             box.append(tree)
             for kind, rss_v, pss_v in ev_list:
+                before_k, before_s = k_ctr[0], s_ctr[0]
                 if kind == "E":
                     tree._fail(OSError("injected"))
+                    assert k_ctr[0] == before_k + 1
+                    assert s_ctr[0] == before_s + 1
+                    acts.append("E")
                 else:
+                    polled = [False]
                     live = {2: Process(1, False, rss_v)}
-                    monkeypatch.setattr(tree, "_live", lambda m=live: m)
+
+                    def _poll_live(
+                        m: dict[int, Process] = live, p: list[bool] = polled
+                    ) -> dict[int, Process]:
+                        p[0] = True
+                        return m
+
+                    monkeypatch.setattr(tree, "_live", _poll_live)
                     monkeypatch.setattr(
                         _proctree, "non_reclaimable", lambda _a, _b, v=pss_v: v
                     )
                     tree.enforce()
+                    if not polled[0]:
+                        assert k_ctr[0] == before_k
+                        acts.append("N")
+                    elif k_ctr[0] == before_k + 1:
+                        acts.append("K")
+                    else:
+                        assert k_ctr[0] == before_k
+                        acts.append("C")
             monkeypatch.setattr(tree, "_live", dict)
             return rc
 
@@ -255,7 +293,10 @@ def test_watchdog_state_machine_matches_rattle(
             stats_oom = tree.oom_killed
             stats_peak = tree.peak
 
-        expected.append((exit_code, wrote, stats_oom, stats_peak, tree.failed))
+        action_str = ",".join(py_actions) if py_actions else "-"
+        expected.append(
+            (exit_code, wrote, stats_oom, stats_peak, tree.failed, action_str)
+        )
         cmds.append(
             f"WATCHDOG {claim} {leader_rc} {int(sigterm)} {int(has_stats)} {rusage} | {' '.join(ev_tokens)}"
         )
@@ -270,6 +311,7 @@ def test_watchdog_state_machine_matches_rattle(
             parts[2] == "1",
             int(parts[3]),
             parts[4] == "1",
+            parts[5],
         )
         assert got == exp, f"case {idx}: {cmds[idx]!r} -> rattle={got} python={exp}"
 
@@ -519,7 +561,5 @@ def test_admission_budget_and_fifo_step_matches_rattle(tmp_path: Path) -> None:
         ) == exp, f"case {idx}: {cmds[idx]!r}\n  rattle={(got_budget, got_dec, got_rem)}\n  python={exp}"
 
 
-def _make_running_job(name: str, mem: int, scope: Scope, now: float) -> Any:
-    from memgate._admission import Job
-
+def _make_running_job(name: str, mem: int, scope: Scope, now: float) -> Job:
     return Job(name=name, mem=mem, scope=scope, queued=now, started=now)

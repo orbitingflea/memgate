@@ -528,9 +528,13 @@ def test_wait_timeout_validates_before_nested_exec(
         signal.signal(signal.SIGPIPE, prev_sigpipe)
 
 
-def test_protocol_rejects_unknown_event_and_bad_utf8_status(tmp_path: Path) -> None:
+def test_protocol_rejects_unknown_event_and_bad_utf8_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     sock_path = str(tmp_path / "s")
-    replies = iter([b'{"event": "mystery"}\n', b"\xff\xfe\n"])
+    monkeypatch.setattr(_launch, "launch", lambda *a, **kw: 0)
+    replies = iter([b'{"event": "mystery"}\n{"event": "admitted"}\n', b"\xff\xfe\n"])
 
     def handle(conn: socket.socket, _stop: threading.Event) -> None:
         conn.sendall(next(replies))

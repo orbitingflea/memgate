@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -28,13 +29,12 @@ def _env() -> dict[str, str]:
 
 
 def _status(sock: str) -> dict[str, Any]:
-    out = subprocess.check_output(
-        [sys.executable, "-m", "memgate.memrun", "--socket", sock, "--status"],
-        env=_env(),
-        text=True,
-        timeout=10,
-    )
-    return json.loads(out)
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(5)
+        conn.connect(sock)
+        conn.sendall(b'{"op": "status"}\n')
+        with conn.makefile() as f:
+            return json.loads(f.readline())
 
 
 def _wait_until(done: Callable[[], bool], timeout: float = 10.0) -> None:
@@ -133,7 +133,7 @@ def test_wait_timeout_cancels_queued_job_and_unblocks_fifo_follower(
                 "--name",
                 "blocker",
                 "--wait-timeout",
-                "250ms",
+                "1.5s",
                 "--",
                 "true",
             ]
@@ -179,7 +179,7 @@ def test_wait_timeout_cancels_queued_job_and_unblocks_fifo_follower(
                 _, blocker_err = blocker.communicate(timeout=10)
                 assert blocker.returncode == 124
                 assert "queued at position 1" in blocker_err
-                assert "timed out waiting for admission after 250ms" in blocker_err
+                assert "timed out waiting for admission after 1.5s" in blocker_err
 
             after = _status(sock)
             assert after["queued"] == []
@@ -209,43 +209,55 @@ def test_wait_timeout_admits_when_holder_exits_before_deadline(
             "--",
             sys.executable,
             "-c",
-            "import time; print('up', flush=True); time.sleep(0.2)",
+            "import sys; print('up', flush=True); sys.stdin.readline()",
         ]
         with running(
             holder_cmd,
             env=_env(),
             text=True,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         ) as holder:
             assert holder.stdout is not None and holder.stdout.readline() == "up\n"
 
-            waiter = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "memgate.memrun",
-                    "--socket",
-                    sock,
-                    "--mem",
-                    "200M",
-                    "--wait-timeout",
-                    "10s",
-                    "--",
-                    sys.executable,
-                    "-c",
-                    "print('admitted')",
-                ],
+            waiter_cmd = [
+                sys.executable,
+                "-m",
+                "memgate.memrun",
+                "--socket",
+                sock,
+                "--mem",
+                "200M",
+                "--name",
+                "waiter",
+                "--wait-timeout",
+                "10s",
+                "--",
+                sys.executable,
+                "-c",
+                "print('admitted')",
+            ]
+            with running(
+                waiter_cmd,
                 env=_env(),
-                check=False,
-                capture_output=True,
                 text=True,
-                timeout=10,
-            )
-            assert waiter.returncode == 0, waiter.stderr
-            assert waiter.stdout == "admitted\n"
-            assert "queued at position 1" in waiter.stderr
-            assert holder.wait(timeout=10) == 0
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            ) as waiter:
+                _wait_until(
+                    lambda: any(j["name"] == "waiter" for j in _status(sock)["queued"])
+                )
+                assert holder.stdin is not None
+                holder.stdin.write("go\n")
+                holder.stdin.flush()
+                holder.stdin.close()
+
+                out, err = waiter.communicate(timeout=10)
+                assert waiter.returncode == 0, err
+                assert out == "admitted\n"
+                assert "queued at position 1" in err
+                assert holder.wait(timeout=10) == 0
 
 
 def test_wait_timeout_zero_admits_immediately_with_real_daemon(

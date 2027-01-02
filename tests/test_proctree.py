@@ -4,10 +4,10 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 
 import pytest
-from helpers import M, running, unit
+from helpers import M, running, unit, wait_until
 
 from memgate import _proctree
 from memgate._admission import Admission
@@ -21,13 +21,6 @@ SHARE = (
     "print(flush=True)\n"
     "time.sleep(60)\n"
 )
-
-
-def _wait_until(done: Callable[[], bool]) -> None:
-    deadline = time.monotonic() + 10
-    while not done():
-        assert time.monotonic() < deadline
-        time.sleep(0.02)
 
 
 @pytest.fixture
@@ -107,7 +100,7 @@ def test_tagged_job_kill_reaches_every_process(
         procs = _proctree.processes()
         return all(pid not in procs or procs[pid].zombie for pid in pids)
 
-    _wait_until(gone)
+    wait_until(gone)
     assert job[0].non_reclaimable() == 0
 
 
@@ -192,7 +185,7 @@ def test_zombie_leader_with_live_worker_thread_is_measured_and_killed() -> None:
     with running(cmd, env=env, text=True, stdout=subprocess.PIPE) as proc:
         assert proc.stdout is not None
         assert proc.stdout.readline().strip() == "ready"
-        _wait_until(
+        wait_until(
             lambda: b"\nState:\tZ" in _proctree.read_bytes(f"/proc/{proc.pid}/status")
         )
         procs = _proctree.processes()
@@ -312,7 +305,7 @@ def test_tagged_job_kill_reaches_cleared_env_descendant() -> None:
         child_pid = int(parent.stdout.readline().strip())
         job.kill()
         assert parent.wait(timeout=5) == -9
-        _wait_until(
+        wait_until(
             lambda: child_pid not in (procs := _proctree.processes())
             or procs[child_pid].zombie
         )
@@ -540,7 +533,7 @@ def test_kill_jobs_kills_multiple_jobs_in_one_pass_and_spares_unrelated(
         assert tag_calls == 1 and proc_calls == 1
         assert p1.wait(timeout=5) == -9
         assert p2.wait(timeout=5) == -9
-        _wait_until(
+        wait_until(
             lambda: child_pid not in (procs := _proctree.processes())
             or procs[child_pid].zombie
         )

@@ -10,7 +10,7 @@ import threading
 from pathlib import Path
 
 import pytest
-from helpers import SRC
+from helpers import clean_env
 
 from memgate import _launch, memgated, memrun
 
@@ -216,12 +216,7 @@ def test_claim_name_capped_under_max_request(
 def test_status_stdout_write_failure_exits_nonzero(tmp_path: Path) -> None:
     sock_path = str(tmp_path / "s")
     stop = threading.Event()
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("MEMRUN_JOB", "MEMGATED_SOCKET")
-    }
-    env["PYTHONPATH"] = SRC
+    env = clean_env()
     cmd = [sys.executable, "-m", "memgate.memrun", "--socket", sock_path, "--status"]
     with socket.socket(socket.AF_UNIX) as lsock:
         lsock.bind(sock_path)
@@ -324,12 +319,7 @@ def test_memrun_defers_heavy_imports_until_non_nested_run() -> None:
         "    assert exc.code == 97\n"
         "assert loaded_before_connect == [True]\n"
     )
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("MEMRUN_JOB", "MEMGATED_SOCKET")
-    }
-    env["PYTHONPATH"] = SRC
+    env = clean_env()
     proc = subprocess.run(
         [sys.executable, "-c", code],
         env=env,

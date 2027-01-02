@@ -299,6 +299,63 @@ def test_subtree_catches_reparented_child_and_blocks_pid_reuse(
     assert found[p2].parent == me and found[p2].rss == 20 * 1024
 
 
+@pytest.mark.parametrize("mode", ["empty_task", "reused_pid"])
+def test_subtree_retries_on_empty_task_dir_or_reused_child_pid(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    me = os.getpid()
+    tid = str(threading.get_native_id())
+    reaper, exiting, grand = me + 4000, me + 4001, me + 4002
+    root_reads = 0
+    reaper_reads = 0
+
+    tids_by_pid = {
+        me: [tid],
+        reaper: [str(reaper)],
+        exiting: [] if mode == "empty_task" else [str(exiting)],
+        grand: [str(grand)],
+    }
+    exiting_ppid = me if mode == "empty_task" else 1
+    files: dict[tuple[int, str], bytes | BaseException] = {
+        (reaper, "status"): (
+            f"Name:\tr\nState:\tS (sleeping)\nPPid:\t{me}\nThreads:\t1\nRssAnon:\t8 kB\n".encode()
+        ),
+        (exiting, "status"): (
+            f"Name:\te\nState:\tS (sleeping)\nPPid:\t{exiting_ppid}\nThreads:\t1\nRssAnon:\t4 kB\n".encode()
+        ),
+        (grand, "status"): (
+            f"Name:\tg\nState:\tS (sleeping)\nPPid:\t{reaper}\nThreads:\t1\nRssAnon:\t12 kB\n".encode()
+        ),
+        (grand, f"task/{grand}/children"): b"",
+    }
+    _patch_procfs(monkeypatch, tids_by_pid, files)
+    orig_read_at = _proctree._read_at
+
+    def read_race(dfd: int, rel: str) -> bytes:
+        nonlocal root_reads, reaper_reads
+        if rel == f"{tid}/children":
+            root_reads += 1
+            return (
+                f"{exiting} {reaper}\n".encode()
+                if root_reads == 1
+                else f"{reaper}\n".encode()
+            )
+        if rel == f"{reaper}/children":
+            reaper_reads += 1
+            return b"" if reaper_reads == 1 else f"{grand}\n".encode()
+        return orig_read_at(dfd, rel)
+
+    monkeypatch.setattr(_proctree, "_read_at", read_race)
+    monkeypatch.setattr(
+        _proctree,
+        "processes",
+        lambda: (_ for _ in ()).throw(AssertionError("unexpected full scan")),
+    )
+    found = _proctree.subtree(me)
+    assert set(found) == {reaper, grand}
+    assert found[grand].parent == reaper and found[grand].rss == 12 * 1024
+
+
 @pytest.mark.parametrize(
     ("on_root", "exc"),
     [

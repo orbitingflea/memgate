@@ -35,7 +35,6 @@ class Tree:
         self.peak = 0
         self.oom_killed = False
         self.failed = False
-        self._leader_reaped = False
         self._leader_fd: int | None = None
         with contextlib.suppress(OSError):
             self._leader_fd = os.pidfd_open(leader)
@@ -52,14 +51,6 @@ class Tree:
             os.close(self._leader_fd)
             self._leader_fd = None
 
-    def _kill_leader(self) -> None:
-        if self._leader_fd is not None:
-            with contextlib.suppress(OSError):
-                signal.pidfd_send_signal(self._leader_fd, signal.SIGKILL)
-        elif not self._leader_reaped:
-            with contextlib.suppress(OSError):
-                os.kill(self.leader, signal.SIGKILL)
-
     def _fail(self, err: object) -> None:
         self.failed = True
         warn(f"watchdog failed: {err}")
@@ -67,7 +58,9 @@ class Tree:
             with contextlib.suppress(OSError, ValueError):
                 self.kill_job()
         finally:
-            self._kill_leader()
+            if self._leader_fd is not None:
+                with contextlib.suppress(OSError):
+                    signal.pidfd_send_signal(self._leader_fd, signal.SIGKILL)
 
     def _watch(self) -> None:
         done = False
@@ -148,12 +141,15 @@ def launch(
     rc = 125
     try:
         rc = wait(proc, tree)
-        tree._leader_reaped = True
         if not tree.failed:
             drain(proc, tree)
     except (OSError, ValueError) as e:
         tree.failed = True
         warn(f"watchdog failed: {e}")
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            proc.wait()
     finally:
         tree.stop()
     if tree.failed and not tree.oom_killed:

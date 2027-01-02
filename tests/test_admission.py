@@ -499,6 +499,37 @@ def test_surviving_scope_growing_during_budget_gets_no_credit(tmp_path: Path) ->
     assert (b.unused_claims, b.max_claim) == (600 * M, 900 * M)
 
 
+def test_transient_read_error_does_not_prune_surviving_scope(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import errno
+
+    from memgate import _cgroup
+
+    d1 = _make_scope(tmp_path, 1, 600 * M, 100 * M)
+    adm = Admission(
+        "100M",
+        str(tmp_path),
+        limits=lambda: (1000 * M, 900 * M),
+    )
+    assert len(adm.surviving) == 1
+
+    real_read_kv = _cgroup.read_kv
+
+    def fail_emfile(_path: str) -> dict[str, int]:
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(_cgroup, "read_kv", fail_emfile)
+    adm.submit("j2", 600 * M, unit(2), 2)
+    assert adm.step() == []
+    assert len(adm.surviving) == 1
+
+    monkeypatch.setattr(_cgroup, "read_kv", real_read_kv)
+    (d1 / "cgroup.events").unlink()
+    assert [(j.name, ev["event"]) for j, ev in adm.step()] == [("j2", "admitted")]
+    assert not adm.surviving
+
+
 def test_watchdog_mode_skips_cgroup_recovery(tmp_path: Path) -> None:
     _make_scope(tmp_path, 1, 400 * M, 100 * M)
     adm = Admission(
@@ -508,4 +539,5 @@ def test_watchdog_mode_skips_cgroup_recovery(tmp_path: Path) -> None:
         watchdog=True,
     )
     assert not adm.surviving
-    assert adm.recover() == 0
+    adm.recover()
+    assert not adm.surviving

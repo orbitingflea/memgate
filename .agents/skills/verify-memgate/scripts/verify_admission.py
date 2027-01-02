@@ -6,7 +6,9 @@ exhaustive bounded state spaces.
 
 from __future__ import annotations
 
+import errno
 import sys
+import tempfile
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +21,10 @@ from memgate._admission import KILL_WINDOW, REFUSE_GRACE, Admission, Job
 from memgate._cgroup import Scope
 
 M = 1 << 20
+
+
+def unit(jid: int) -> str:
+    return f"memrun-{jid}-0000000{jid}.scope"
 
 
 @dataclass(frozen=True)
@@ -59,9 +65,6 @@ def _check_admission_profile(
     _cgroup.read_non_reclaimable = fake_read
     _cgroup._kill_cgroup = fake_kill
     _cgroup.read_kv = lambda _p: {"populated": 1 if surv_pop[0] else 0}
-
-    def unit(jid: int) -> str:
-        return f"memrun-{jid}-0000000{jid}.scope"
 
     surv_scope = Scope.parse(unit(9), "/fake")
     assert surv_scope is not None
@@ -433,7 +436,74 @@ def check_admission_bfs() -> list[str]:
     return []
 
 
+def check_surviving_recovery() -> list[str]:
+    """Verify real Admission.recover(), Scope.memory_max(), and Scope.populated()."""
+    real_kv = _cgroup.read_kv
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        plain = root / unit(1)
+        plain.mkdir()
+        (plain / "cgroup.events").write_text("populated 1\n")
+        (plain / "memory.max").write_text(f"{48 * M}\n")
+        (plain / "memory.stat").write_text(f"active_anon {16 * M}\n")
+
+        split = root / unit(2)
+        (split / "job").mkdir(parents=True)
+        (split / "cgroup.events").write_text("populated 1\n")
+        (split / "memory.max").write_text(f"{40 * M}\n")
+        (split / "job" / "memory.max").write_text(f"{32 * M}\n")
+        (split / "memory.stat").write_text(f"active_anon {16 * M}\n")
+        (split / "job" / "memory.stat").write_text(f"active_anon {8 * M}\n")
+
+        unpop = root / unit(3)
+        unpop.mkdir()
+        (unpop / "cgroup.events").write_text("populated 0\n")
+        (unpop / "memory.max").write_text(f"{32 * M}\n")
+
+        uncapped = root / unit(4)
+        uncapped.mkdir()
+        (uncapped / "cgroup.events").write_text("populated 1\n")
+        (uncapped / "memory.max").write_text("max\n")
+
+        (root / "other.scope").mkdir()
+        (root / unit(5)).symlink_to(plain)
+
+        adm = Admission("16M", str(root), limits=lambda: (128 * M, 96 * M))
+        got = [(s.unit, c) for s, c in adm.surviving.items()]
+        want = [(unit(1), 48 * M), (unit(2), 32 * M)]
+        if got != want:
+            return [f"A2 RECOVER_MISMATCH: got={got} want={want}"]
+
+        adm.submit("j6", 48 * M, unit(6), 6)
+        if adm.step():
+            return ["A2 RECOVER_OVER_ADMIT"]
+
+        def fail_emfile(_p: str) -> dict[str, int]:
+            raise OSError(errno.EMFILE, "Too many open files")
+
+        _cgroup.read_kv = fail_emfile
+        try:
+            if adm.step() or len(adm.surviving) != 2:
+                return ["A2 TRANSIENT_ERROR_PRUNED_SURVIVING"]
+        finally:
+            _cgroup.read_kv = real_kv
+
+        (plain / "cgroup.events").write_text("populated 0\n")
+        (split / "cgroup.events").unlink()
+        decided = adm.step()
+        if adm.surviving or [ev["event"] for _, ev in decided] != ["admitted"]:
+            return ["A5 SURVIVING_PRUNE_AFTER_EXIT_FAILED"]
+
+    print(
+        "[surviving_recovery] checked real slice recovery & transient errors, errors=0"
+    )
+    return []
+
+
 def run_all() -> list[str]:
+    errs = check_surviving_recovery()
+    if errs:
+        return errs
     return check_admission_bfs()
 
 

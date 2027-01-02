@@ -161,19 +161,23 @@ def test_scope_memory_pressure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     assert scope.memory_pressure() is None
 
 
-def test_scope_populated_and_memory_max(tmp_path: Path) -> None:
+def test_scope_populated_and_memory_max(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import errno
+
     u = unit(17)
     scope = _cgroup.Scope.parse(u, str(tmp_path))
     assert scope is not None
     scope_dir = tmp_path / u
     job_dir = scope_dir / "job"
-    assert not scope.populated()
+    assert scope.populated() is False
     assert scope.memory_max() is None
 
     scope_dir.mkdir()
     (scope_dir / "cgroup.events").write_text("populated 1\nfrozen 0\n")
     (scope_dir / "memory.max").write_text(f"{64 * M}\n")
-    assert scope.populated()
+    assert scope.populated() is True
     assert scope.memory_max() == 64 * M
 
     job_dir.mkdir()
@@ -189,7 +193,13 @@ def test_scope_populated_and_memory_max(tmp_path: Path) -> None:
     assert scope.memory_max() is None
 
     (scope_dir / "cgroup.events").write_text("populated 0\n")
-    assert not scope.populated()
+    assert scope.populated() is False
 
     (scope_dir / "cgroup.events").write_text("populated bad\n")
-    assert not scope.populated()
+    assert scope.populated() is None
+
+    def raise_emfile(*_args: object, **_kwargs: object) -> object:
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(_cgroup, "read_kv", raise_emfile)
+    assert scope.populated() is None

@@ -71,22 +71,16 @@ class Admission:
         self.surviving: dict[Scope, int] = {}
         self.recover()
 
-    def recover(self) -> int:
+    def recover(self) -> None:
         """Discover live capped scopes already running in slice_dir."""
         if self.watchdog:
-            return 0
+            return
         try:
             with os.scandir(self.slice_dir) as it:
                 entries = sorted(it, key=lambda e: e.name)
         except OSError:
-            return 0
-        active = {job.scope.unit for job in self.queue + self.running}
-        active |= {scope.unit for scope in self.dying}
-        active |= {scope.unit for scope in self.surviving}
-        added = 0
+            return
         for entry in entries:
-            if entry.name in active:
-                continue
             try:
                 is_dir = entry.is_dir(follow_symlinks=False)
             except OSError:
@@ -94,19 +88,16 @@ class Admission:
             if not is_dir:
                 continue
             scope = Scope.parse(entry.name, self.slice_dir)
-            if scope is None or not scope.populated():
+            if scope is None or scope.populated() is not True:
                 continue
             claim = scope.memory_max()
             if claim is None:
                 continue
             self.surviving[scope] = claim
-            active.add(scope.unit)
-            added += 1
-        return added
 
     def _prune_surviving(self) -> None:
         for scope in list(self.surviving):
-            if not scope.populated():
+            if scope.populated() is False:
                 del self.surviving[scope]
 
     def submit(self, name: str, mem: Any, unit: str, client: int) -> Job:

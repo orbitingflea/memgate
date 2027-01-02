@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import subprocess
 from typing import NamedTuple
@@ -104,11 +105,13 @@ class Scope(NamedTuple):
                 return val
         return None
 
-    def populated(self) -> bool:
+    def populated(self) -> bool | None:
         try:
             return read_kv(f"{self.base}/cgroup.events").get("populated", 0) > 0
-        except (OSError, ValueError):
-            return False
+        except OSError as exc:
+            return False if exc.errno in (errno.ENOENT, errno.ENODEV) else None
+        except ValueError:
+            return None
 
     def job_populated(self) -> bool:
         try:

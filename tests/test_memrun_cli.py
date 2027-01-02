@@ -34,6 +34,7 @@ CMD = ("--", "true")
         ((*STATUS, "--mem", ""), 2),
         ((*STATUS, "--stats-file", "s"), 2),
         ((*STATUS, "--stats-file", ""), 2),
+        ((*RUN, "--stats-file", "", *CMD), 2),
         ((*STATUS, "--name", "n"), 2),
         ((*STATUS, "--name", ""), 2),
         ((*STATUS, "--quiet"), 2),
@@ -508,6 +509,15 @@ def test_wait_timeout_validates_before_nested_exec(
             memrun.main(["--mem", "64M", "--timeout", "0", "--", "true"])
         assert bad_run.value.code == 2 and not exec_calls
         assert "must be positive" in capfd.readouterr().err
+
+        with pytest.raises(SystemExit) as bad_stats:
+            memrun.main(["--mem", "64M", "--stats-file", "", "--", "true"])
+        assert bad_stats.value.code == 2 and not exec_calls
+        assert "stats-file" in capfd.readouterr().err
+
+        with pytest.raises(SystemExit) as bad_direct:
+            memrun.run("/nonexistent/s", "64M", None, True, ["true"], stats_file="")
+        assert bad_direct.value.code == 2 and not exec_calls
 
         with pytest.raises(SystemExit) as ok:
             memrun.main(

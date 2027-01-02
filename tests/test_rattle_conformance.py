@@ -140,16 +140,9 @@ def test_proctree_smaps_pss_matches_rattle(monkeypatch: pytest.MonkeyPatch) -> N
         if lazy:
             lines.append(f"LazyFree: {lazy} kB")
         payload = ("\n".join(lines) + "\n").encode()
-        smaps = (
-            (
-                f"0-1 rw-p 0 0:0 0\nSize: {lazy}\nPss: {vma_lo}\n"
-                f"Shared_Clean: {lazy - vma_lo}\nAnonymous: {lazy}\nLazyFree: {lazy}\n"
-            ).encode()
-            if vma_lo is not None
-            else b""
-        )
         monkeypatch.setattr(_proctree, "_read_smaps_rollup", lambda _p, b=payload: b)
-        monkeypatch.setattr(_proctree, "_read_smaps", lambda _p, b=smaps: b)
+        scan = None if vma_lo is None else (0, sc or 0, 0, lazy, vma_lo)
+        monkeypatch.setattr(_proctree, "_scan_smaps_lazyfree", lambda _p, s=scan: s)
         expected.append(_proctree.non_reclaimable({1}, {1: Process(0, False, rss)}))
         toks = " ".join("-" if v is None else str(v) for v in (*opts, vma_lo))
         cmds.append(f"PSS {rss} {toks} {lazy}")

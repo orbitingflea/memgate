@@ -72,26 +72,50 @@ pub smaps_lower-sound : (anon live lazy : ℕ) →
   anon - lazy ≤ live
 smaps_lower-sound anon live lazy h = omega
 
-pub vma_lazy_pss_lo-sound : (pss anon_rss sc lazy live live_rss lp ls ls_pss : ℕ) →
-  live + lp + ls_pss ≡ pss →
-  live_rss + lp + ls ≡ anon_rss →
-  live ≤ live_rss →
+pub vma_lazy_pss_lo-sound-none : (pss anon_rss sc pc lazy a_pss a_rss c_pss c_rss lp ls ls_pss : ℕ) →
+  a_pss + lp + ls_pss + c_pss ≡ pss →
+  a_rss + lp + ls + c_rss ≡ anon_rss →
+  a_pss ≤ a_rss →
+  c_pss ≤ c_rss →
   ls_pss ≤ ls →
   lp + ls ≡ lazy →
   ls ≤ sc →
-  vma_lazy_pss_lo_spec pss anon_rss sc lazy ≤ lp + ls_pss
-vma_lazy_pss_lo-sound pss anon_rss sc lazy live live_rss lp ls ls_pss h1 h2 h3 h4 h5 h6 = grind_qf
+  vma_lazy_pss_lo_spec pss anon_rss sc pc None lazy ≤ lp + ls_pss
+vma_lazy_pss_lo-sound-none pss anon_rss sc pc lazy a_pss a_rss c_pss c_rss lp ls ls_pss h1 h2 h3 h4 h5 h6 h7 = grind_qf
 
-pub vma_lazy_pss_lo-exact-private : (pss anon_rss lazy : ℕ) →
+pub vma_lazy_pss_lo-sound-dirty : (pss anon_rss sc pc lazy a_pss a_rss c_pss c_rss lp ls ls_pss : ℕ) →
+  a_pss + lp + ls_pss + c_pss ≡ pss →
+  a_rss + lp + ls + c_rss ≡ anon_rss →
+  a_pss ≤ a_rss →
+  c_pss ≤ c_rss →
+  ls_pss ≤ ls →
+  lp + ls ≡ lazy →
+  ls ≤ sc →
+  lp + ls + c_rss ≡ sc + pc →
+  vma_lazy_pss_lo_spec pss anon_rss sc pc (Some a_pss) lazy ≤ lp + ls_pss
+vma_lazy_pss_lo-sound-dirty pss anon_rss sc pc lazy a_pss a_rss c_pss c_rss lp ls ls_pss h1 h2 h3 h4 h5 h6 h7 h8 = grind_qf
+
+pub vma_lazy_pss_lo-exact-dirty : (pss anon_rss sc pc a_pss a_rss lp ls ls_pss lazy : ℕ) →
+  a_pss + lp + ls_pss ≡ pss →
+  a_rss + lp + ls ≡ anon_rss →
+  a_pss ≤ a_rss →
+  ls_pss ≤ ls →
+  lp + ls ≡ lazy →
+  ls ≤ sc →
+  sc + pc ≡ lazy →
+  vma_lazy_pss_lo_spec pss anon_rss sc pc (Some a_pss) lazy ≡ lp + ls_pss
+vma_lazy_pss_lo-exact-dirty pss anon_rss sc pc a_pss a_rss lp ls ls_pss lazy h1 h2 h3 h4 h5 h6 h7 = grind_qf
+
+pub vma_lazy_pss_lo-exact-private : (pss anon_rss pc lazy : ℕ) →
   lazy ≤ pss →
-  vma_lazy_pss_lo_spec pss anon_rss 0 lazy ≡ lazy
-vma_lazy_pss_lo-exact-private pss anon_rss lazy h = grind_qf
+  vma_lazy_pss_lo_spec pss anon_rss 0 pc None lazy ≡ lazy
+vma_lazy_pss_lo-exact-private pss anon_rss pc lazy h = grind_qf
 
 pub vma_lazy_pss_lo-exact-shared-private-live : (pss anon_rss live ls_pss lazy : ℕ) →
   live + ls_pss ≡ pss →
   live + lazy ≡ anon_rss →
   ls_pss ≤ lazy →
-  vma_lazy_pss_lo_spec pss anon_rss lazy lazy ≡ ls_pss
+  vma_lazy_pss_lo_spec pss anon_rss lazy live (Some 0) lazy ≡ ls_pss
 vma_lazy_pss_lo-exact-shared-private-live pss anon_rss live ls_pss lazy h1 h2 h3 = grind_qf
 
 pub smaps_adj_anon-sound : (anon r sc vma_lo live lazy lp ls : ℕ) →

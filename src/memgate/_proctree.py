@@ -92,9 +92,9 @@ def _live_task_status(pid: str) -> bytes | None:
     return None
 
 
-def _read_smaps_file(pid: int, name: str) -> bytes:
+def _read_smaps_rollup(pid: int) -> bytes:
     try:
-        return read_bytes(f"/proc/{pid}/{name}")
+        return read_bytes(f"/proc/{pid}/smaps_rollup")
     except ProcessLookupError:
         try:
             tids = _other_tids(pid)
@@ -102,17 +102,30 @@ def _read_smaps_file(pid: int, name: str) -> bytes:
             raise ProcessLookupError from None
         for tid in tids:
             with contextlib.suppress(FileNotFoundError, ProcessLookupError):
-                if raw := read_bytes(f"/proc/{pid}/task/{tid}/{name}"):
+                if raw := read_bytes(f"/proc/{pid}/task/{tid}/smaps_rollup"):
                     return raw
         raise
 
 
-def _read_smaps_rollup(pid: int) -> bytes:
-    return _read_smaps_file(pid, "smaps_rollup")
+def _scan_smaps_lazyfree(pid: int) -> tuple[int, int, int, int, int] | None:
+    def scan(path: str) -> tuple[int, int, int, int, int] | None:
+        with open(path, "rb") as f:
+            return _parse_smaps_lazyfree(f)
 
-
-def _read_smaps(pid: int) -> bytes:
-    return _read_smaps_file(pid, "smaps")
+    try:
+        return scan(f"/proc/{pid}/smaps")
+    except ProcessLookupError:
+        try:
+            tids = _other_tids(pid)
+        except OSError:
+            return None
+        for tid in tids:
+            with contextlib.suppress(OSError, ValueError):
+                if (parsed := scan(f"/proc/{pid}/task/{tid}/smaps")) is not None:
+                    return parsed
+        return None
+    except (OSError, ValueError):
+        return None
 
 
 def _read_environ(pid: str) -> bytes:
@@ -196,58 +209,110 @@ def _tagged_by_unit(units: Collection[str]) -> dict[str, set[int]]:
     return found
 
 
-def _parse_smaps_lazyfree(raw: bytes) -> tuple[int, int] | None:
-    blocks = (b"\n" + raw + b"\n").split(b"\nSize:")[1:]
-    if not blocks:
+class _Rollup(NamedTuple):
+    anon: int
+    shmem: int
+    lazy: int
+    anon_rss: int | None
+    sc: int | None
+    pc: int | None
+    pss: int | None
+
+
+def _parse_smaps_lazyfree(
+    lines: Iterable[bytes],
+) -> tuple[int, int, int, int, int] | None:
+    saw_vma = False
+    tot_pss = tot_sc = tot_pc = tot_lazy = lazy_pss_lo = 0
+    pss = anon_rss = sc = pc = pss_dirty = None
+    lazy = 0
+
+    def finish() -> bool:
+        nonlocal tot_pss, tot_sc, tot_pc, tot_lazy, lazy_pss_lo
+        if not saw_vma:
+            return True
+        if pss is None or sc is None or pc is None:
+            return False
+        tot_pss += pss
+        tot_sc += sc
+        tot_pc += pc
+        tot_lazy += lazy
+        if lazy > 0:
+            if anon_rss is None:
+                return False
+            vma_lo = max(0, lazy - max(0, anon_rss - pss), lazy - sc)
+            if pss_dirty is not None:
+                clean_live = max(0, sc + pc - lazy)
+                vma_lo = max(vma_lo, pss - pss_dirty - clean_live)
+            lazy_pss_lo += min(pss, vma_lo)
+        return True
+
+    for line in lines:
+        if line.startswith(b"Size:"):
+            if not finish():
+                return None
+            saw_vma = True
+            pss = anon_rss = sc = pc = pss_dirty = None
+            lazy = 0
+        elif not saw_vma:
+            continue
+        elif line.startswith(b"Pss:"):
+            pss = int(line.split()[1])
+        elif line.startswith(b"Pss_Dirty:"):
+            pss_dirty = int(line.split()[1])
+        elif line.startswith(b"Shared_Clean:"):
+            sc = int(line.split()[1])
+        elif line.startswith(b"Private_Clean:"):
+            pc = int(line.split()[1])
+        elif line.startswith(b"Anonymous:"):
+            anon_rss = int(line.split()[1])
+        elif line.startswith(b"LazyFree:"):
+            lazy = int(line.split()[1])
+    if not saw_vma or not finish():
         return None
-    lazy_total = 0
-    lazy_pss_lo = 0
-    for block in blocks:
-        if b"\nLazyFree:" not in block:
-            continue
-        lazy = find_int(block, b"\nLazyFree:") or 0
-        if lazy <= 0:
-            continue
-        pss = find_int(block, b"\nPss:")
-        anon_rss = find_int(block, b"\nAnonymous:")
-        shared_clean = find_int(block, b"\nShared_Clean:")
-        if pss is None or anon_rss is None or shared_clean is None:
-            return None
-        lazy_total += lazy
-        lazy_pss_lo += min(
-            pss, max(0, lazy - max(0, anon_rss - pss), lazy - shared_clean)
-        )
-    return lazy_total, lazy_pss_lo
+    return tot_pss, tot_sc, tot_pc, tot_lazy, lazy_pss_lo
 
 
-def _parse_smaps_pss_bounds(raw: bytes, smaps: bytes = b"") -> tuple[int, int] | None:
+def _parse_rollup(raw: bytes) -> _Rollup | None:
     buf = b"\n" + raw + b"\n"
     anon = find_int(buf, b"\nPss_Anon:")
     shmem = find_int(buf, b"\nPss_Shmem:")
     if anon is None or shmem is None:
         return None
-    lazy = find_int(buf, b"\nLazyFree:") or 0
-    if lazy <= 0:
-        exact = max(0, anon + shmem) * 1024
+    return _Rollup(
+        anon,
+        shmem,
+        find_int(buf, b"\nLazyFree:") or 0,
+        find_int(buf, b"\nAnonymous:"),
+        find_int(buf, b"\nShared_Clean:"),
+        find_int(buf, b"\nPrivate_Clean:"),
+        find_int(buf, b"\nPss:"),
+    )
+
+
+def _rollup_bounds(
+    r: _Rollup, vma_lazy_lo: int | None = None, anon_cap: int | None = None
+) -> tuple[int, int]:
+    if r.lazy <= 0:
+        exact = max(0, r.anon + r.shmem) * 1024
         return exact, exact
-    lo_anon = max(0, anon - lazy)
-    hi_anon = anon
-    if (anon_rss := find_int(buf, b"\nAnonymous:")) is not None:
-        hi_anon = min(hi_anon, max(0, anon_rss - lazy))
-    if (shared_clean := find_int(buf, b"\nShared_Clean:")) is not None:
-        hi_anon = min(hi_anon, max(0, anon - max(0, lazy - shared_clean)))
-    if hi_anon > lo_anon and smaps:
-        parsed = _parse_smaps_lazyfree(smaps)
-        if parsed is not None and parsed[0] == lazy:
-            hi_anon = min(hi_anon, max(0, anon - parsed[1]))
-    lo = max(0, lo_anon + shmem) * 1024
-    hi = max(0, hi_anon + shmem) * 1024
+    lo_anon = max(0, r.anon - r.lazy)
+    hi_anon = r.anon
+    if r.anon_rss is not None:
+        hi_anon = min(hi_anon, max(0, r.anon_rss - r.lazy))
+    if r.sc is not None:
+        hi_anon = min(hi_anon, max(0, r.anon - max(0, r.lazy - r.sc)))
+    if vma_lazy_lo is not None:
+        base_anon = r.anon if anon_cap is None else max(r.anon, anon_cap)
+        hi_anon = min(hi_anon, max(0, base_anon - vma_lazy_lo))
+    lo = max(0, lo_anon + r.shmem) * 1024
+    hi = max(0, hi_anon + r.shmem) * 1024
     return min(lo, hi), hi
 
 
 def _parse_smaps_pss(raw: bytes) -> int | None:
-    bounds = _parse_smaps_pss_bounds(raw)
-    return None if bounds is None else bounds[1]
+    r = _parse_rollup(raw)
+    return None if r is None else _rollup_bounds(r)[1]
 
 
 def smaps_rollup_supported() -> bool:
@@ -269,9 +334,9 @@ def _job_pids(
     ) & procs.keys()
 
 
-def _pid_non_reclaimable_bounds(
+def _read_rollup_or_fallback(
     pid: int, procs: Mapping[int, Process]
-) -> tuple[int, int]:
+) -> _Rollup | tuple[int, int]:
     try:
         raw = _read_smaps_rollup(pid)
     except (FileNotFoundError, ProcessLookupError):
@@ -281,20 +346,39 @@ def _pid_non_reclaimable_bounds(
         return rss, rss
     if not raw:
         return 0, 0
-    bounds = _parse_smaps_pss_bounds(raw)
-    if bounds is None:
+    r = _parse_rollup(raw)
+    if r is None:
         rss = procs[pid].rss
         return rss, rss
-    if bounds[0] < bounds[1]:
-        try:
-            smaps = _read_smaps(pid)
-        except OSError:
-            smaps = b""
-        if smaps:
-            refined = _parse_smaps_pss_bounds(raw, smaps)
-            if refined is not None:
-                return refined
-    return bounds
+    return r
+
+
+def _pid_non_reclaimable_bounds(
+    pid: int, procs: Mapping[int, Process]
+) -> tuple[int, int]:
+    r1 = _read_rollup_or_fallback(pid, procs)
+    if not isinstance(r1, _Rollup):
+        return r1
+    for _ in range(2):
+        bounds1 = _rollup_bounds(r1)
+        if bounds1[0] >= bounds1[1]:
+            return bounds1
+        parsed = _scan_smaps_lazyfree(pid)
+        if parsed is None:
+            return bounds1
+        r2 = _read_rollup_or_fallback(pid, procs)
+        if not isinstance(r2, _Rollup):
+            return r2
+        tot_pss, tot_sc, tot_pc, tot_lazy, lazy_pss_lo = parsed
+        if (
+            tot_lazy == r1.lazy == r2.lazy
+            and (r1.sc is None or r2.sc is None or tot_sc == r1.sc == r2.sc)
+            and (r1.pc is None or r2.pc is None or tot_pc == r1.pc == r2.pc)
+            and (r1.pss is None or r2.pss is None or tot_pss <= max(r1.pss, r2.pss))
+        ):
+            return _rollup_bounds(r2, lazy_pss_lo, max(r1.anon, r2.anon))
+        r1 = r2
+    return _rollup_bounds(r1)
 
 
 def _pid_non_reclaimable(pid: int, procs: Mapping[int, Process]) -> int:

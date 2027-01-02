@@ -15,9 +15,14 @@ abbrev pub is_live_spec : Bool → ℕ → Bool → Bool
 is_live_spec leader_zombie threads has_live_sibling =
   cond leader_zombie (ltb 1 threads && has_live_sibling) true
 
-abbrev pub vma_lazy_pss_lo_spec : ℕ → ℕ → ℕ → ℕ → ℕ
-vma_lazy_pss_lo_spec pss anon_rss shared_clean lazy =
+abbrev pub vma_lazy_pss_lo_spec : ℕ → ℕ → ℕ → ℕ → Option ℕ → ℕ → ℕ
+vma_lazy_pss_lo_spec pss anon_rss shared_clean _ None lazy =
   min pss (max (lazy - (anon_rss - pss)) (lazy - shared_clean))
+vma_lazy_pss_lo_spec pss anon_rss shared_clean private_clean (Some pss_dirty) lazy =
+  min pss
+    (max
+      (max (lazy - (anon_rss - pss)) (lazy - shared_clean))
+      (pss - pss_dirty - ((shared_clean + private_clean) - lazy)))
 
 abbrev pub smaps_bound_rss : ℕ → Option ℕ → ℕ → ℕ
 smaps_bound_rss acc None _ = acc

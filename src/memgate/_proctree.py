@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import signal
 from collections.abc import Collection, Iterable, Mapping
@@ -16,6 +17,40 @@ class Process(NamedTuple):
     zombie: bool
     rss: int
     """Anonymous and shared bytes; pages shared by processes count in each."""
+
+
+def _stat_info(pid: int) -> tuple[int, int] | None:
+    try:
+        buf = read_bytes(f"/proc/{pid}/stat")
+    except OSError:
+        return None
+    end = buf.rfind(b")")
+    if end == -1:
+        return None
+    fields = buf[end + 2 :].split()
+    if len(fields) <= 19:
+        return None
+    try:
+        return int(fields[1]), int(fields[19])
+    except ValueError:
+        return None
+
+
+def _pidfd_alive(fd: int) -> bool:
+    try:
+        signal.pidfd_send_signal(fd, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _children(procs: Mapping[int, Process]) -> dict[int, list[int]]:
+    children: dict[int, list[int]] = {}
+    for pid, proc in procs.items():
+        children.setdefault(proc.parent, []).append(pid)
+    return children
 
 
 def processes() -> dict[int, Process]:
@@ -33,9 +68,7 @@ def processes() -> dict[int, Process]:
 
 def descendants(roots: Iterable[int], procs: Mapping[int, Process]) -> set[int]:
     """Return every process below roots, without the roots."""
-    children: dict[int, list[int]] = {}
-    for pid, proc in procs.items():
-        children.setdefault(proc.parent, []).append(pid)
+    children = _children(procs)
     found: set[int] = set()
     pending = [pid for pid in roots if pid > 0]
     while pending:
@@ -100,8 +133,11 @@ class TaggedJob(NamedTuple):
     def parse(cls, unit: str, memrun: int) -> TaggedJob | None:
         return cls(unit, memrun) if UNIT_RE.fullmatch(unit) else None
 
+    def _tag(self) -> bytes:
+        return b"\0MEMRUN_JOB=" + self.unit.encode() + b"\0"
+
     def _tagged(self) -> set[int]:
-        tag = b"\0MEMRUN_JOB=" + self.unit.encode() + b"\0"
+        tag = self._tag()
         tagged: set[int] = set()
         for name in os.listdir("/proc"):
             if name.isdigit():
@@ -109,6 +145,39 @@ class TaggedJob(NamedTuple):
                     if tag in b"\0" + read_bytes(f"/proc/{name}/environ"):
                         tagged.add(int(name))
         return tagged
+
+    def _pin_tagged(
+        self, tag: bytes, pids: Iterable[int]
+    ) -> list[tuple[int, int, int]]:
+        pinned: list[tuple[int, int, int]] = []
+        try:
+            for pid in pids:
+                try:
+                    fd = os.pidfd_open(pid)
+                except ProcessLookupError:
+                    continue
+                except OSError as e:
+                    if e.errno in (errno.ENOSYS, errno.EPERM):
+                        raise
+                    continue
+                kept = False
+                try:
+                    raw = read_bytes(f"/proc/{pid}/environ")
+                    stat = _stat_info(pid)
+                    if tag in b"\0" + raw and stat is not None and _pidfd_alive(fd):
+                        pinned.append((pid, fd, stat[1]))
+                        kept = True
+                except OSError as e:
+                    if e.errno == errno.ENOSYS:
+                        raise
+                finally:
+                    if not kept:
+                        os.close(fd)
+        except BaseException:
+            for _, fd, _ in pinned:
+                os.close(fd)
+            raise
+        return pinned
 
     def _measure(self, *roots: int) -> int:
         tagged, procs = self._tagged(), processes()
@@ -123,5 +192,48 @@ class TaggedJob(NamedTuple):
         return used, used
 
     def kill(self) -> None:
-        if tagged := self._tagged():
+        if not (tagged := self._tagged()):
+            return
+        try:
+            pending = self._pin_tagged(self._tag(), tagged)
+        except OSError:
             kill(tagged | descendants(tagged, processes()))
+            return
+        if not pending:
+            return
+        children = _children(processes())
+        seen = {pid for pid, _, _ in pending}
+        try:
+            while pending:
+                parent, parent_fd, parent_start = pending.pop()
+                try:
+                    for child in children.get(parent, ()):
+                        if child <= 0 or child in seen:
+                            continue
+                        try:
+                            child_fd = os.pidfd_open(child)
+                        except OSError:
+                            continue
+                        kept = False
+                        try:
+                            stat = _stat_info(child)
+                            if (
+                                stat is not None
+                                and stat[0] == parent
+                                and stat[1] >= parent_start
+                                and _pidfd_alive(parent_fd)
+                                and _pidfd_alive(child_fd)
+                            ):
+                                seen.add(child)
+                                pending.append((child, child_fd, stat[1]))
+                                kept = True
+                        finally:
+                            if not kept:
+                                os.close(child_fd)
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        signal.pidfd_send_signal(parent_fd, signal.SIGKILL)
+                finally:
+                    os.close(parent_fd)
+        finally:
+            for _, fd, _ in pending:
+                os.close(fd)

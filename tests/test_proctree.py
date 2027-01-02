@@ -153,3 +153,60 @@ def test_watchdog_admission_counts_tagged_processes(
     admission.release(claim)
     admission.step()
     job[1].wait(timeout=5)
+
+
+def test_tagged_job_kill_ignores_reused_root_pid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = TaggedJob(unit(os.getpid()), os.getpid())
+    with running([sys.executable, "-c", "import time; time.sleep(60)"]) as unrelated:
+        monkeypatch.setattr(TaggedJob, "_tagged", lambda _self: {unrelated.pid})
+        job.kill()
+        time.sleep(0.05)
+        assert unrelated.poll() is None
+
+
+def test_tagged_job_kill_ignores_reused_descendant_pid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = TaggedJob(unit(os.getpid()), os.getpid())
+    env = {**os.environ, "MEMRUN_JOB": job.unit}
+    sleep_cmd = [sys.executable, "-c", "import time; time.sleep(60)"]
+    with (
+        running(sleep_cmd, env=env) as target,
+        running(sleep_cmd) as unrelated,
+    ):
+        real_processes = _proctree.processes
+
+        def spoofed() -> dict[int, Process]:
+            procs = real_processes()
+            procs[unrelated.pid] = Process(target.pid, False, 0)
+            return procs
+
+        monkeypatch.setattr(_proctree, "processes", spoofed)
+        job.kill()
+        assert target.wait(timeout=5) == -9
+        time.sleep(0.05)
+        assert unrelated.poll() is None
+
+
+def test_tagged_job_kill_reaches_cleared_env_descendant() -> None:
+    job = TaggedJob(unit(os.getpid()), os.getpid())
+    env = {**os.environ, "MEMRUN_JOB": job.unit}
+    spawn = (
+        "import subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], env={}); "
+        "print(p.pid, flush=True); "
+        "time.sleep(60)"
+    )
+    with running(
+        [sys.executable, "-c", spawn], env=env, text=True, stdout=subprocess.PIPE
+    ) as parent:
+        assert parent.stdout is not None
+        child_pid = int(parent.stdout.readline().strip())
+        job.kill()
+        assert parent.wait(timeout=5) == -9
+        _wait_until(
+            lambda: child_pid not in (procs := _proctree.processes())
+            or procs[child_pid].zombie
+        )

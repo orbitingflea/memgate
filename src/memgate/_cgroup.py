@@ -8,7 +8,12 @@ import os
 import subprocess
 from typing import NamedTuple
 
-from memgate.common import UNIT_RE, read_kv, read_non_reclaimable
+from memgate.common import UNIT_RE, read_non_reclaimable
+
+
+def read_kv(path: str) -> dict[str, int]:
+    with open(path) as f:
+        return {k: int(v) for k, v, *_ in map(str.split, f)}
 
 
 class MemoryPressure(NamedTuple):
@@ -134,6 +139,30 @@ class Scope(NamedTuple):
 
     def kill(self) -> None:
         _kill_cgroup(self.base)
+
+
+def discover_scopes(slice_dir: str) -> dict[Scope, int]:
+    """Discover live capped scopes already running in slice_dir."""
+    found: dict[Scope, int] = {}
+    try:
+        with os.scandir(slice_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
+    except OSError:
+        return found
+    for entry in entries:
+        try:
+            is_dir = entry.is_dir(follow_symlinks=False)
+        except OSError:
+            continue
+        if not is_dir:
+            continue
+        scope = Scope.parse(entry.name, slice_dir)
+        if scope is None or scope.populated() is not True:
+            continue
+        claim = scope.memory_max()
+        if claim is not None:
+            found[scope] = claim
+    return found
 
 
 def _kill_cgroup(cg_dir: str) -> None:

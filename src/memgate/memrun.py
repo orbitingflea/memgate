@@ -9,13 +9,16 @@ import os
 import signal
 import socket
 import sys
+import time
 from collections.abc import Generator, Sequence
+from typing import Any
 
 from memgate.common import (
     UID,
     fail,
     in_job,
     parse_claim,
+    parse_duration,
     peer_cred,
     socket_path,
     warn,
@@ -45,6 +48,51 @@ def parse_fd(spec: str) -> int:
     raise argparse.ArgumentTypeError(f"{spec!r} is not an open inherited fd above 2")
 
 
+def _claim(
+    sock: socket.socket,
+    msg: dict[str, object],
+    *,
+    quiet: bool,
+    wait_timeout: float | None,
+    wait_spec: str | None,
+) -> dict[str, Any]:
+    buf = b""
+    deadline: float | None = None
+    try:
+        sock.sendall(json.dumps(msg).encode() + b"\n")
+        while True:
+            while b"\n" not in buf:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        fail(124, f"timed out waiting for admission after {wait_spec}")
+                    sock.settimeout(min(remaining, 3600.0))
+                try:
+                    chunk = sock.recv(4096)
+                except TimeoutError:
+                    continue
+                if not chunk:
+                    fail(97, "daemon stopped")
+                buf += chunk
+            line, _, buf = buf.partition(b"\n")
+            event = json.loads(line)
+            if not isinstance(event, dict) or "event" not in event:
+                fail(97, "daemon stopped")
+            kind = event["event"]
+            if kind == "admitted":
+                sock.settimeout(None)
+                return event
+            if kind == "refused":
+                fail(98, f"refused: max claim is {event['max_claim']}")
+            if kind == "queued":
+                if wait_timeout is not None and deadline is None:
+                    deadline = time.monotonic() + wait_timeout
+                if not quiet and wait_timeout != 0:
+                    warn(f"queued at position {event['position']}")
+    except (OSError, ValueError, KeyError):
+        fail(97, "daemon stopped")
+
+
 def run(
     sock_arg: str | None,
     mem: str,
@@ -54,11 +102,13 @@ def run(
     *,
     stats_file: str | None = None,
     pass_fds: Sequence[int] = (),
+    wait_timeout: str | None = None,
 ) -> int:
     if not argv:
         fail(2, "missing command after --")
     try:
         claim = parse_claim(mem)
+        timeout = None if wait_timeout is None else parse_duration(wait_timeout)
     except ValueError as e:
         fail(2, e)
     if in_job():
@@ -68,22 +118,16 @@ def run(
 
     unit = f"memrun-{os.getpid()}-{os.urandom(4).hex()}.scope"
     name = (name or argv[0])[:256]
-    msg = {"op": "claim", "mem": claim, "unit": unit, "name": name}
+    msg: dict[str, object] = {"op": "claim", "mem": claim, "unit": unit, "name": name}
+    wait_spec = None if wait_timeout is None else wait_timeout.strip()
     with connect(socket_path(sock_arg)) as sock:
-        try:
-            sock.sendall(json.dumps(msg).encode() + b"\n")
-            with sock.makefile() as f:
-                for event in map(json.loads, f):
-                    if event["event"] == "admitted":
-                        break
-                    if event["event"] == "refused":
-                        fail(98, f"refused: max claim is {event['max_claim']}")
-                    if not quiet:
-                        warn(f"queued at position {event['position']}")
-                else:
-                    fail(97, "daemon stopped")
-        except (OSError, ValueError):
-            fail(97, "daemon stopped")
+        event = _claim(
+            sock,
+            msg,
+            quiet=quiet,
+            wait_timeout=timeout,
+            wait_spec=wait_spec,
+        )
         if event.get("watchdog"):
             from memgate._watchdog import launch
         return launch(claim, unit, argv, stats_file=stats_file, pass_fds=pass_fds)
@@ -167,10 +211,22 @@ def main(argv: Sequence[str]) -> int:
         default=[],
         help="Keep inherited file descriptor (> 2) open in the command",
     )
+    parser.add_argument(
+        "--wait-timeout",
+        help="Max time to wait in queue before giving up, e.g. 0, 30s, 2m (exit 124)",
+    )
     parser.add_argument("argv", nargs=argparse.REMAINDER)
     a = parser.parse_args(argv)
     if a.status:
-        if a.mem or a.name or a.quiet or a.stats_file or a.pass_fd or a.argv:
+        if (
+            a.mem
+            or a.name
+            or a.quiet
+            or a.stats_file
+            or a.pass_fd
+            or a.wait_timeout is not None
+            or a.argv
+        ):
             parser.error("--status cannot be combined with run options or a command")
         if a.format is None:
             return status(a.socket)
@@ -188,6 +244,7 @@ def main(argv: Sequence[str]) -> int:
         cmd,
         stats_file=a.stats_file,
         pass_fds=a.pass_fd,
+        wait_timeout=a.wait_timeout,
     )
 
 

@@ -29,7 +29,11 @@
 
 ## Verification
 
-`rattle/setup.sh` clones and bootstraps `https://github.com/anthropics/rattle` at pinned commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` into `third_party/rattle`, and `rattle/pin.bzl` verifies that exact clean git revision, the compiler binary, and build-rule checksums (watching `.git/HEAD`, refs, `.git/index`, `build/rattle`, and pinned files for changes). From a clean checkout with Bazel 9:
+`rattle/setup.sh` clones and bootstraps `https://github.com/anthropics/rattle` at pinned commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` into `third_party/rattle`, and `rattle/pin.bzl` verifies that exact clean git revision and the SHA-256 checksums of `MODULE.bazel`, `bazel/rules.bzl`, and `build/rattle` (watching `.git/HEAD`, refs, `.git/index`, and those pinned files for changes).
+
+Prerequisites on x86-64 Linux (AVX2):
+
+- **Bootstrapping from a clean checkout**: `git`, `gcc`, `rustup` (for upstream Rattle's Cargo/musl bootstrap; 32 GiB RAM), and Bazel 9:
 
 ```bash
 ./rattle/setup.sh
@@ -38,4 +42,4 @@ bazel build --jobs=2 //rattle/memgate_engine:memgate_engine
 PYTHONPATH=src pytest -q tests/test_rattle_conformance.py
 ```
 
-If an existing prebuilt Rattle checkout at commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` is already available elsewhere, skip `./rattle/setup.sh` and pass `--override_module=rattle="$RATTLE_REPO/rattle"` to `bazel` (`rattle/pin.bzl` still verifies the checkout's commit and checksums).
+- **With an existing prebuilt Rattle checkout at commit `3237c1496bb7566637d2bacf51c67d8c984d4e56`**: `git`, `gcc`, and Bazel 9 — skip `./rattle/setup.sh` and pass `--override_module=rattle="$RATTLE_REPO/rattle"` to `bazel` (`rattle/pin.bzl` still verifies the checkout's commit and `build/rattle` checksum).

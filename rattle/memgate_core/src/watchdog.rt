@@ -307,6 +307,13 @@ pub fn resolve_cgroup_exit(
         result.exit_code ≡ pos 125
     }
     ensures oom_always_99 { oom ≡ true → result.exit_code ≡ pos 99 }
+    ensures sigterm_precedence {
+        oom ≡ false →
+        sigterm_pending ≡ true →
+        (result.exit_code ≡ pos 143
+            × result.write_stats ≡ (has_stats_file && started)
+            × result.stats_oom ≡ false)
+    }
     ensures exit_code_range { pos 0 ≤ℤ result.exit_code × result.exit_code ≤ℤ pos 255 }
 {
     let (eff_rc, eff_stats) = if has_stats_file && !started {

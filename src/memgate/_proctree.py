@@ -8,7 +8,7 @@ import signal
 from collections.abc import Collection, Iterable, Mapping
 from typing import NamedTuple
 
-from memgate.common import UNIT_RE, find_int, read_bytes
+from memgate.common import UID, UNIT_RE, find_int, read_bytes
 
 
 class Process(NamedTuple):
@@ -18,16 +18,62 @@ class Process(NamedTuple):
     """Anonymous and shared bytes; pages shared by processes count in each."""
 
 
+def _other_tids(pid: int | str) -> list[str]:
+    pid_s = str(pid)
+    return [t for t in os.listdir(f"/proc/{pid_s}/task") if t != pid_s and t.isdigit()]
+
+
+def _live_task_status(pid: str) -> bytes | None:
+    with contextlib.suppress(OSError):
+        for tid in _other_tids(pid):
+            with contextlib.suppress(OSError):
+                buf = read_bytes(f"/proc/{pid}/task/{tid}/status")
+                if b"\nState:\tZ" not in buf and b"\nState:\tX" not in buf:
+                    return buf
+    return None
+
+
+def _read_smaps_rollup(pid: int) -> bytes:
+    try:
+        return read_bytes(f"/proc/{pid}/smaps_rollup")
+    except ProcessLookupError:
+        try:
+            tids = _other_tids(pid)
+        except OSError:
+            raise ProcessLookupError from None
+        for tid in tids:
+            with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                return read_bytes(f"/proc/{pid}/task/{tid}/smaps_rollup")
+        raise
+
+
+def _read_environ(pid: str) -> bytes:
+    try:
+        return read_bytes(f"/proc/{pid}/environ")
+    except PermissionError:
+        if os.stat(f"/proc/{pid}").st_uid != UID:
+            raise
+        for tid in _other_tids(pid):
+            with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                return read_bytes(f"/proc/{pid}/task/{tid}/environ")
+        raise
+
+
 def processes() -> dict[int, Process]:
     procs: dict[int, Process] = {}
     for name in os.listdir("/proc"):
         if name.isdigit():
             with contextlib.suppress(OSError):
                 buf = read_bytes(f"/proc/{name}/status")
+                parent = find_int(buf, b"\nPPid:") or 0
+                zombie = b"\nState:\tZ" in buf
+                if zombie and (find_int(buf, b"\nThreads:") or 1) > 1:
+                    task_buf = _live_task_status(name)
+                    if task_buf is not None:
+                        buf, zombie = task_buf, False
                 fields = (b"\nRssAnon:", b"\nRssShmem:")
                 rss = sum(find_int(buf, field) or 0 for field in fields) * 1024
-                parent = find_int(buf, b"\nPPid:") or 0
-                procs[int(name)] = Process(parent, b"\nState:\tZ" in buf, rss)
+                procs[int(name)] = Process(parent, zombie, rss)
     return procs
 
 
@@ -68,7 +114,7 @@ def non_reclaimable(pids: Collection[int], procs: Mapping[int, Process]) -> int:
     total = 0
     for pid in pids:
         try:
-            raw = read_bytes(f"/proc/{pid}/smaps_rollup")
+            raw = _read_smaps_rollup(pid)
         except (FileNotFoundError, ProcessLookupError):
             continue
         except PermissionError:
@@ -106,7 +152,7 @@ class TaggedJob(NamedTuple):
         for name in os.listdir("/proc"):
             if name.isdigit():
                 with contextlib.suppress(OSError):
-                    if tag in b"\0" + read_bytes(f"/proc/{name}/environ"):
+                    if tag in b"\0" + _read_environ(name):
                         tagged.add(int(name))
         return tagged
 

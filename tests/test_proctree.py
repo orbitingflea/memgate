@@ -153,3 +153,73 @@ def test_watchdog_admission_counts_tagged_processes(
     admission.release(claim)
     admission.step()
     job[1].wait(timeout=5)
+
+
+ZOMBIE_LEADER = """
+import ctypes, sys, threading, time
+mb = int(sys.argv[1])
+ready = threading.Event()
+def worker():
+    buf = bytearray(mb << 20)
+    for i in range(0, len(buf), 4096):
+        buf[i] = 1
+    ready.set()
+    time.sleep(60)
+threading.Thread(target=worker).start()
+ready.wait()
+print("ready", flush=True)
+ctypes.CDLL(None).pthread_exit(None)
+"""
+
+
+def test_zombie_leader_with_live_worker_thread_is_measured_and_killed() -> None:
+    job = TaggedJob(unit(os.getpid()), os.getpid())
+    env = {**os.environ, "MEMRUN_JOB": job.unit}
+    cmd = [sys.executable, "-c", ZOMBIE_LEADER, "30"]
+    with running(cmd, env=env, text=True, stdout=subprocess.PIPE) as proc:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "ready"
+        _wait_until(
+            lambda: b"\nState:\tZ" in _proctree.read_bytes(f"/proc/{proc.pid}/status")
+        )
+        procs = _proctree.processes()
+        assert proc.pid in procs
+        assert not procs[proc.pid].zombie
+        assert procs[proc.pid].rss > 20 * M
+        assert _proctree.non_reclaimable({proc.pid}, procs) > 20 * M
+        assert job.non_reclaimable() > 20 * M
+        job.kill()
+        assert proc.wait(timeout=5) == -9
+        assert job.non_reclaimable() == 0
+
+
+ZOMBIE_LEADER_GROW = """
+import ctypes, os, sys, threading, time
+mb = int(sys.argv[1])
+def worker():
+    pid = os.getpid()
+    while b"\\nState:\\tZ" not in open(f"/proc/{pid}/status", "rb").read():
+        time.sleep(0.01)
+    buf = bytearray(mb << 20)
+    for i in range(0, len(buf), 4096):
+        buf[i] = 1
+    time.sleep(60)
+threading.Thread(target=worker).start()
+ctypes.CDLL(None).pthread_exit(None)
+"""
+
+
+def test_watchdog_enforces_limit_when_leader_thread_exits() -> None:
+    runner = (
+        "import sys; from memgate import _watchdog; "
+        f"sys.exit(_watchdog.launch({48 * M}, {unit(os.getpid())!r}, sys.argv[1:]))"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", runner, sys.executable, "-c", ZOMBIE_LEADER_GROW, "96"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert res.returncode == 99
+    assert "MemoryMax" in res.stderr

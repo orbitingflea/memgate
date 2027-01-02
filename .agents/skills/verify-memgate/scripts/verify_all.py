@@ -12,6 +12,7 @@ import verify_accounting
 import verify_admission
 import verify_launch_code
 import verify_launch_model
+import verify_limits
 import verify_server
 
 
@@ -19,6 +20,7 @@ def main() -> int:
     errors: list[str] = []
     for mod in (
         verify_accounting,
+        verify_limits,
         verify_admission,
         verify_server,
         verify_launch_model,

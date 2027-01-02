@@ -1,8 +1,8 @@
 """Code-coupled formal verification for memgate Server socket lifecycle (A6).
 
 Directly imports memgate.memgated.Server and memgate._admission.Admission to check
-claimant/admission synchronization across arrival orders, send faults, and EOF
-disconnects.
+claimant/admission synchronization, non-blocking I/O, step-scheduling liveness,
+and clean teardown across arrival orders, send faults, and EOF disconnects.
 """
 
 from __future__ import annotations
@@ -70,6 +70,19 @@ class _FakeSelector:
     def __init__(self) -> None:
         self.reg: dict[_FakeSock, tuple[int, Any]] = {}
         self.ready: list[_FakeSock] = []
+        self.closed = False
+
+    def get_map(self) -> dict[_FakeSock, Any] | None:
+        if self.closed:
+            return None
+        return {
+            s: type("Key", (), {"fileobj": s, "data": data})()
+            for s, (_ev, data) in self.reg.items()
+        }
+
+    def close(self) -> None:
+        self.closed = True
+        self.reg.clear()
 
     def register(self, fileobj: Any, events: int, data: Any = None) -> None:
         self.reg[fileobj] = (events, data)
@@ -352,11 +365,169 @@ def check_nonblocking_io() -> list[str]:
     return []
 
 
+def _client(sock: _FakeSock, pid: int) -> memgated.Client:
+    sock_any: Any = sock
+    return memgated.Client(sock_any, pid)
+
+
+def check_server_scheduling_and_close() -> list[str]:
+    """Verify step-scheduling non-starvation, surviving prune wake, and Server.close()."""
+    real_read = _cgroup.read_non_reclaimable
+    real_kill = _cgroup._kill_cgroup
+    real_kv = _cgroup.read_kv
+    surv_pop = [True]
+    _cgroup.read_non_reclaimable = lambda _d: 0
+    _cgroup._kill_cgroup = lambda _d: None
+    _cgroup.read_kv = lambda _p: {"populated": 1 if surv_pop[0] else 0}
+    try:
+        now = [10.0]
+        adm = Admission(
+            "10M",
+            "/fake",
+            limits=lambda: (100 * M, 100 * M),
+            clock=lambda: now[0],
+            mono_clock=lambda: now[0],
+        )
+        surv_scope = _cgroup.Scope.parse("memrun-9-00000009.scope", "/fake")
+        assert surv_scope is not None
+        adm.surviving[surv_scope] = 60 * M
+        steps = 0
+        orig_step = adm.step
+
+        def spy_step() -> list[tuple[Job, dict[str, Any]]]:
+            nonlocal steps
+            steps += 1
+            return orig_step()
+
+        adm_any: Any = adm
+        adm_any.step = spy_step
+
+        lsock = _FakeSock([], [])
+        srv: Any = memgated.Server.__new__(memgated.Server)
+        srv.lsock = lsock
+        srv.admission = adm
+        srv.claimants = {}
+        srv._next_step = None
+        srv._released = False
+        sel = _FakeSelector()
+        srv.sel = sel
+        sel.register(lsock, selectors.EVENT_READ)
+
+        s1 = _FakeSock(
+            [
+                json.dumps(
+                    {"op": "claim", "mem": 50 * M, "unit": "memrun-1-00000001.scope"}
+                ).encode()
+                + b"\n"
+            ],
+            [],
+        )
+        c1 = _client(s1, 1)
+        sel.register(s1, selectors.EVENT_READ, c1)
+        sel.ready = [s1]
+        srv.serve_once(0.1)
+        if c1.buf != b"" or len(adm.queue) != 1:
+            return ["A6 CLAIM_BUF_OR_QUEUE: claim buf not cleared or job not queued"]
+        if abs(srv._select_timeout() - 0.2) > 1e-9:
+            return [f"A6 POLL_SURVIVING_TIMEOUT: got={srv._select_timeout()} want=0.2"]
+
+        steps = 0
+        now[0] = 10.1
+        if abs(srv._select_timeout() - 0.1) > 1e-9:
+            return [f"A6 SELECT_CLAMP: got={srv._select_timeout()} want=0.1"]
+        s_st = _FakeSock([b'{"op":"status"}\n'], [])
+        sel.register(s_st, selectors.EVENT_READ, _client(s_st, 2))
+        sel.ready = [s_st]
+        srv.serve_once(0.1)
+        sel.ready = [s_st]
+        srv.serve_once(0.1)
+        if steps != 0 or not s_st.closed:
+            return [f"A6 STATUS_SKIP_FAILED: steps={steps} closed={s_st.closed}"]
+
+        now[0] = 10.2
+        if srv._select_timeout() != 0.0:
+            return [f"A6 DEADLINE_STARVED: timeout={srv._select_timeout()}"]
+        s_st2 = _FakeSock([b'{"op":"status"}\n'], [])
+        sel.register(s_st2, selectors.EVENT_READ, _client(s_st2, 3))
+        sel.ready = [s_st2]
+        srv.serve_once(0.1)
+        if steps != 1:
+            return [f"A6 DEADLINE_NO_STEP: steps={steps} want=1"]
+
+        steps = 0
+        surv_pop[0] = False
+        now[0] = 10.25
+        s_st3 = _FakeSock([b'{"op":"status"}\n'], [])
+        sel.register(s_st3, selectors.EVENT_READ, _client(s_st3, 4))
+        sel.ready = [s_st3]
+        srv.serve_once(0.1)
+        if steps != 1 or adm.surviving or len(adm.running) != 1 or adm.queue:
+            msg = (
+                f"A6 SURVIVING_PRUNE_NO_STEP: steps={steps} "
+                f"surv={len(adm.surviving)} run={len(adm.running)} q={len(adm.queue)}"
+            )
+            return [msg]
+
+        s2 = _FakeSock(
+            [
+                json.dumps(
+                    {"op": "claim", "mem": 60 * M, "unit": "memrun-2-00000002.scope"}
+                ).encode()
+                + b"\n"
+            ],
+            [BrokenPipeError()],
+        )
+        s3 = _FakeSock(
+            [
+                json.dumps(
+                    {"op": "claim", "mem": 30 * M, "unit": "memrun-3-00000003.scope"}
+                ).encode()
+                + b"\n"
+            ],
+            [],
+        )
+        sel.register(s2, selectors.EVENT_READ, _client(s2, 5))
+        sel.register(s3, selectors.EVENT_READ, _client(s3, 6))
+        sel.ready = [s2, s3]
+        srv.serve_once(0.1)
+        if srv._select_timeout() != 0.0:
+            return [
+                f"A6 QUEUED_DROP_NO_IMMEDIATE_STEP: timeout={srv._select_timeout()}"
+            ]
+        srv.serve_once(0.0)
+        if len(adm.running) != 2 or adm.queue:
+            return [
+                f"A6 QUEUED_DROP_FOLLOWER_STALLED: run={len(adm.running)} q={len(adm.queue)}"
+            ]
+
+        srv.close()
+        srv.close()
+        if not sel.closed or lsock.closed or not s1.closed or not s3.closed:
+            msg = (
+                f"A6 SERVER_CLOSE: sel={sel.closed} lsock={lsock.closed} "
+                f"s1={s1.closed} s3={s3.closed}"
+            )
+            return [msg]
+    finally:
+        _cgroup.read_non_reclaimable = real_read
+        _cgroup._kill_cgroup = real_kill
+        _cgroup.read_kv = real_kv
+
+    print(
+        "[server_scheduling] checked _select_timeout, status skip/deadline, "
+        "surviving prune wake, queued_dropped re-step, Server.close; errors=0"
+    )
+    return []
+
+
 def run_all() -> list[str]:
     errs = check_server_lifecycle()
     if errs:
         return errs
-    return check_nonblocking_io()
+    errs = check_nonblocking_io()
+    if errs:
+        return errs
+    return check_server_scheduling_and_close()
 
 
 if __name__ == "__main__":

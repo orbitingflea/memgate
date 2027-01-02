@@ -17,6 +17,7 @@ Run a single suite while iterating:
 
 ```bash
 python3 .agents/skills/verify-memgate/scripts/verify_accounting.py
+python3 .agents/skills/verify-memgate/scripts/verify_limits.py
 python3 .agents/skills/verify-memgate/scripts/verify_admission.py
 python3 .agents/skills/verify-memgate/scripts/verify_server.py
 python3 .agents/skills/verify-memgate/scripts/verify_launch_model.py
@@ -27,31 +28,32 @@ Tool choice: pure Python 3.11+ standard library (the same runtime `memgate` requ
 
 ## Coverage and sync commit
 
-`sync_commit`: `a21f8f6ccf9eb122b61b4ec723a2e6033da29af0`
+`sync_commit`: `a504532c4290ae3a9ccf10889124cab7bd091dbb`
 
 | Check | Covered files and symbols |
 |---|---|
-| `verify_accounting.py` | `src/memgate/common.py`: `read_non_reclaimable`, `NONRECLAIM`, `mem_limits`; `src/memgate/_cgroup.py`: `Scope.non_reclaimable`, `Scope.sample_non_reclaimable`; `src/memgate/_admission.py`: `Admission.budget`, `Admission.step` |
-| `verify_admission.py` | `src/memgate/_admission.py`: `Admission.submit`, `Admission.release`, `Admission.step`, `Admission.recover`, `KILL_WINDOW`, `REFUSE_GRACE`; `src/memgate/_cgroup.py`: `Scope.populated`, `Scope.memory_max` |
-| `verify_server.py` | `src/memgate/memgated.py`: `Server.serve_once`, `Server._read`, `Server._send`, `Server._drop` |
+| `verify_accounting.py` | `src/memgate/common.py`: `read_non_reclaimable`, `NONRECLAIM`; `src/memgate/_cgroup.py`: `Scope.non_reclaimable`, `Scope.sample_non_reclaimable`; `src/memgate/_admission.py`: `Admission.budget`, `Admission.step` |
+| `verify_limits.py` | `src/memgate/common.py`: `mem_limits`, `parse_reserve`, `find_int`, `read_non_reclaimable`; `src/memgate/_admission.py`: `Admission._sample_budget`, `Admission.budget`, `Admission.step`, `Admission.status` |
+| `verify_admission.py` | `src/memgate/_admission.py`: `Admission.submit`, `Admission.release`, `Admission.step`, `Admission.recover`, `KILL_WINDOW`, `REFUSE_GRACE`; `src/memgate/_cgroup.py`: `Scope.populated`, `Scope.memory_max`, `discover_scopes` |
+| `verify_server.py` | `src/memgate/memgated.py`: `Server.serve_once`, `Server._accept`, `Server._read`, `Server._write_status`, `Server._send`, `Server._drop`, `Server._poll_timeout`, `Server._select_timeout`, `Server.close` |
 | `verify_launch_model.py` | `src/memgate/_launch.py`: `GUARD`, `start`, `_terminate`, `wait`, `drain`, `finish`, `_retire`, `launch`, `DRAIN_GRACE`, `TERM_GRACE`, `KILL_WAIT`; `src/memgate/_cgroup.py`: `Scope`, `systemctl` |
-| `verify_launch_code.py` | Direct code-coupled checks on `src/memgate/_launch.py` (`GUARD`, `start`, `_terminate`, `wait`, `drain`, `finish`, `_retire`, `launch`) and `src/memgate/_cgroup.py` (`systemctl`, `SYSTEMCTL_TIMEOUT`) |
+| `verify_launch_code.py` | Direct code-coupled checks on `src/memgate/_launch.py` (`GUARD`, `start`, `_terminate`, `wait`, `drain`, `finish`, `_retire`, `launch`) and `src/memgate/_cgroup.py` (`Scope.memory_events`, `Scope.memory_pressure`, `MemoryPressure`, `systemctl`, `SYSTEMCTL_TIMEOUT`) |
 
 Before trusting a pass, check whether covered files changed after `sync_commit`:
 
 ```bash
-git diff --stat a21f8f6ccf9eb122b61b4ec723a2e6033da29af0 -- \
+git diff --stat a504532c4290ae3a9ccf10889124cab7bd091dbb -- \
   src/memgate/common.py src/memgate/_admission.py src/memgate/memgated.py \
   src/memgate/_cgroup.py src/memgate/_launch.py
 ```
 
 ## Properties verified
 
-### Admission, accounting, and daemon (`verify_accounting.py`, `verify_admission.py`, `verify_server.py`)
+### Admission, accounting, and daemon (`verify_accounting.py`, `verify_limits.py`, `verify_admission.py`, `verify_server.py`)
 
 - **A1 (Disjoint unique scopes):** A scope unit belongs to at most one of `queue`, `running`, `dying`, or `surviving`, and duplicate active units are rejected.
   - *Harm if broken:* Two jobs share one cgroup limit or one job's teardown kills another job's scope.
-- **A2 (Reserve safety under bracketing):** Every admitted batch keeps `sum(running claims) + sum(surviving claims) + ext + dying_held + reserve <= total`, and `read_non_reclaimable()` matches non-`MemAvailable` kernel memory (excluding `MADV_FREE` lazy-freed pages and `slab_reclaimable`, including `unevictable` and `sock`).
+- **A2 (Reserve safety under bracketing):** Every admitted batch keeps `sum(running claims) + sum(surviving claims) + ext + dying_held + reserve <= total` across both host and nested ancestor cgroup v2 `memory.max` limits, `read_non_reclaimable()` matches non-`MemAvailable` kernel memory (excluding `MADV_FREE` lazy-freed pages and `slab_reclaimable`, including `unevictable` and `sock`), and `status()` per-job `used` memory stays consistent with `unused_claims`.
   - *Harm if broken:* The daemon over-admits jobs into the host reserve, triggering system OOM kills.
 - **A3 (Strict FIFO among fit-possible claims):** Claims above `total - reserve` are refused immediately; all other decisions happen in exact queue order with no head-of-line jumping.
   - *Harm if broken:* Large jobs starve indefinitely behind smaller arrivals.
@@ -59,7 +61,7 @@ git diff --stat a21f8f6ccf9eb122b61b4ec723a2e6033da29af0 -- \
   - *Harm if broken:* Valid jobs fail with exit 98 instead of waiting for running jobs to finish.
 - **A5 (Progress and dying sweep):** Every dying scope receives `scope.kill()` on each `step()`, no non-head job keeps a stale `unfit_since`, and a waiting head eventually admits or refuses as jobs release and time advances.
   - *Harm if broken:* Deadlocked queue or leaked dying scopes that hold memory forever.
-- **A6 (Server claimant consistency):** Across all arrival orders and send failures (`BrokenPipeError`, partial write), `set(server.claimants) == set(queue) | set(running)`, no socket is double-unregistered, and an admitted job whose reply fails moves to `dying`.
+- **A6 (Server claimant consistency):** Across all arrival orders, non-blocking `BlockingIOError` retries, and send failures (`BrokenPipeError`, partial write), `set(server.claimants) == set(queue) | set(running)`, no socket is double-unregistered, an admitted job whose reply fails moves to `dying`, status-only turns do not starve `_select_timeout()` / `_next_step` deadlines or surviving-scope/queued-drop wakes, and `Server.close()` closes client sockets without closing `lsock`.
   - *Harm if broken:* Phantom running jobs hold claims forever after their client disconnects.
 
 ### Scope launch and teardown (`verify_launch_model.py`, `verify_launch_code.py`)
@@ -70,7 +72,7 @@ git diff --stat a21f8f6ccf9eb122b61b4ec723a2e6033da29af0 -- \
   - *Harm if broken:* OOM failures look like exit 0, corrupting callers that retry on 99.
 - **L3 (Clean teardown):** When `launch()` returns, no leader, background child, or keeper process remains in the scope, the unit is retired in systemd, and a hung `systemctl` does not hang or crash teardown.
   - *Harm if broken:* Orphaned processes keep consuming memory or failed units accumulate in systemd.
-- **L4 (Consistent stats output):** In `--stats-file` mode, when the job started, the stats file records `returncode` equal to the returned exit status and a non-stale `peak_bytes >= true_peak`; an unstarted job killed by an external signal preserves its signal exit code instead of rewriting it to `125`.
+- **L4 (Consistent stats output):** In `--stats-file` mode, when the job started, the stats file records `returncode` equal to the returned exit status, `memory_max_events` and `pressure_*_us` counters when present, and a non-stale `peak_bytes >= true_peak`; an unstarted job writes no stats file and preserves external signal exit codes instead of rewriting them to `125`.
   - *Harm if broken:* Callers record underestimated peak memory or misclassify external kills as guard failures.
 - **L5 (SIGTERM status):** A `SIGTERM` arriving before the final `sigpending()` check produces exit code `143` unless an OOM occurred (OOM takes precedence with `99`).
   - *Harm if broken:* Cancelled jobs appear to succeed or fail with the wrong exit code.
@@ -79,7 +81,7 @@ git diff --stat a21f8f6ccf9eb122b61b4ec723a2e6033da29af0 -- \
 
 ## Bounds and assumptions
 
-- **Admission bounds:** 3 concurrent jobs (both normal and impossible-claim profiles), discrete memory levels, 2 running scopes + 1 dying scope for exhaustive bracketing trajectories, and 3 clients x 3 send outcomes for `Server.serve_once()`.
+- **Admission bounds:** 3 concurrent jobs (`normal_3jobs`, `with_impossible`) and 2 jobs + 1 surviving scope (`with_surviving`), real-directory surviving-scope recovery, discrete memory levels, 2 running scopes + 1 dying scope for exhaustive bracketing trajectories, 288 nested cgroup limit cases, and 3 clients x 3 send outcomes plus non-blocking I/O and step-scheduling checks for `Server`.
 - **Admission assumptions:**
   - Linux 5.18+ cgroup v2 `memory.stat` includes the `kernel` counter.
   - `ext` is non-reclaimable memory held outside tracked `running | dying` scopes; `read_non_reclaimable()` matches non-`MemAvailable` memory within kernel rstat/watermark lag.
@@ -97,12 +99,12 @@ git diff --stat a21f8f6ccf9eb122b61b4ec723a2e6033da29af0 -- \
 ## What this check does not cover
 
 - Real Linux kernel cgroup v2 rstat batching, real `MemAvailable` watermarks, and real systemd D-Bus timing (covered by `tests/test_e2e.py`).
-- `src/memgate/memrun.py` CLI parsing, nested `MEMRUN_JOB` inheritance, and `memgated.listen()` socket lock files.
-- Watchdog mode: `src/memgate/_watchdog.py` and `src/memgate/_proctree.py` (covered by `tests/test_e2e.py` and `tests/test_proctree.py`).
+- `src/memgate/memrun.py` CLI parsing, `src/memgate/_format.py` status formatting, nested `MEMRUN_JOB` inheritance, and `memgated.listen()` socket lock files.
+- Watchdog mode: `src/memgate/_watchdog.py` and `src/memgate/_proctree.py` (covered by `tests/test_e2e.py`, `tests/test_proctree.py`, `tests/test_watchdog.py`, and optional `rattle/` conformance tests).
 
 ## Interpreting failures
 
-1. **Failure in `verify_accounting.py`, `verify_admission.py`, `verify_server.py`, or `verify_launch_code.py`:** The check executed real `memgate` code. Replay the printed trace against the named function. Treat it as a real bug unless an intentional contract change altered the expected behavior.
+1. **Failure in `verify_accounting.py`, `verify_limits.py`, `verify_admission.py`, `verify_server.py`, or `verify_launch_code.py`:** The check executed real `memgate` code. Replay the printed trace against the named function. Treat it as a real bug unless an intentional contract change altered the expected behavior.
 2. **Failure in `verify_launch_model.py`:** Replay every step of the printed trace against `src/memgate/_launch.py` and `src/memgate/_cgroup.py`.
    - If every step can occur in the real code, it is a real bug. Fix the code, not the property.
    - If a step is impossible in the real code, the model drifted from `_launch.py`. Update the model from the code and rerun.

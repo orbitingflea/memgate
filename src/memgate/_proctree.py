@@ -201,7 +201,7 @@ def _read_task_children_fd(
     try:
         tids = [t for t in os.listdir(tfd) if t.isdigit()]
         kids: list[int] = []
-        unstable = False
+        unstable = not tids
         for tid in tids:
             try:
                 raw = _read_at(tfd, f"{tid}/children")
@@ -271,6 +271,7 @@ def subtree(root: int) -> dict[int, Process]:
                             buf, lambda fd=dfd, p=pid: _live_task_status_fd(fd, p)
                         )
                         if proc.parent not in accepted:
+                            unstable = True
                             continue
                         found[pid] = proc
                         accepted.add(pid)

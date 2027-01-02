@@ -50,11 +50,14 @@ class _CleanScope:
     def job_populated(self) -> bool:
         return False
 
+    def memory_events(self) -> dict[str, int]:
+        return {"max": 0, "oom_kill": 0}
+
     def memory_peak(self) -> int:
         return 100
 
-    def oom_killed(self) -> bool:
-        return False
+    def memory_pressure(self) -> _cgroup.MemoryPressure:
+        return _cgroup.MemoryPressure(0, 0)
 
     def kill_keeper(self) -> None:
         pass
@@ -168,12 +171,14 @@ def _check_guard_and_cmd() -> list[str]:
 
 
 def _check_leftover_oom(use_stats: bool) -> list[str]:
-    state = {
+    state: dict[str, Any] = {
         "populated": True,
         "kill_calls": 0,
         "post_kill_polls": 0,
         "oom": False,
+        "max_events": 0,
         "peak": 10,
+        "pressure": _cgroup.MemoryPressure(0, 0),
     }
     sent_pids: list[int] = []
 
@@ -190,7 +195,9 @@ def _check_leftover_oom(use_stats: bool) -> list[str]:
                 if state["post_kill_polls"] >= 2:
                     state["populated"] = False
                     state["oom"] = True
+                    state["max_events"] = 7
                     state["peak"] = 99
+                    state["pressure"] = _cgroup.MemoryPressure(500, 200)
             return state["populated"]
 
         def job_pids(self) -> set[int]:
@@ -202,11 +209,14 @@ def _check_leftover_oom(use_stats: bool) -> list[str]:
         def kill_keeper(self) -> None:
             pass
 
+        def memory_events(self) -> dict[str, int]:
+            return {"max": state["max_events"], "oom_kill": 1 if state["oom"] else 0}
+
         def memory_peak(self) -> int:
             return state["peak"]
 
-        def oom_killed(self) -> bool:
-            return state["oom"]
+        def memory_pressure(self) -> _cgroup.MemoryPressure:
+            return state["pressure"]
 
     with tempfile.TemporaryDirectory() as tmp:
         stats_path = str(Path(tmp) / "s.json") if use_stats else None
@@ -229,6 +239,9 @@ def _check_leftover_oom(use_stats: bool) -> list[str]:
                 data["oom_killed"] is not True
                 or data["peak_bytes"] != 99
                 or data["returncode"] != 99
+                or data["memory_max_events"] != 7
+                or data["pressure_some_us"] != 500
+                or data["pressure_full_us"] != 200
             ):
                 return [f"L4 REAL_CODE: bad stats {data}"]
     return []
@@ -345,11 +358,14 @@ def check_real_launch_code() -> list[str]:
         def kill_keeper(self) -> None:
             pass
 
+        def memory_events(self) -> dict[str, int]:
+            return {"max": 0, "oom_kill": 0}
+
         def memory_peak(self) -> int:
             return 1234
 
-        def oom_killed(self) -> bool:
-            return False
+        def memory_pressure(self) -> _cgroup.MemoryPressure:
+            return _cgroup.MemoryPressure(0, 0)
 
     rc = _run_launch(_PoliteScope, sent_pids=polite_pids, fake_clock=True)
     if rc != 0 or polite_state["killed"] or polite_pids:
@@ -370,11 +386,14 @@ def check_real_launch_code() -> list[str]:
         def capped_at(self, _claim: int) -> bool:
             return False
 
+        def memory_events(self) -> dict[str, int] | None:
+            return None
+
         def memory_peak(self) -> int | None:
             return None
 
-        def oom_killed(self) -> bool:
-            return False
+        def memory_pressure(self) -> _cgroup.MemoryPressure | None:
+            return None
 
         def kill_keeper(self) -> None:
             pass
@@ -391,10 +410,28 @@ def check_real_launch_code() -> list[str]:
     if errs := _check_retire_and_signals():
         return errs
 
+    with tempfile.TemporaryDirectory() as tmp:
+        job_dir = Path(tmp) / "memrun-1-00000001.scope" / "job"
+        job_dir.mkdir(parents=True)
+        scope = _cgroup.Scope("memrun-1-00000001.scope", str(job_dir.parent))
+        (job_dir / "memory.events").write_text("max 4\noom_kill 0\n", encoding="utf-8")
+        (job_dir / "memory.pressure").write_text(
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=120\n"
+            "full avg10=0.00 avg60=0.00 avg300=0.00 total=45\n",
+            encoding="utf-8",
+        )
+        if scope.memory_events() != {"max": 4, "oom_kill": 0}:
+            return ["L4 REAL_CODE: Scope.memory_events() mismatch"]
+        if scope.memory_pressure() != _cgroup.MemoryPressure(120, 45):
+            return ["L4 REAL_CODE: Scope.memory_pressure() mismatch"]
+        (job_dir / "memory.pressure").unlink()
+        if scope.memory_pressure() is not None:
+            return ["L4 REAL_CODE: missing memory.pressure did not return None"]
+
     print(
         "[launch_real_code] checked GUARD, systemd-run props, drain grace, "
         "leftover OOM, reaped PID, unstarted signal, _retire, SIGTERM, "
-        "systemctl timeout; errors=0"
+        "systemctl timeout, memory events/pressure; errors=0"
     )
     return []
 

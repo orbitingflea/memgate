@@ -12,7 +12,7 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import Protocol
 
-from memgate._cgroup import Scope, systemctl
+from memgate._cgroup import MemoryPressure, Scope, systemctl
 from memgate.common import SLICE, fail, warn
 
 SYSTEMD_RUN = [
@@ -141,7 +141,15 @@ def drain(proc: subprocess.Popen[bytes], scope: JobProcesses) -> None:
 
 
 def finish(
-    claim: int, unit: str, rc: int, oom: bool, peak: int | None, stats_file: str | None
+    claim: int,
+    unit: str,
+    rc: int,
+    oom: bool,
+    peak: int | None,
+    stats_file: str | None,
+    *,
+    memory_max_events: int | None = None,
+    pressure: MemoryPressure | None = None,
 ) -> int:
     """Report how the job ended and return memrun's exit status."""
     if oom:
@@ -157,6 +165,9 @@ def finish(
             "peak_bytes": peak,
             "oom_killed": oom,
             "returncode": status,
+            "memory_max_events": memory_max_events,
+            "pressure_some_us": None if pressure is None else pressure.some_us,
+            "pressure_full_us": None if pressure is None else pressure.full_us,
         }
         try:
             _write_stats(stats_file, stats)
@@ -213,10 +224,25 @@ def launch(
     started = scope.capped_at(claim)
     if started:
         drain(proc, scope)
-    peak = scope.memory_peak()
-    oom = scope.oom_killed()
+    events = scope.memory_events()
+    oom = bool(events and events.get("oom_kill", 0) > 0)
+    if stats_file and started:
+        peak = scope.memory_peak()
+        max_events = None if events is None else events.get("max")
+        pressure = scope.memory_pressure()
+    else:
+        peak = max_events = pressure = None
     scope.kill_keeper()
     oom = _retire(unit, exited=rc >= 0) or oom
     if stats_file and not started:
         rc, stats_file = min(rc, 0) or 125, None
-    return finish(claim, unit, rc, oom, peak, stats_file)
+    return finish(
+        claim,
+        unit,
+        rc,
+        oom,
+        peak,
+        stats_file,
+        memory_max_events=max_events,
+        pressure=pressure,
+    )

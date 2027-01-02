@@ -92,3 +92,70 @@ def test_systemctl_returns_none_on_timeout(monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setattr(subprocess, "run", hang)
     assert _cgroup.systemctl("status") is None
+
+
+def test_scope_memory_events(tmp_path: Path) -> None:
+    u = unit(15)
+    scope = _cgroup.Scope.parse(u, str(tmp_path))
+    assert scope is not None
+    job_dir = tmp_path / u / "job"
+    job_dir.mkdir(parents=True)
+    assert scope.memory_events() is None
+
+    (job_dir / "memory.events").write_text(
+        "low 0\nhigh 3\nmax 12\noom 1\noom_kill 1\noom_group_kill 1\n"
+    )
+    assert scope.memory_events() == {
+        "low": 0,
+        "high": 3,
+        "max": 12,
+        "oom": 1,
+        "oom_kill": 1,
+        "oom_group_kill": 1,
+    }
+
+    (job_dir / "memory.events").write_text("max bad\n")
+    assert scope.memory_events() is None
+
+
+def test_scope_memory_pressure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import errno
+
+    u = unit(16)
+    scope = _cgroup.Scope.parse(u, str(tmp_path))
+    assert scope is not None
+    job_dir = tmp_path / u / "job"
+    job_dir.mkdir(parents=True)
+    assert scope.memory_pressure() is None
+
+    pressure = job_dir / "memory.pressure"
+    pressure.write_text(
+        "some avg10=1.46 avg60=0.83 avg300=0.67 total=5003843\n"
+        "full avg10=0.16 avg60=0.16 avg300=0.19 total=1926352\n"
+    )
+    assert scope.memory_pressure() == _cgroup.MemoryPressure(5003843, 1926352)
+
+    pressure.write_text(
+        "full total=42 avg10=0.00 extra=1\n"
+        "other total=999\n"
+        "some avg10=0.00 total=100\n"
+    )
+    assert scope.memory_pressure() == _cgroup.MemoryPressure(100, 42)
+
+    for bad in (
+        "",
+        "some avg10=0.00 total=10\n",
+        "full avg10=0.00 total=10\n",
+        "some avg10=0.00\nfull avg10=0.00 total=10\n",
+        "some total=abc\nfull total=10\n",
+        "some total=-1\nfull total=10\n",
+        "some total=10\nfull total=-5\n",
+    ):
+        pressure.write_text(bad)
+        assert scope.memory_pressure() is None
+
+    def raise_opnotsupp(*_args: object, **_kwargs: object) -> object:
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    monkeypatch.setattr("builtins.open", raise_opnotsupp)
+    assert scope.memory_pressure() is None

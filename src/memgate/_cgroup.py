@@ -10,6 +10,33 @@ from typing import NamedTuple
 from memgate.common import UNIT_RE, read_kv, read_non_reclaimable
 
 
+class MemoryPressure(NamedTuple):
+    some_us: int
+    full_us: int
+
+
+def _parse_pressure(text: str) -> MemoryPressure | None:
+    totals: dict[str, int] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts or parts[0] not in ("some", "full"):
+            continue
+        for token in parts[1:]:
+            key, sep, val = token.partition("=")
+            if sep and key == "total":
+                try:
+                    total = int(val)
+                except ValueError:
+                    return None
+                if total < 0:
+                    return None
+                totals[parts[0]] = total
+                break
+    if "some" not in totals or "full" not in totals:
+        return None
+    return MemoryPressure(totals["some"], totals["full"])
+
+
 class Scope(NamedTuple):
     unit: str
     base: str
@@ -46,17 +73,24 @@ class Scope(NamedTuple):
         except OSError:
             return False
 
-    def oom_killed(self) -> bool:
+    def memory_events(self) -> dict[str, int] | None:
         try:
-            return read_kv(f"{self.job}/memory.events").get("oom_kill", 0) > 0
+            return read_kv(f"{self.job}/memory.events")
         except (OSError, ValueError):
-            return False
+            return None
 
     def memory_peak(self) -> int | None:
         try:
             with open(f"{self.job}/memory.peak") as f:
                 return int(f.read())
         except (OSError, ValueError):
+            return None
+
+    def memory_pressure(self) -> MemoryPressure | None:
+        try:
+            with open(f"{self.job}/memory.pressure") as f:
+                return _parse_pressure(f.read())
+        except OSError:
             return None
 
     def job_populated(self) -> bool:

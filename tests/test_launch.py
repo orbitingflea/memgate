@@ -12,7 +12,7 @@ import pytest
 from helpers import M, unit
 
 from memgate import _launch
-from memgate._cgroup import Scope
+from memgate._cgroup import MemoryPressure, Scope
 
 
 class _FakeProc:
@@ -81,8 +81,9 @@ def test_launch_drains_leftover_before_reading_peak_and_oom(
 ) -> None:
     events: list[str] = []
     populated = [True]
-    oom_after_term = [False]
+    mem_events_after_term: list[dict[str, int]] = [{"max": 0, "oom_kill": 0}]
     peak_after_term = [10 * M]
+    pressure_after_term = [MemoryPressure(0, 0)]
 
     class _Scope(Scope):
         def capped_at(self, claim: int) -> bool:
@@ -91,13 +92,17 @@ def test_launch_drains_leftover_before_reading_peak_and_oom(
         def job_populated(self) -> bool:
             return populated[0]
 
+        def memory_events(self) -> dict[str, int]:
+            events.append("events")
+            return mem_events_after_term[0]
+
         def memory_peak(self) -> int | None:
             events.append("peak")
             return peak_after_term[0]
 
-        def oom_killed(self) -> bool:
-            events.append("oom")
-            return oom_after_term[0]
+        def memory_pressure(self) -> MemoryPressure | None:
+            events.append("pressure")
+            return pressure_after_term[0]
 
         def kill_keeper(self) -> None:
             events.append("kill_keeper")
@@ -105,8 +110,9 @@ def test_launch_drains_leftover_before_reading_peak_and_oom(
     def fake_terminate(_proc: Any, _scope: Scope) -> None:
         events.append("terminate")
         populated[0] = False
-        oom_after_term[0] = True
+        mem_events_after_term[0] = {"max": 17, "oom_kill": 1}
         peak_after_term[0] = 64 * M
+        pressure_after_term[0] = MemoryPressure(42000, 15000)
 
     monkeypatch.setattr(_launch, "Scope", _Scope)
     monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: _FakeProc(99, 0))
@@ -121,11 +127,14 @@ def test_launch_drains_leftover_before_reading_peak_and_oom(
     stats = tmp_path / "stats.json"
     rc = _launch.launch(64 * M, unit(2), ["true"], stats_file=str(stats))
     assert rc == 99
-    assert events == ["terminate", "peak", "oom", "kill_keeper"]
+    assert events == ["terminate", "events", "peak", "pressure", "kill_keeper"]
     data = json.loads(stats.read_text())
     assert data["oom_killed"] is True
     assert data["peak_bytes"] == 64 * M
     assert data["returncode"] == 99
+    assert data["memory_max_events"] == 17
+    assert data["pressure_some_us"] == 42000
+    assert data["pressure_full_us"] == 15000
 
 
 @pytest.mark.parametrize(
@@ -142,11 +151,14 @@ def test_launch_stats_preserves_signal_exit_when_not_started(
         def capped_at(self, claim: int) -> bool:
             return False
 
+        def memory_events(self) -> dict[str, int] | None:
+            return None
+
         def memory_peak(self) -> int | None:
             return None
 
-        def oom_killed(self) -> bool:
-            return False
+        def memory_pressure(self) -> MemoryPressure | None:
+            return None
 
         def kill_keeper(self) -> None:
             pass
@@ -163,3 +175,64 @@ def test_launch_stats_preserves_signal_exit_when_not_started(
     rc = _launch.launch(64 * M, unit(3), ["true"], stats_file=str(stats))
     assert rc == expected
     assert not stats.exists()
+
+
+def test_launch_plain_skips_peak_and_pressure_and_stats_handles_missing_psi(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[str] = []
+
+    class _Scope(Scope):
+        def capped_at(self, claim: int) -> bool:
+            return True
+
+        def job_populated(self) -> bool:
+            return False
+
+        def memory_events(self) -> dict[str, int] | None:
+            calls.append("events")
+            return {"max": 3, "oom_kill": 0}
+
+        def memory_peak(self) -> int | None:
+            calls.append("peak")
+            return 12 * M
+
+        def memory_pressure(self) -> MemoryPressure | None:
+            calls.append("pressure")
+            return None
+
+        def kill_keeper(self) -> None:
+            calls.append("kill_keeper")
+
+    monkeypatch.setattr(_launch, "Scope", _Scope)
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: _FakeProc(99, 0))
+    monkeypatch.setattr(_launch, "wait", lambda _p, _s: 0)
+    monkeypatch.setattr(_launch, "_retire", lambda _u, *, exited: False)
+    monkeypatch.setattr(signal, "signal", lambda *_a: None)
+    monkeypatch.setattr(signal, "pthread_sigmask", lambda *_a: set())
+    monkeypatch.setattr(signal, "sigpending", set)
+
+    assert _launch.launch(64 * M, unit(4), ["true"]) == 0
+    assert calls == ["events", "kill_keeper"]
+
+    calls.clear()
+    stats = tmp_path / "stats.json"
+    assert _launch.launch(64 * M, unit(5), ["true"], stats_file=str(stats)) == 0
+    assert calls == ["events", "peak", "pressure", "kill_keeper"]
+    data = json.loads(stats.read_text())
+    assert data["memory_max_events"] == 3
+    assert data["pressure_some_us"] is None
+    assert data["pressure_full_us"] is None
+
+
+def test_finish_defaults_cgroup_only_fields_to_null(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(signal, "sigpending", set)
+    stats = tmp_path / "stats.json"
+    rc = _launch.finish(64 * M, unit(6), 0, False, 10 * M, str(stats))
+    assert rc == 0
+    data = json.loads(stats.read_text())
+    assert data["memory_max_events"] is None
+    assert data["pressure_some_us"] is None
+    assert data["pressure_full_us"] is None

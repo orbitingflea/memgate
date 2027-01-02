@@ -109,6 +109,31 @@ def _wait_for(path: Path) -> None:
         time.sleep(0.01)
 
 
+def _psi_readable() -> bool:
+    try:
+        with open("/proc/pressure/memory") as f:
+            return bool(f.read())
+    except OSError:
+        return False
+
+
+def _assert_cgroup_stats(
+    data: dict[str, Any], enforcer: str, *, min_max_events: int = 0
+) -> None:
+    if enforcer == "systemd":
+        assert isinstance(data["memory_max_events"], int)
+        assert data["memory_max_events"] >= min_max_events
+        if _psi_readable():
+            assert isinstance(data["pressure_some_us"], int)
+            assert isinstance(data["pressure_full_us"], int)
+            assert data["pressure_some_us"] >= 0
+            assert data["pressure_full_us"] >= 0
+    else:
+        assert data["memory_max_events"] is None
+        assert data["pressure_some_us"] is None
+        assert data["pressure_full_us"] is None
+
+
 @pytest.mark.parametrize(
     ("mode", "script", "code"),
     [
@@ -118,13 +143,14 @@ def _wait_for(path: Path) -> None:
     ],
 )
 def test_exit_status(
-    memrun: Memrun, stats: Path | None, script: str, code: int
+    memrun: Memrun, stats: Path | None, enforcer: str, script: str, code: int
 ) -> None:
     assert memrun("sh", "-c", script).wait(timeout=20) == code
     if stats:
         data = json.loads(stats.read_text())
         assert data["returncode"] == code and data["oom_killed"] is False
         assert data["claim_bytes"] == 64 << 20 and 0 < data["peak_bytes"] < 32 << 20
+        _assert_cgroup_stats(data, enforcer)
 
 
 @pytest.mark.parametrize("mode", ["plain", "stats"])
@@ -138,6 +164,7 @@ def test_oom(memrun: Memrun, stats: Path | None, enforcer: str) -> None:
         assert data["oom_killed"] is True and data["returncode"] == 99
         limit = 64 if enforcer == "systemd" else 256
         assert 60 << 20 < data["peak_bytes"] <= limit << 20
+        _assert_cgroup_stats(data, enforcer, min_max_events=1)
 
 
 @pytest.mark.parametrize("mode", ["plain", "stats"])
@@ -153,6 +180,7 @@ def test_background_oom_after_main_exit(
         assert data["oom_killed"] is True and data["returncode"] == 99
         limit = 64 if enforcer == "systemd" else 256
         assert 60 << 20 < data["peak_bytes"] <= limit << 20
+        _assert_cgroup_stats(data, enforcer, min_max_events=1)
 
 
 @systemd_only

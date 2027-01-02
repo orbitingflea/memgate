@@ -442,3 +442,71 @@ os._exit(rc)
     rc, err, stats = _run_watchdog_case(tmp_path, body)
     assert rc == 0, err
     assert json.loads(stats.read_text())["oom_killed"] is False
+
+
+def test_watchdog_credits_private_lazyfree_with_shared_clean_file_pages(
+    tmp_path: Path,
+) -> None:
+    backing = tmp_path / "clean.bin"
+    worker = f"""
+import ctypes, mmap, os, time
+libc = ctypes.CDLL(None, use_errno=True)
+M = 1 << 20
+chunk = 4 * M
+def make_lazyfree():
+    lf = mmap.mmap(-1, 32 * M, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    base = ctypes.addressof(ctypes.c_char.from_buffer(lf))
+    for off in range(0, 32 * M, chunk):
+        for i in range(off, off + chunk, 4096):
+            lf[i] = 3
+        if libc.madvise(ctypes.c_void_p(base + off), ctypes.c_size_t(chunk), 8) != 0:
+            raise OSError(ctypes.get_errno(), "madvise")
+    return lf
+with open({str(backing)!r}, "w+b") as f:
+    f.write(b"\\x01" * (32 * M))
+    f.flush()
+    os.fsync(f.fileno())
+    file_map = mmap.mmap(f.fileno(), 32 * M, mmap.MAP_SHARED, mmap.PROT_READ)
+    for i in range(0, 32 * M, 4096):
+        _ = file_map[i]
+    live = mmap.mmap(-1, 64 * M, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    for i in range(0, 64 * M, 4096):
+        live[i] = 2
+    r1, w1 = os.pipe()
+    r2, w2 = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r1)
+        os.close(w2)
+        for i in range(0, 32 * M, 4096):
+            _ = file_map[i]
+        lf = make_lazyfree()
+        os.write(w1, b"1")
+        os.read(r2, 1)
+        os._exit(0)
+    os.close(w1)
+    os.close(r2)
+    lf = make_lazyfree()
+    assert os.read(r1, 1) == b"1"
+    time.sleep(0.35)
+    os.write(w2, b"x")
+    os.waitpid(pid, 0)
+"""
+    body = f"""
+import os, sys
+from memgate import _watchdog
+
+_watchdog.POLL = 0.05
+rc = _watchdog.launch(
+    96 << 20,
+    sys.argv[1],
+    [sys.executable, "-c", {worker!r}],
+    stats_file=sys.argv[2],
+)
+os._exit(rc)
+"""
+    rc, err, stats = _run_watchdog_case(tmp_path, body)
+    assert rc == 0, err
+    data = json.loads(stats.read_text())
+    assert data["oom_killed"] is False
+    assert data["peak_bytes"] <= 96 << 20

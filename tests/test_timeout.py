@@ -9,9 +9,9 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from helpers import running
+from helpers import clean_env, running, wait_until
 from test_e2e import _works
-from test_wait_timeout import _env, _status, _wait_until, _watchdog_server
+from test_wait_timeout import _status, _watchdog_server
 
 from memgate import _proctree
 
@@ -34,7 +34,7 @@ def sock(enforcer: str, tmp_path_factory: pytest.TempPathFactory) -> Iterator[st
     cmd = [sys.executable, "-m", "memgate.memgated", "--reserve", "0%", *opts]
     with running(
         [*cmd, "--socket", path],
-        env=_env(),
+        env=clean_env(),
         stdout=subprocess.PIPE,
     ) as daemon:
         assert daemon.stdout is not None and daemon.stdout.readline()
@@ -82,13 +82,13 @@ def test_timeout_terminates_polite_and_deaf_descendants(
     ]
     with running(
         argv,
-        env=_env(),
+        env=clean_env(),
         text=True,
         start_new_session=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     ) as proc:
-        _wait_until(lambda: ready.exists() and deaf_pid.exists())
+        wait_until(lambda: ready.exists() and deaf_pid.exists())
         pid = int(deaf_pid.read_text().strip())
         assert pid != proc.pid and os.getsid(pid) == pid
         live = _proctree.processes()
@@ -135,7 +135,7 @@ def test_timeout_preserves_command_exit_124_before_deadline(
             "-c",
             "exit 124",
         ],
-        env=_env(),
+        env=clean_env(),
         check=False,
         capture_output=True,
         text=True,
@@ -169,7 +169,7 @@ def test_timeout_excludes_queue_wait_time(tmp_path: Path) -> None:
         ]
         with running(
             holder_cmd,
-            env=_env(),
+            env=clean_env(),
             text=True,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -202,12 +202,12 @@ def test_timeout_excludes_queue_wait_time(tmp_path: Path) -> None:
             ]
             with running(
                 waiter_cmd,
-                env=_env(),
+                env=clean_env(),
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             ) as waiter:
-                _wait_until(
+                wait_until(
                     lambda: any(j["name"] == "waiter" for j in _status(sock)["queued"])
                 )
                 time.sleep(1.0)

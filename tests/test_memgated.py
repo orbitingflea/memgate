@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from helpers import SRC, M, running, unit
+from helpers import M, clean_env, running, unit
 
 from memgate import memgated, memrun
 from memgate._admission import Admission
@@ -413,7 +413,7 @@ def test_accept_drain_bounds_work_per_turn(
 def test_daemon_process_starts_private_and_stops_clean(tmp_path: Path) -> None:
     file = tmp_path / "s"
     cmd = [sys.executable, "-m", "memgate.memgated", "--socket", str(file)]
-    env = {**os.environ, "PYTHONPATH": SRC}
+    env = clean_env()
     with running(cmd, env=env, stdout=subprocess.PIPE) as daemon:
         assert daemon.stdout is not None and daemon.stdout.readline()
         assert file.stat().st_mode & 0o077 == 0

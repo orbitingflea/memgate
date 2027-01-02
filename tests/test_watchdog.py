@@ -3,27 +3,30 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
-from helpers import SRC, unit
+from helpers import clean_env, unit, wait_until
 
 from memgate import _proctree
 
 
 def _run_watchdog_case(tmp_path: Path, body: str) -> tuple[int, str, Path]:
     stats = tmp_path / "stats.json"
-    env = {**os.environ, "PYTHONPATH": SRC}
     proc = subprocess.run(
         [sys.executable, "-c", body, unit(os.getpid()), str(stats)],
-        env=env,
+        env=clean_env(),
         check=False,
         capture_output=True,
         text=True,
         timeout=10,
     )
     return proc.returncode, proc.stderr, stats
+
+
+def _child_gone(pid: int) -> bool:
+    procs = _proctree.processes()
+    return pid not in procs or procs[pid].zombie
 
 
 def test_watchdog_fails_closed_on_scan_error(tmp_path: Path) -> None:
@@ -42,7 +45,7 @@ def boom():
     raise OSError("scan boom")
 
 _proctree.processes = boom
-cmd = ["sh", "-c", "trap '' TERM; : > " + ready_path + "; exec sleep 60"]
+cmd = ["sh", "-c", 'trap "" TERM; : > "$1"; exec sleep 60', "sh", ready_path]
 rc = _watchdog.launch(64 << 20, sys.argv[1], cmd, stats_file=sys.argv[2])
 os._exit(rc)
 """
@@ -70,7 +73,9 @@ _proctree.non_reclaimable = boom
 cmd = [
     "sh",
     "-c",
-    "sleep 60 & echo $! > " + pid_path + ".tmp && mv " + pid_path + ".tmp " + pid_path + "; exec sleep 60",
+    'sleep 60 & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 60',
+    "sh",
+    pid_path,
 ]
 rc = _watchdog.launch(1, sys.argv[1], cmd, stats_file=sys.argv[2])
 os._exit(rc)
@@ -80,13 +85,7 @@ os._exit(rc)
     assert "memgate: watchdog failed: smaps boom\n" in err
     assert not stats.exists()
     child_pid = int(child_pid_file.read_text().strip())
-    deadline = time.monotonic() + 5
-    while True:
-        procs = _proctree.processes()
-        if child_pid not in procs or procs[child_pid].zombie:
-            break
-        assert time.monotonic() < deadline
-        time.sleep(0.02)
+    wait_until(lambda: _child_gone(child_pid), timeout=5.0)
 
 
 def test_watchdog_fails_closed_on_drain_error(tmp_path: Path) -> None:
@@ -104,7 +103,9 @@ _watchdog.drain = fail_drain
 cmd = [
     "sh",
     "-c",
-    "env -i sleep 60 & echo $! > " + pid_path + ".tmp && mv " + pid_path + ".tmp " + pid_path,
+    'env -i sleep 60 & echo $! > "$1.tmp" && mv "$1.tmp" "$1"',
+    "sh",
+    pid_path,
 ]
 rc = _watchdog.launch(64 << 20, sys.argv[1], cmd, stats_file=sys.argv[2])
 os._exit(rc)
@@ -114,13 +115,7 @@ os._exit(rc)
     assert err == "memgate: watchdog failed: drain boom\n"
     assert not stats.exists()
     child_pid = int(child_pid_file.read_text().strip())
-    deadline = time.monotonic() + 5
-    while True:
-        procs = _proctree.processes()
-        if child_pid not in procs or procs[child_pid].zombie:
-            break
-        assert time.monotonic() < deadline
-        time.sleep(0.02)
+    wait_until(lambda: _child_gone(child_pid), timeout=5.0)
 
 
 def test_watchdog_enforce_is_noop_when_failed_or_stopped(

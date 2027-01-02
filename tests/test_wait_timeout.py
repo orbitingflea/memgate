@@ -2,30 +2,18 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 import socket
 import subprocess
 import sys
 import threading
-import time
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
-from helpers import SRC, M, running
+from helpers import M, clean_env, running, wait_until
 
 from memgate import memgated
 from memgate._admission import Admission
-
-
-def _env() -> dict[str, str]:
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("MEMRUN_JOB", "MEMRUN_WATCHDOG_PID", "MEMGATED_SOCKET")
-    }
-    env["PYTHONPATH"] = SRC
-    return env
 
 
 def _status(sock: str) -> dict[str, Any]:
@@ -35,13 +23,6 @@ def _status(sock: str) -> dict[str, Any]:
         conn.sendall(b'{"op": "status"}\n')
         with conn.makefile() as f:
             return json.loads(f.readline())
-
-
-def _wait_until(done: Callable[[], bool], timeout: float = 10.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not done():
-        assert time.monotonic() < deadline
-        time.sleep(0.02)
 
 
 @contextlib.contextmanager
@@ -90,7 +71,7 @@ def test_wait_timeout_cancels_queued_job_and_unblocks_fifo_follower(
         ]
         with running(
             holder_cmd,
-            env=_env(),
+            env=clean_env(),
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -111,7 +92,7 @@ def test_wait_timeout_cancels_queued_job_and_unblocks_fifo_follower(
                     "--",
                     "true",
                 ],
-                env=_env(),
+                env=clean_env(),
                 check=False,
                 capture_output=True,
                 text=True,
@@ -137,12 +118,12 @@ def test_wait_timeout_cancels_queued_job_and_unblocks_fifo_follower(
             ]
             with running(
                 blocker_cmd,
-                env=_env(),
+                env=clean_env(),
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             ) as blocker:
-                _wait_until(
+                wait_until(
                     lambda: any(j["name"] == "blocker" for j in _status(sock)["queued"])
                 )
 
@@ -164,7 +145,7 @@ def test_wait_timeout_cancels_queued_job_and_unblocks_fifo_follower(
                         "-c",
                         "print('ran')",
                     ],
-                    env=_env(),
+                    env=clean_env(),
                     check=False,
                     capture_output=True,
                     text=True,
@@ -211,7 +192,7 @@ def test_wait_timeout_admits_when_holder_exits_before_deadline(
         ]
         with running(
             holder_cmd,
-            env=_env(),
+            env=clean_env(),
             text=True,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -238,12 +219,12 @@ def test_wait_timeout_admits_when_holder_exits_before_deadline(
             ]
             with running(
                 waiter_cmd,
-                env=_env(),
+                env=clean_env(),
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             ) as waiter:
-                _wait_until(
+                wait_until(
                     lambda: any(j["name"] == "waiter" for j in _status(sock)["queued"])
                 )
                 assert holder.stdin is not None
@@ -272,7 +253,7 @@ def test_wait_timeout_zero_admits_immediately_with_real_daemon(
         "--socket",
         sock,
     ]
-    with running(daemon_cmd, env=_env(), stdout=subprocess.PIPE) as daemon:
+    with running(daemon_cmd, env=clean_env(), stdout=subprocess.PIPE) as daemon:
         assert daemon.stdout is not None and daemon.stdout.readline()
 
         res = subprocess.run(
@@ -291,7 +272,7 @@ def test_wait_timeout_zero_admits_immediately_with_real_daemon(
                 "-c",
                 "print('ok')",
             ],
-            env=_env(),
+            env=clean_env(),
             check=False,
             capture_output=True,
             text=True,

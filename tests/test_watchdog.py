@@ -249,11 +249,17 @@ def test_watchdog_credits_private_lazyfree_with_shared_live_anon(
     tmp_path: Path,
 ) -> None:
     worker = """
-import ctypes, mmap, os, time
+import ctypes, mmap, os, tempfile, time
 libc = ctypes.CDLL(None, use_errno=True)
 live = bytearray(30 << 20)
 for i in range(0, len(live), 4096):
     live[i] = 1
+tf = tempfile.TemporaryFile()
+tf.write(b"\\x03" * (20 << 20))
+tf.flush()
+os.fsync(tf.fileno())
+fm = mmap.mmap(tf.fileno(), 20 << 20, mmap.MAP_SHARED, mmap.PROT_READ)
+_ = sum(fm[i] for i in range(0, 20 << 20, 4096))
 sfd = os.memfd_create("wd_shmem")
 os.ftruncate(sfd, 20 << 20)
 sm = mmap.mmap(sfd, 20 << 20, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
@@ -261,9 +267,9 @@ for i in range(0, 20 << 20, 4096):
     sm[i] = 4
 def alloc_lazy():
     chunk = 4 << 20
-    buf = mmap.mmap(-1, 12 * chunk, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    buf = mmap.mmap(-1, 6 * chunk, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
     base = ctypes.addressof(ctypes.c_char.from_buffer(buf))
-    for off in range(0, 12 * chunk, chunk):
+    for off in range(0, 6 * chunk, chunk):
         for i in range(off, off + chunk, 4096):
             buf[i] = 2
         if libc.madvise(ctypes.c_void_p(base + off), ctypes.c_size_t(chunk), 8) != 0:
@@ -276,6 +282,7 @@ for _ in range(2):
     pid = os.fork()
     if pid == 0:
         os.close(r); os.close(w2)
+        _ = sum(fm[i] for i in range(0, 20 << 20, 4096))
         _ = sum(sm[i] for i in range(0, 20 << 20, 4096))
         keep = alloc_lazy()
         os.write(w, b"x")
@@ -303,7 +310,58 @@ from memgate import _watchdog
 
 _watchdog.POLL = 0.05
 rc = _watchdog.launch(
-    120 << 20,
+    96 << 20,
+    sys.argv[1],
+    [sys.executable, "-c", {worker!r}],
+    stats_file=sys.argv[2],
+)
+os._exit(rc)
+"""
+    rc, err, stats = _run_watchdog_case(tmp_path, body)
+    assert rc == 0, err
+    assert json.loads(stats.read_text())["oom_killed"] is False
+
+
+def test_watchdog_credits_shared_lazyfree_in_shared_live_vma(tmp_path: Path) -> None:
+    if b"\nPss_Dirty:" not in Path("/proc/self/smaps_rollup").read_bytes():
+        pytest.skip("kernel does not expose Pss_Dirty")
+    worker = """
+import ctypes, mmap, os, time
+libc = ctypes.CDLL(None, use_errno=True)
+buf = mmap.mmap(-1, 60 << 20, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+base = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+for i in range(0, 30 << 20, 4096):
+    buf[i] = 1
+chunk = 5 << 20
+for off in range(30 << 20, 60 << 20, chunk):
+    for i in range(off, off + chunk, 4096):
+        buf[i] = 2
+    if libc.madvise(ctypes.c_void_p(base + off), ctypes.c_size_t(chunk), 8) != 0:
+        raise OSError(ctypes.get_errno(), "madvise")
+r, w = os.pipe()
+r2, w2 = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(r); os.close(w2)
+    os.write(w, b"x")
+    os.read(r2, 1)
+    os._exit(0)
+os.close(w); os.close(r2)
+if not os.read(r, 1):
+    raise RuntimeError("child exited early")
+os.close(r)
+time.sleep(0.3)
+os.write(w2, b"x")
+os.close(w2)
+os.waitpid(pid, 0)
+"""
+    body = f"""
+import os, sys
+from memgate import _watchdog
+
+_watchdog.POLL = 0.05
+rc = _watchdog.launch(
+    52 << 20,
     sys.argv[1],
     [sys.executable, "-c", {worker!r}],
     stats_file=sys.argv[2],

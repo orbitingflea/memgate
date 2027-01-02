@@ -116,6 +116,8 @@ def launch(
     *,
     stats_file: str | None = None,
     pass_fds: Sequence[int] = (),
+    timeout: float | None = None,
+    timeout_spec: str | None = None,
 ) -> int:
     """Run argv under a Tree and return memrun's exit status, like _launch.launch."""
     prctl = ctypes.CDLL(None, use_errno=True).prctl
@@ -125,10 +127,10 @@ def launch(
     env = {"MEMRUN_JOB": unit, "MEMRUN_WATCHDOG_PID": str(os.getpid())}
     proc = start(cmd, env, pass_fds)
     tree: Tree | None = None
-    rc = 125
+    rc: int | None = 125
     try:
         tree = Tree(proc.pid, claim)
-        rc = wait(proc, tree)
+        rc = wait(proc, tree, timeout=timeout)
         if not tree.failed:
             drain(proc, tree)
     except (OSError, ValueError) as e:
@@ -145,4 +147,14 @@ def launch(
             proc.wait()
     if tree is None or (tree.failed and not tree.oom_killed):
         return 125
-    return finish(claim, unit, rc, tree.oom_killed, tree.peak, stats_file)
+    timed_out = rc is None
+    return finish(
+        claim,
+        unit,
+        124 if rc is None else rc,
+        tree.oom_killed,
+        tree.peak,
+        stats_file,
+        timed_out=timed_out,
+        timeout_spec=timeout_spec,
+    )

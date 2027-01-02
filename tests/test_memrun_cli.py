@@ -43,6 +43,13 @@ CMD = ("--", "true")
         ((*RUN, "--wait-timeout", "bad", *CMD), 2),
         ((*STATUS, "--wait-timeout", "5s"), 2),
         ((*STATUS, "--wait-timeout", ""), 2),
+        ((*RUN, "--timeout", "0", *CMD), 2),
+        ((*RUN, "--timeout", "0s", *CMD), 2),
+        ((*RUN, "--timeout", "-1s", *CMD), 2),
+        ((*RUN, "--timeout", "bad", *CMD), 2),
+        ((*RUN, "--timeout", "", *CMD), 2),
+        ((*STATUS, "--timeout", "5s"), 2),
+        ((*STATUS, "--timeout", ""), 2),
     ],
 )
 def test_exit_codes_without_daemon(
@@ -504,8 +511,15 @@ def test_wait_timeout_validates_before_nested_exec(
             assert bad.value.code == 2 and not exec_calls
             assert "bad duration" in capfd.readouterr().err
 
+        with pytest.raises(SystemExit) as bad_run:
+            memrun.main(["--mem", "64M", "--timeout", "0", "--", "true"])
+        assert bad_run.value.code == 2 and not exec_calls
+        assert "must be positive" in capfd.readouterr().err
+
         with pytest.raises(SystemExit) as ok:
-            memrun.main(["--mem", "64M", "--wait-timeout", "0", "--", "true"])
+            memrun.main(
+                ["--mem", "64M", "--wait-timeout", "0", "--timeout", "5s", "--", "true"]
+            )
         assert ok.value.code == 0 and len(exec_calls) == 1
     finally:
         signal.signal(signal.SIGPIPE, prev_sigpipe)

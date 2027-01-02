@@ -74,6 +74,10 @@ def _run_launch(
     pending: Collection[int] | None = None,
     sent_pids: list[int] | None = None,
     fake_clock: bool = False,
+    timeout: float | None = None,
+    timeout_spec: str | None = None,
+    wait_return: Any = ...,
+    retire_exited: list[bool] | None = None,
 ) -> int:
     popen_kw: dict[str, Any] = (
         {"side_effect": popen_side_effect}
@@ -83,9 +87,25 @@ def _run_launch(
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.object(_launch, "Scope", scope_cls))
         stack.enter_context(mock.patch.object(_launch.subprocess, "Popen", **popen_kw))
-        stack.enter_context(
-            mock.patch.object(_launch, "_retire", return_value=retire_oom)
-        )
+        if wait_return is not ...:
+            stack.enter_context(
+                mock.patch.object(_launch, "wait", return_value=wait_return)
+            )
+        if retire_exited is None:
+            stack.enter_context(
+                mock.patch.object(_launch, "_retire", return_value=retire_oom)
+            )
+        else:
+            stack.enter_context(
+                mock.patch.object(
+                    _launch,
+                    "_retire",
+                    side_effect=lambda _u, *, exited: (
+                        retire_exited.append(exited),
+                        retire_oom,
+                    )[1],
+                )
+            )
         stack.enter_context(mock.patch.object(_launch, "warn"))
         stack.enter_context(mock.patch.object(_launch.signal, "signal"))
         stack.enter_context(
@@ -120,7 +140,12 @@ def _run_launch(
                 mock.patch.object(_launch.time, "sleep", side_effect=fake_sleep)
             )
         return _launch.launch(
-            claim, "memrun-1-00000001.scope", ["true"], stats_file=stats_file
+            claim,
+            "memrun-1-00000001.scope",
+            ["true"],
+            stats_file=stats_file,
+            timeout=timeout,
+            timeout_spec=timeout_spec,
         )
 
 
@@ -410,6 +435,9 @@ def check_real_launch_code() -> list[str]:
     if errs := _check_retire_and_signals():
         return errs
 
+    if errs := _check_timeout(_UnstartedScope):
+        return errs
+
     with tempfile.TemporaryDirectory() as tmp:
         job_dir = Path(tmp) / "memrun-1-00000001.scope" / "job"
         job_dir.mkdir(parents=True)
@@ -431,8 +459,82 @@ def check_real_launch_code() -> list[str]:
     print(
         "[launch_real_code] checked GUARD, systemd-run props, drain grace, "
         "leftover OOM, reaped PID, unstarted signal, _retire, SIGTERM, "
-        "systemctl timeout, memory events/pressure; errors=0"
+        "systemctl timeout, run timeout, memory events/pressure; errors=0"
     )
+    return []
+
+
+def _check_timeout(unstarted_scope: type[Any]) -> list[str]:
+    """Check run timeout termination, chunking, precedence, and stats (L6)."""
+    term_called = [False]
+    seen_dt: list[float] = []
+    now = [0.0]
+
+    class _RunningProc:
+        pid = 12345
+
+        def poll(self) -> int | None:
+            return None
+
+    def fake_timedwait(_sigs: Any, dt: float) -> None:
+        seen_dt.append(dt)
+        now[0] += dt
+
+    p_any: Any = _RunningProc()
+    s_any: Any = _CleanScope("memrun-1-00000001.scope", "/fake")
+    with (
+        mock.patch.object(_launch.time, "monotonic", side_effect=lambda: now[0]),
+        mock.patch.object(_launch.signal, "sigtimedwait", side_effect=fake_timedwait),
+        mock.patch.object(
+            _launch,
+            "_terminate",
+            side_effect=lambda _p, _s: term_called.__setitem__(0, True),
+        ),
+    ):
+        w_rc = _launch.wait(p_any, s_any, timeout=7200.0)
+    if w_rc is not None or not term_called[0] or seen_dt != [3600.0, 3600.0]:
+        return [f"L6 REAL_CODE: wait timeout rc={w_rc} term={term_called} dt={seen_dt}"]
+
+    cases = (
+        (_CleanScope, None, False, set(), 124, True, False),
+        (_CleanScope, 124, False, set(), 124, False, True),
+        (_CleanScope, None, True, set(), 99, False, False),
+        (_CleanScope, None, False, {signal.SIGTERM}, 143, False, False),
+        (unstarted_scope, None, False, set(), 124, None, False),
+    )
+    for scope_cls, w_ret, r_oom, pend, expect_rc, expect_to, expect_exited in cases:
+        exited_flags: list[bool] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = str(Path(tmp) / "s.json")
+            rc = _run_launch(
+                scope_cls,
+                stats_file=sp,
+                wait_return=w_ret,
+                retire_oom=r_oom,
+                pending=pend,
+                timeout=5.0,
+                timeout_spec="5s",
+                retire_exited=exited_flags,
+            )
+            if rc != expect_rc or exited_flags != [expect_exited]:
+                msg = (
+                    f"L6 REAL_CODE: case rc={rc} (exp {expect_rc}) "
+                    f"exited={exited_flags} (exp {[expect_exited]})"
+                )
+                return [msg]
+            exists = Path(sp).exists()
+            if expect_to is None:
+                if exists:
+                    return ["L6 REAL_CODE: unstarted timeout wrote stats file"]
+            else:
+                if not exists:
+                    return ["L6 REAL_CODE: started timeout missed stats file"]
+                data = json.loads(Path(sp).read_text(encoding="utf-8"))
+                if (
+                    data["timed_out"] is not expect_to
+                    or data["returncode"] != expect_rc
+                ):
+                    return [f"L6 REAL_CODE: bad timeout stats {data}"]
     return []
 
 

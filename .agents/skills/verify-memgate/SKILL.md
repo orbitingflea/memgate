@@ -74,6 +74,8 @@ git diff --stat a21f8f6ccf9eb122b61b4ec723a2e6033da29af0 -- \
   - *Harm if broken:* Callers record underestimated peak memory or misclassify external kills as guard failures.
 - **L5 (SIGTERM status):** A `SIGTERM` arriving before the final `sigpending()` check produces exit code `143` unless an OOM occurred (OOM takes precedence with `99`).
   - *Harm if broken:* Cancelled jobs appear to succeed or fail with the wrong exit code.
+- **L6 (Timeout status):** A `--timeout` expiration terminates the job tree and produces exit code `124` (with `timed_out: true` in stats mode when started) unless an OOM (`99`) or `SIGTERM` (`143`) occurred; non-timeout exits record `timed_out: false`.
+  - *Harm if broken:* Timed-out jobs leak processes or report wrong status, or OOM/SIGTERM is masked by a timeout.
 
 ## Bounds and assumptions
 

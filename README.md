@@ -13,9 +13,11 @@
 `memrun` has two modes. In both, the command can use at most the claimed memory, and exceeding it kills the whole job and returns exit 99.
 
 - **Plain:** the command runs directly in the scope, which has `MemoryMax` set to the claim and `OOMPolicy=kill`.
-- **`--stats-file PATH`:** the command runs in a `job` child cgroup with `memory.max` set to the claim and `memory.oom.group` enabled. A small helper in a sibling `keep` cgroup keeps the scope alive until `memrun` has read the stats, so the scope uses `OOMPolicy=continue` and a `MemoryMax` of the claim plus 8 MiB. `memrun` then writes the unit, claim, peak memory, `memory.max` event count (`memory_max_events`), memory pressure stall totals (`pressure_some_us`, `pressure_full_us`), OOM result, and exit status to `PATH` as JSON (cgroup-only fields are `null` when unavailable, such as in watchdog mode or when PSI is disabled). The file is not written if the limit could not be set up. If the limit was set but the command could not be executed, the file reports exit status 126 or 127.
+- **`--stats-file PATH`:** the command runs in a `job` child cgroup with `memory.max` set to the claim and `memory.oom.group` enabled. A small helper in a sibling `keep` cgroup keeps the scope alive until `memrun` has read the stats, so the scope uses `OOMPolicy=continue` and a `MemoryMax` of the claim plus 8 MiB. `memrun` then writes the unit, claim, peak memory, `memory.max` event count (`memory_max_events`), memory pressure stall totals (`pressure_some_us`, `pressure_full_us`), OOM result (`oom_killed`), timeout result (`timed_out`), and exit status to `PATH` as JSON (cgroup-only fields are `null` when unavailable, such as in watchdog mode or when PSI is disabled). The file is not written if the limit could not be set up. If the limit was set but the command could not be executed, the file reports exit status 126 or 127.
 
-Inside a running job, a nested `memrun` runs its command directly under the outer limit: it makes no new claim and ignores `--stats-file`.
+`--wait-timeout DURATION` bounds time spent waiting in the queue before admission (exit 124), and `--timeout DURATION` bounds command execution time after admission (terminates the job tree and returns exit 124, with OOM and `SIGTERM` taking precedence).
+
+Inside a running job, a nested `memrun` runs its command directly under the outer limit: it makes no new claim and ignores `--stats-file` and `--timeout`.
 
 ## Watchdog mode
 

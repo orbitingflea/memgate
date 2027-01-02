@@ -119,9 +119,24 @@ def start(
         fail(125, f"cannot start {cmd[0]}: {e.strerror}")
 
 
-def wait(proc: subprocess.Popen[bytes], scope: JobProcesses) -> int:
+def wait(
+    proc: subprocess.Popen[bytes],
+    scope: JobProcesses,
+    *,
+    timeout: float | None = None,
+) -> int | None:
+    deadline = None if timeout is None else time.monotonic() + timeout
     while (rc := proc.poll()) is None:
-        info = signal.sigwaitinfo(SIGNALS)
+        if deadline is None:
+            info = signal.sigwaitinfo(SIGNALS)
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _terminate(proc, scope)
+                return None
+            info = signal.sigtimedwait(SIGNALS, min(remaining, 3600.0))
+            if info is None:
+                continue
         if info.si_signo == signal.SIGTERM:
             _terminate(proc, scope)
             return -signal.SIGTERM
@@ -150,13 +165,21 @@ def finish(
     *,
     memory_max_events: int | None = None,
     pressure: MemoryPressure | None = None,
+    timed_out: bool = False,
+    timeout_spec: str | None = None,
 ) -> int:
     """Report how the job ended and return memrun's exit status."""
     if oom:
         warn(f"job hit MemoryMax={claim}; retry with a larger --mem")
         rc = 99
+        timed_out = False
     elif signal.SIGTERM in signal.sigpending():
         rc = -signal.SIGTERM
+        timed_out = False
+    elif timed_out:
+        msg = f"job timed out after {timeout_spec}" if timeout_spec else "job timed out"
+        warn(msg)
+        rc = 124
     status = rc if rc >= 0 else 128 - rc
     if stats_file:
         stats: dict[str, object] = {
@@ -164,6 +187,7 @@ def finish(
             "claim_bytes": claim,
             "peak_bytes": peak,
             "oom_killed": oom,
+            "timed_out": timed_out,
             "returncode": status,
             "memory_max_events": memory_max_events,
             "pressure_some_us": None if pressure is None else pressure.some_us,
@@ -199,6 +223,8 @@ def launch(
     *,
     stats_file: str | None = None,
     pass_fds: Sequence[int] = (),
+    timeout: float | None = None,
+    timeout_spec: str | None = None,
 ) -> int:
     """Run argv in the scope named unit and return memrun's exit status.
 
@@ -220,7 +246,8 @@ def launch(
         *argv,
     ]
     proc = start(cmd, {"MEMRUN_JOB": unit}, pass_fds)
-    rc = wait(proc, scope)
+    rc = wait(proc, scope, timeout=timeout)
+    timed_out = rc is None
     started = scope.capped_at(claim)
     if started:
         drain(proc, scope)
@@ -233,16 +260,20 @@ def launch(
     else:
         peak = max_events = pressure = None
     scope.kill_keeper()
-    oom = _retire(unit, exited=rc >= 0) or oom
+    oom = _retire(unit, exited=rc is not None and rc >= 0) or oom
     if stats_file and not started:
-        rc, stats_file = min(rc, 0) or 125, None
+        stats_file = None
+        if rc is not None:
+            rc = min(rc, 0) or 125
     return finish(
         claim,
         unit,
-        rc,
+        124 if rc is None else rc,
         oom,
         peak,
         stats_file,
         memory_max_events=max_events,
         pressure=pressure,
+        timed_out=timed_out,
+        timeout_spec=timeout_spec,
     )

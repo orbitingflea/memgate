@@ -116,7 +116,7 @@ def test_launch_drains_leftover_before_reading_peak_and_oom(
 
     monkeypatch.setattr(_launch, "Scope", _Scope)
     monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: _FakeProc(99, 0))
-    monkeypatch.setattr(_launch, "wait", lambda _p, _s: 0)
+    monkeypatch.setattr(_launch, "wait", lambda _p, _s, **_kw: 0)
     monkeypatch.setattr(_launch, "_terminate", fake_terminate)
     monkeypatch.setattr(_launch, "_retire", lambda _u, *, exited: False)
     monkeypatch.setattr(_launch, "DRAIN_GRACE", 0.0)
@@ -130,6 +130,7 @@ def test_launch_drains_leftover_before_reading_peak_and_oom(
     assert events == ["terminate", "events", "peak", "pressure", "kill_keeper"]
     data = json.loads(stats.read_text())
     assert data["oom_killed"] is True
+    assert data["timed_out"] is False
     assert data["peak_bytes"] == 64 * M
     assert data["returncode"] == 99
     assert data["memory_max_events"] == 17
@@ -165,7 +166,7 @@ def test_launch_stats_preserves_signal_exit_when_not_started(
 
     monkeypatch.setattr(_launch, "Scope", _Scope)
     monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: _FakeProc(99, wait_rc))
-    monkeypatch.setattr(_launch, "wait", lambda _p, _s: wait_rc)
+    monkeypatch.setattr(_launch, "wait", lambda _p, _s, **_kw: wait_rc)
     monkeypatch.setattr(_launch, "_retire", lambda _u, *, exited: False)
     monkeypatch.setattr(signal, "signal", lambda *_a: None)
     monkeypatch.setattr(signal, "pthread_sigmask", lambda *_a: set())
@@ -206,7 +207,7 @@ def test_launch_plain_skips_peak_and_pressure_and_stats_handles_missing_psi(
 
     monkeypatch.setattr(_launch, "Scope", _Scope)
     monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: _FakeProc(99, 0))
-    monkeypatch.setattr(_launch, "wait", lambda _p, _s: 0)
+    monkeypatch.setattr(_launch, "wait", lambda _p, _s, **_kw: 0)
     monkeypatch.setattr(_launch, "_retire", lambda _u, *, exited: False)
     monkeypatch.setattr(signal, "signal", lambda *_a: None)
     monkeypatch.setattr(signal, "pthread_sigmask", lambda *_a: set())
@@ -233,6 +234,149 @@ def test_finish_defaults_cgroup_only_fields_to_null(
     rc = _launch.finish(64 * M, unit(6), 0, False, 10 * M, str(stats))
     assert rc == 0
     data = json.loads(stats.read_text())
+    assert data["timed_out"] is False
     assert data["memory_max_events"] is None
     assert data["pressure_some_us"] is None
     assert data["pressure_full_us"] is None
+
+
+def test_wait_timeout_terminates_chunks_large_durations_and_handles_signals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [10.0]
+    seen_timeouts: list[float] = []
+    forwarded: list[int] = []
+    terminated: list[bool] = []
+
+    class _Proc:
+        def __init__(self, polls: list[int | None]) -> None:
+            self.pid = 4242
+            self._polls = iter(polls)
+
+        def poll(self) -> int | None:
+            return next(self._polls, None)
+
+        def send_signal(self, sig: int) -> None:
+            forwarded.append(sig)
+
+    scope = Scope(unit(7), f"/fake/{unit(7)}")
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(_launch, "_terminate", lambda _p, _s: terminated.append(True))
+
+    sigint = type("Info", (), {"si_signo": signal.SIGINT, "si_code": 0})()
+    waits = iter([sigint, None])
+
+    def fake_timedwait(_sigs: object, dt: float) -> object:
+        seen_timeouts.append(dt)
+        res = next(waits)
+        now[0] += 0.2 if res is sigint else dt
+        return res
+
+    monkeypatch.setattr(signal, "sigtimedwait", fake_timedwait)
+    proc: Any = _Proc([None, None, None])
+    assert _launch.wait(proc, scope, timeout=1.0) is None
+    assert forwarded == [signal.SIGINT]
+    assert seen_timeouts == [pytest.approx(1.0), pytest.approx(0.8)]
+    assert terminated == [True]
+
+    seen_timeouts.clear()
+    terminated.clear()
+    now[0] = 0.0
+
+    def chunk_timedwait(_sigs: object, dt: float) -> None:
+        seen_timeouts.append(dt)
+        now[0] += dt
+
+    monkeypatch.setattr(signal, "sigtimedwait", chunk_timedwait)
+    exited_proc: Any = _Proc([None, 5])
+    assert _launch.wait(exited_proc, scope, timeout=1_000_000 * 86400.0) == 5
+    assert seen_timeouts == [3600.0]
+    assert not terminated
+
+
+@pytest.mark.parametrize(
+    (
+        "wait_rc",
+        "oom",
+        "pending",
+        "started",
+        "expect_rc",
+        "expect_timed_out",
+        "expect_warn",
+    ),
+    [
+        (None, False, set(), True, 124, True, "job timed out after 5s"),
+        (124, False, set(), True, 124, False, None),
+        (None, True, set(), True, 99, False, "retry with a larger --mem"),
+        (None, False, {signal.SIGTERM}, True, 143, False, None),
+        (None, False, set(), False, 124, None, "job timed out after 5s"),
+    ],
+)
+def test_launch_timeout_precedence_and_unstarted_stats(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    wait_rc: int | None,
+    oom: bool,
+    pending: set[int],
+    started: bool,
+    expect_rc: int,
+    expect_timed_out: bool | None,
+    expect_warn: str | None,
+) -> None:
+    retire_exited: list[bool] = []
+    warnings: list[str] = []
+
+    class _Scope(Scope):
+        def capped_at(self, claim: int) -> bool:
+            return started
+
+        def job_populated(self) -> bool:
+            return False
+
+        def memory_events(self) -> dict[str, int] | None:
+            return {"max": 0, "oom_kill": 1 if oom else 0} if started else None
+
+        def memory_peak(self) -> int | None:
+            return 8 * M if started else None
+
+        def memory_pressure(self) -> MemoryPressure | None:
+            return MemoryPressure(10, 5) if started else None
+
+        def kill_keeper(self) -> None:
+            pass
+
+    monkeypatch.setattr(_launch, "Scope", _Scope)
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: _FakeProc(99, 0))
+    monkeypatch.setattr(_launch, "wait", lambda _p, _s, **_kw: wait_rc)
+    monkeypatch.setattr(
+        _launch,
+        "_retire",
+        lambda _u, *, exited: (retire_exited.append(exited), False)[1],
+    )
+    monkeypatch.setattr(_launch, "warn", lambda msg: warnings.append(str(msg)))
+    monkeypatch.setattr(signal, "signal", lambda *_a: None)
+    monkeypatch.setattr(signal, "pthread_sigmask", lambda *_a: set())
+    monkeypatch.setattr(signal, "sigpending", lambda: pending)
+
+    stats = tmp_path / "stats.json"
+    rc = _launch.launch(
+        64 * M,
+        unit(8),
+        ["true"],
+        stats_file=str(stats),
+        timeout=5.0,
+        timeout_spec="5s",
+    )
+    assert rc == expect_rc
+    assert retire_exited == [wait_rc is not None and wait_rc >= 0]
+    if expect_warn is None:
+        assert not warnings
+    else:
+        assert any(expect_warn in w for w in warnings)
+    if expect_timed_out is None:
+        assert not stats.exists()
+    else:
+        data = json.loads(stats.read_text())
+        assert data["returncode"] == expect_rc
+        assert data["timed_out"] is expect_timed_out
+        assert data["oom_killed"] is oom

@@ -29,7 +29,7 @@ class _FakeProc:
         self.killed = True
         self.rc = -signal.SIGKILL
 
-    def wait(self) -> int:
+    def wait(self, timeout: float | None = None) -> int:
         self.waited = True
         return 0 if self.rc is None else self.rc
 
@@ -74,6 +74,50 @@ def test_terminate_skips_reaped_proc_pid_and_waits_for_empty_job(
     assert not proc.killed and not proc.waited
     assert kill_job_calls == 1
     assert now[0] >= 0.04
+
+
+def test_terminate_bounds_proc_wait_on_unkillable_leader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wait_timeouts: list[float | None] = []
+    now = [0.0]
+
+    class _UnkillableProc:
+        pid = 3333
+
+        def poll(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            raise PermissionError("operation not permitted")
+
+        def wait(self, timeout: float | None = None) -> int:
+            wait_timeouts.append(timeout)
+            assert timeout is not None
+            now[0] += timeout
+            raise subprocess.TimeoutExpired(["sleep"], timeout)
+
+    class _PopulatedScope(Scope):
+        def job_pids(self) -> set[int]:
+            return {3333}
+
+        def job_populated(self) -> bool:
+            return True
+
+        def kill_job(self) -> None:
+            pass
+
+    monkeypatch.setattr(os, "kill", lambda _pid, _sig: None)
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", lambda dt: now.__setitem__(0, now[0] + dt))
+    monkeypatch.setattr(_launch, "TERM_GRACE", 0.03)
+    monkeypatch.setattr(_launch, "KILL_WAIT", 0.1)
+
+    proc: Any = _UnkillableProc()
+    _launch._terminate(proc, _PopulatedScope(unit(9), f"/fake/{unit(9)}"))
+
+    assert wait_timeouts == [pytest.approx(0.1)]
+    assert now[0] < 0.16
 
 
 def test_launch_drains_leftover_before_reading_peak_and_oom(

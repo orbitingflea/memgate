@@ -151,6 +151,66 @@ def test_watchdog_enforce_is_noop_when_failed_or_stopped(
     assert not called and tree.peak == 40 and not tree.oom_killed
 
 
+def test_watchdog_launch_bounds_proc_wait_on_unkillable_leader(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import signal
+
+    from memgate import _watchdog
+
+    wait_timeouts: list[float | None] = []
+
+    class _UnkillableProc:
+        pid = 4444
+
+        def poll(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            raise PermissionError("operation not permitted")
+
+        def wait(self, timeout: float | None = None) -> int:
+            wait_timeouts.append(timeout)
+            assert timeout is not None
+            raise subprocess.TimeoutExpired(["sleep"], timeout)
+
+    class _FakeTree:
+        def __init__(self, leader: int, claim: int) -> None:
+            self.leader, self.claim = leader, claim
+            self.peak = 1024
+            self.oom_killed = False
+            self.failed = False
+            self.stopped = False
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    class _FakeLibc:
+        def prctl(self, *_a: object) -> int:
+            return 0
+
+    monkeypatch.setattr(_watchdog.ctypes, "CDLL", lambda *_a, **_kw: _FakeLibc())
+    monkeypatch.setattr(_watchdog, "start", lambda *_a, **_kw: _UnkillableProc())
+    monkeypatch.setattr(_watchdog, "Tree", _FakeTree)
+    monkeypatch.setattr(_watchdog, "wait", lambda *_a, **_kw: None)
+    monkeypatch.setattr(_watchdog, "drain", lambda *_a, **_kw: None)
+    monkeypatch.setattr(signal, "sigpending", set)
+
+    stats = tmp_path / "stats.json"
+    rc = _watchdog.launch(
+        64 << 20,
+        unit(10),
+        ["sleep", "60"],
+        stats_file=str(stats),
+        timeout=1.0,
+        timeout_spec="1s",
+    )
+    assert rc == 124
+    assert wait_timeouts == [_watchdog.KILL_WAIT]
+    data = json.loads(stats.read_text())
+    assert data["timed_out"] is True and data["returncode"] == 124
+
+
 def _patch_procfs(
     monkeypatch: pytest.MonkeyPatch,
     tids_by_pid: dict[int, list[str]],

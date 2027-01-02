@@ -11,6 +11,7 @@ import ctypes
 import os
 import resource
 import signal
+import subprocess
 import threading
 import time
 from collections.abc import Sequence
@@ -148,7 +149,8 @@ def launch(
         if proc.poll() is None:
             with contextlib.suppress(OSError):
                 proc.kill()
-            proc.wait()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=KILL_WAIT)
     if tree is None or (tree.failed and not tree.oom_killed):
         return 125
     timed_out = rc is None

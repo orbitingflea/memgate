@@ -91,11 +91,12 @@ def _terminate(proc: subprocess.Popen[bytes], scope: JobProcesses) -> None:
     ):
         time.sleep(0.02)
     scope.kill_job()
+    kill_deadline = time.monotonic() + KILL_WAIT
     if proc.poll() is None:
         with contextlib.suppress(PermissionError):
             proc.kill()
-        proc.wait()
-    kill_deadline = time.monotonic() + KILL_WAIT
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=KILL_WAIT)
     while time.monotonic() < kill_deadline and scope.job_populated():
         time.sleep(0.01)
 

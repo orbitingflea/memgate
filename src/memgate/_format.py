@@ -93,7 +93,10 @@ def _jobs(data: Mapping[str, Any], key: str) -> list[Mapping[str, Any]]:
 
 
 def _clean_text(value: object) -> str:
-    return "".join(ch if ch.isprintable() else " " for ch in str(value)).strip()
+    text = str(value)
+    if text.isprintable():
+        return text.strip()
+    return "".join(ch if ch.isprintable() else " " for ch in text).strip()
 
 
 def _parse_status(data: Mapping[str, Any]) -> _Snapshot:

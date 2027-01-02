@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from memgate._admission import Admission, Job
+from memgate._proctree import smaps_rollup_supported
 from memgate.common import UID, fail, mem_limits, parse_reserve, peer_cred, socket_path
 
 MAX_REQUEST = 4096
@@ -177,8 +178,8 @@ def main(argv: Sequence[str]) -> int:
         parse_reserve(a.reserve, mem_limits()[0])
     except ValueError as e:
         fail(2, e)
-    if a.watchdog and not os.path.exists("/proc/self/smaps_rollup"):
-        fail(1, "--watchdog needs /proc/PID/smaps_rollup")
+    if a.watchdog and not smaps_rollup_supported():
+        fail(1, "--watchdog needs /proc/PID/smaps_rollup with Pss_Anon and Pss_Shmem")
     _, max_files = resource.getrlimit(resource.RLIMIT_NOFILE)
     with contextlib.suppress(ValueError, OSError):
         resource.setrlimit(resource.RLIMIT_NOFILE, (max_files, max_files))

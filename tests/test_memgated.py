@@ -238,6 +238,26 @@ def test_bad_reserve_exits_2(tmp_path: Path) -> None:
     assert exc.value.code == 2
 
 
+def test_watchdog_rejects_smaps_without_pss_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    from memgate import _proctree
+
+    monkeypatch.setattr(
+        _proctree,
+        "read_bytes",
+        lambda _p: b"0-1 ---p 0 0:0 0 [rollup]\nRss: 500 kB\nPss: 400 kB\n",
+    )
+    monkeypatch.setattr(memgated.Server, "serve_forever", lambda _self: None)
+    monkeypatch.setattr(os, "umask", lambda _mask: 0)
+    monkeypatch.setattr(signal, "signal", lambda _sig, _handler: None)
+    with pytest.raises(SystemExit) as exc:
+        memgated.main(["--socket", str(tmp_path / "s"), "--watchdog"])
+    assert exc.value.code == 1 and "Pss_Anon" in capfd.readouterr().err
+
+
 def test_accept_drains_backlog_in_one_turn(tmp_path: Path) -> None:
     with open_server(tmp_path) as (server, path, conns):
         for _ in range(16):

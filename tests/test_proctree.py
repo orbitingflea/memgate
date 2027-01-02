@@ -101,6 +101,39 @@ def test_unreadable_smaps_falls_back_to_rss(monkeypatch: pytest.MonkeyPatch) -> 
     assert _proctree.non_reclaimable(procs, procs) == 7 * M
 
 
+def test_smaps_without_pss_fields_falls_back_to_rss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payloads = {
+        "/proc/1/smaps_rollup": b"0-1 ---p 0 0:0 0 [rollup]\nRss: 500 kB\nPss: 400 kB\n",
+        "/proc/2/smaps_rollup": b"0-1 ---p 0 0:0 0 [rollup]\nPss_Anon: 100 kB\n",
+        "/proc/3/smaps_rollup": b"",
+    }
+    monkeypatch.setattr(_proctree, "read_bytes", payloads.__getitem__)
+    procs = {
+        1: Process(0, False, 5 * M),
+        2: Process(0, False, 7 * M),
+        3: Process(0, False, 9 * M),
+    }
+    assert _proctree.non_reclaimable(procs, procs) == 12 * M
+
+
+def test_smaps_rollup_supported(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _proctree.smaps_rollup_supported() is True
+    monkeypatch.setattr(
+        _proctree, "read_bytes", lambda _p: b"Pss_Anon: 1 kB\nPss_Shmem: 0 kB\n"
+    )
+    assert _proctree.smaps_rollup_supported() is True
+    monkeypatch.setattr(_proctree, "read_bytes", lambda _p: b"Rss: 1 kB\n")
+    assert _proctree.smaps_rollup_supported() is False
+
+    def missing(_p: str) -> bytes:
+        raise FileNotFoundError
+
+    monkeypatch.setattr(_proctree, "read_bytes", missing)
+    assert _proctree.smaps_rollup_supported() is False
+
+
 def test_watchdog_admission_counts_tagged_processes(
     job: tuple[TaggedJob, subprocess.Popen[str]],
 ) -> None:

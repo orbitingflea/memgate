@@ -19,12 +19,13 @@ Inside a running job, a nested `memrun` runs its command directly under the oute
 
 ## Watchdog mode
 
-`memgated --watchdog` needs neither `systemd` nor a writable cgroup v2 hierarchy, only a kernel that provides `/proc/PID/smaps_rollup`. Admission, `memrun` options, and exit codes stay the same, but `memrun` enforces the claim itself: every 0.25 seconds it adds up the memory of all processes the command started, and kills them all with exit 99 if they exceed the claim.
+`memgated --watchdog` needs neither `systemd` nor a writable cgroup v2 hierarchy, only a kernel whose `/proc/PID/smaps_rollup` reports `Pss_Anon` and `Pss_Shmem`. Admission, `memrun` options, and exit codes stay the same, but `memrun` enforces the claim itself: every 0.25 seconds it adds up the memory of all processes the command started, and kills them all with exit 99 if they exceed the claim.
 
 This is weaker than a cgroup limit:
 
 - A job can overshoot its claim between two checks. Keep `--reserve` large enough to absorb that. Running claims and the reserve always fit in total memory at admission, so `--reserve 12G` on a 50 GiB machine also keeps all jobs together near 38 GiB.
 - Page cache, kernel memory, swapped memory, and shared memory that no process has mapped are not counted.
+- Processes whose `/proc/PID/smaps_rollup` is unreadable (such as those running as another user or marked non-dumpable) fall back to `RssAnon + RssShmem`, which counts shared pages in full for each process.
 - The peak memory in the stats file is an estimate from these checks.
 - If `memrun` itself is killed, `memgated` finds the job by the `MEMRUN_JOB` environment variable, so processes that cleared their environment can survive.
 

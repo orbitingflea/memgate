@@ -45,20 +45,39 @@ def descendants(roots: Iterable[int], procs: Mapping[int, Process]) -> set[int]:
     return found
 
 
+def _parse_smaps_pss(raw: bytes) -> int | None:
+    buf = b"\n" + raw + b"\n"
+    anon = find_int(buf, b"\nPss_Anon:")
+    shmem = find_int(buf, b"\nPss_Shmem:")
+    if anon is None or shmem is None:
+        return None
+    lazy = find_int(buf, b"\nLazyFree:") or 0
+    return max(0, anon + shmem - lazy) * 1024
+
+
+def smaps_rollup_supported() -> bool:
+    """Return whether /proc/self/smaps_rollup exposes Pss_Anon and Pss_Shmem."""
+    try:
+        return _parse_smaps_pss(read_bytes("/proc/self/smaps_rollup")) is not None
+    except (OSError, ValueError):
+        return False
+
+
 def non_reclaimable(pids: Collection[int], procs: Mapping[int, Process]) -> int:
     """Sum memory the kernel cannot drop, dividing shared pages among their users."""
     total = 0
     for pid in pids:
         try:
-            buf = read_bytes(f"/proc/{pid}/smaps_rollup")
+            raw = read_bytes(f"/proc/{pid}/smaps_rollup")
         except (FileNotFoundError, ProcessLookupError):
             continue
         except PermissionError:
             total += procs[pid].rss
             continue
-        fields = (b"\nPss_Anon:", b"\nPss_Shmem:")
-        used = sum(find_int(buf, field) or 0 for field in fields)
-        total += max(0, used - (find_int(buf, b"\nLazyFree:") or 0)) * 1024
+        if not raw:
+            continue
+        used = _parse_smaps_pss(raw)
+        total += procs[pid].rss if used is None else used
     return total
 
 

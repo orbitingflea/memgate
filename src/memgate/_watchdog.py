@@ -62,8 +62,8 @@ class Tree:
 
     def _live(self) -> dict[int, _proctree.Process]:
         """Reap adopted orphans that exited and return the job's other processes."""
-        me, procs = os.getpid(), _proctree.processes()
-        job = {pid: procs[pid] for pid in _proctree.descendants([me], procs)}
+        me = os.getpid()
+        job = _proctree.subtree(me)
         for pid, proc in job.items():
             if proc.zombie and proc.parent == me and pid != self.leader:
                 with contextlib.suppress(ChildProcessError):

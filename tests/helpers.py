@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import subprocess
-from collections.abc import Generator, Sequence
+import time
+from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -11,10 +13,24 @@ from memgate import common
 M = 1 << 20
 SRC = str(Path(__file__).resolve().parents[1] / "src")
 STOP_TIMEOUT = 5.0
+_STRIP_ENV = ("MEMRUN_JOB", "MEMRUN_WATCHDOG_PID", "MEMGATED_SOCKET")
 
 
 def unit(n: int) -> str:
     return f"memrun-{n}-{n:08x}.scope"
+
+
+def clean_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in _STRIP_ENV} | {
+        "PYTHONPATH": SRC
+    }
+
+
+def wait_until(done: Callable[[], bool], timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not done():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
 
 
 @contextlib.contextmanager

@@ -6,7 +6,8 @@ import contextlib
 import errno
 import os
 import signal
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+import threading
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from typing import NamedTuple
 
 from memgate.common import UID, UNIT_RE, find_int, read_bytes
@@ -107,27 +108,6 @@ def _read_smaps_rollup(pid: int) -> bytes:
         raise
 
 
-def _scan_smaps_lazyfree(pid: int) -> tuple[int, int, int, int] | None:
-    def scan(path: str) -> tuple[int, int, int, int] | None:
-        with open(path, "rb") as f:
-            return _parse_smaps_lazyfree(f)
-
-    try:
-        return scan(f"/proc/{pid}/smaps")
-    except ProcessLookupError:
-        try:
-            tids = _other_tids(pid)
-        except OSError:
-            return None
-        for tid in tids:
-            with contextlib.suppress(OSError, ValueError):
-                if (parsed := scan(f"/proc/{pid}/task/{tid}/smaps")) is not None:
-                    return parsed
-        return None
-    except (OSError, ValueError):
-        return None
-
-
 def _read_environ(pid: str) -> bytes:
     try:
         raw = read_bytes(f"/proc/{pid}/environ")
@@ -146,22 +126,176 @@ def _read_environ(pid: str) -> bytes:
     return b""
 
 
+class _ChildrenUnsupported(Exception):
+    pass
+
+
+_SUBTREE_PASSES = 4
+
+
+def _read_at(dfd: int, rel: str) -> bytes:
+    fd = os.open(rel, os.O_RDONLY, dir_fd=dfd)
+    try:
+        chunks: list[bytes] = []
+        while chunk := os.read(fd, 8192):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _parse_status_buf(
+    buf: bytes, live_task: Callable[[], bytes | None]
+) -> tuple[Process, bool]:
+    parent = find_int(buf, b"\nPPid:") or 0
+    leader_zombie = b"\nState:\tZ" in buf
+    zombie = leader_zombie
+    if zombie and (find_int(buf, b"\nThreads:") or 1) > 1:
+        task_buf = live_task()
+        if task_buf is not None:
+            buf, zombie = task_buf, False
+    fields = (b"\nRssAnon:", b"\nRssShmem:")
+    rss = sum(find_int(buf, field) or 0 for field in fields) * 1024
+    return Process(parent, zombie, rss), leader_zombie
+
+
+def _live_task_status_fd(dfd: int, pid: int) -> bytes | None:
+    pid_s = str(pid)
+    with contextlib.suppress(OSError):
+        tfd = os.open("task", os.O_RDONLY | os.O_DIRECTORY, dir_fd=dfd)
+        try:
+            for tid in os.listdir(tfd):
+                if tid != pid_s and tid.isdigit():
+                    with contextlib.suppress(OSError):
+                        buf = _read_at(tfd, f"{tid}/status")
+                        if b"\nState:\tZ" not in buf and b"\nState:\tX" not in buf:
+                            return buf
+        finally:
+            os.close(tfd)
+    return None
+
+
+def _children_supported() -> bool:
+    try:
+        read_bytes(f"/proc/self/task/{threading.get_native_id()}/children")
+    except (FileNotFoundError, PermissionError):
+        return False
+    return True
+
+
+def _read_task_children_fd(
+    dfd: int, pid: int, *, is_root: bool
+) -> tuple[list[int], bool]:
+    self_tid = (
+        str(threading.get_native_id()) if is_root and pid == os.getpid() else None
+    )
+    try:
+        tfd = os.open("task", os.O_RDONLY | os.O_DIRECTORY, dir_fd=dfd)
+    except PermissionError:
+        raise _ChildrenUnsupported from None
+    except (FileNotFoundError, ProcessLookupError):
+        if is_root:
+            raise
+        return [], True
+    try:
+        tids = [t for t in os.listdir(tfd) if t.isdigit()]
+        kids: list[int] = []
+        unstable = False
+        for tid in tids:
+            try:
+                raw = _read_at(tfd, f"{tid}/children")
+            except PermissionError:
+                raise _ChildrenUnsupported from None
+            except (FileNotFoundError, ProcessLookupError):
+                if tid == self_tid or (is_root and not _children_supported()):
+                    raise _ChildrenUnsupported from None
+                unstable = True
+                continue
+            kids.extend(int(tok) for tok in raw.split())
+        return kids, unstable
+    finally:
+        os.close(tfd)
+
+
 def processes() -> dict[int, Process]:
     procs: dict[int, Process] = {}
     for name in os.listdir("/proc"):
         if name.isdigit():
             with contextlib.suppress(OSError):
                 buf = read_bytes(f"/proc/{name}/status")
-                parent = find_int(buf, b"\nPPid:") or 0
-                zombie = b"\nState:\tZ" in buf
-                if zombie and (find_int(buf, b"\nThreads:") or 1) > 1:
-                    task_buf = _live_task_status(name)
-                    if task_buf is not None:
-                        buf, zombie = task_buf, False
-                fields = (b"\nRssAnon:", b"\nRssShmem:")
-                rss = sum(find_int(buf, field) or 0 for field in fields) * 1024
-                procs[int(name)] = Process(parent, zombie, rss)
+                procs[int(name)] = _parse_status_buf(
+                    buf, lambda n=name: _live_task_status(n)
+                )[0]
     return procs
+
+
+def subtree(root: int) -> dict[int, Process]:
+    """Return every descendant of root via /proc task children, or fall back to processes()."""
+    if root <= 0:
+        return {}
+    try:
+        try:
+            root_fd = os.open(f"/proc/{root}", os.O_RDONLY | os.O_DIRECTORY)
+        except PermissionError:
+            raise _ChildrenUnsupported from None
+        try:
+            prev_pids: set[int] | None = None
+            for _ in range(_SUBTREE_PASSES):
+                found: dict[int, Process] = {}
+                accepted = {root}
+                root_kids, unstable = _read_task_children_fd(
+                    root_fd, root, is_root=True
+                )
+                pending = list(root_kids)
+                while pending:
+                    pid = pending.pop()
+                    if pid <= 0 or pid in accepted:
+                        continue
+                    try:
+                        dfd = os.open(f"/proc/{pid}", os.O_RDONLY | os.O_DIRECTORY)
+                    except PermissionError:
+                        raise _ChildrenUnsupported from None
+                    except (FileNotFoundError, ProcessLookupError):
+                        unstable = True
+                        continue
+                    try:
+                        try:
+                            buf = _read_at(dfd, "status")
+                        except PermissionError:
+                            raise _ChildrenUnsupported from None
+                        except (FileNotFoundError, ProcessLookupError):
+                            unstable = True
+                            continue
+                        proc, leader_zombie = _parse_status_buf(
+                            buf, lambda fd=dfd, p=pid: _live_task_status_fd(fd, p)
+                        )
+                        if proc.parent not in accepted:
+                            continue
+                        found[pid] = proc
+                        accepted.add(pid)
+                        if leader_zombie:
+                            unstable = True
+                        if not proc.zombie:
+                            kids, kid_unstable = _read_task_children_fd(
+                                dfd, pid, is_root=False
+                            )
+                            unstable = unstable or kid_unstable
+                            pending.extend(kids)
+                    finally:
+                        os.close(dfd)
+                root_kids_after, root_unstable = _read_task_children_fd(
+                    root_fd, root, is_root=True
+                )
+                grew = root_unstable or not (set(root_kids_after) <= accepted)
+                if not grew and (not unstable or set(found) == prev_pids):
+                    return found
+                prev_pids = set(found)
+        finally:
+            os.close(root_fd)
+    except _ChildrenUnsupported:
+        pass
+    procs = processes()
+    return {pid: procs[pid] for pid in descendants([root], procs)}
 
 
 def _descendants_from_children(
@@ -217,91 +351,6 @@ class _Rollup(NamedTuple):
     sc: int | None
 
 
-def _vma_lazy_pss_lo(
-    rss: int,
-    pss: int,
-    anon_rss: int,
-    sc: int,
-    pc: int,
-    sd: int,
-    pd: int,
-    pss_dirty: int | None,
-    lazy: int,
-) -> int:
-    if lazy <= 0 or anon_rss != rss:
-        return 0
-    vma_lo = max(0, lazy - max(0, anon_rss - pss), lazy - sc)
-    dirty_pss_ub = pd + (sd + 1) // 2
-    if pss_dirty is not None:
-        dirty_pss_ub = min(dirty_pss_ub, pss_dirty + (1 if pss_dirty < sd + pd else 0))
-    clean_live = max(0, sc + pc - lazy)
-    vma_lo = max(vma_lo, pss - dirty_pss_ub - clean_live)
-    return min(pss, lazy, vma_lo)
-
-
-def _parse_smaps_lazyfree(
-    lines: Iterable[bytes],
-) -> tuple[int, int, int, int] | None:
-    saw_vma = False
-    tot_anon_rss = tot_anon_pss = tot_lazy = lazy_pss_lo = 0
-    rss = pss = anon_rss = sc = pc = sd = pd = pss_dirty = None
-    lazy = 0
-
-    def finish() -> bool:
-        nonlocal tot_anon_rss, tot_anon_pss, tot_lazy, lazy_pss_lo
-        if not saw_vma:
-            return True
-        if (
-            rss is None
-            or pss is None
-            or anon_rss is None
-            or sc is None
-            or pc is None
-            or sd is None
-            or pd is None
-        ):
-            return False
-        tot_anon_rss += anon_rss
-        if anon_rss == rss:
-            tot_anon_pss += pss
-        tot_lazy += lazy
-        lazy_pss_lo += _vma_lazy_pss_lo(
-            rss, pss, anon_rss, sc, pc, sd, pd, pss_dirty, lazy
-        )
-        return True
-
-    for line in lines:
-        if line.startswith(b"Size:"):
-            if not finish():
-                return None
-            saw_vma = True
-            rss = pss = anon_rss = sc = pc = sd = pd = pss_dirty = None
-            lazy = 0
-        elif not saw_vma:
-            continue
-        elif line.startswith(b"Rss:"):
-            rss = int(line.split()[1])
-        elif line.startswith(b"Pss:"):
-            pss = int(line.split()[1])
-        elif line.startswith(b"Pss_Dirty:"):
-            pss_dirty = int(line.split()[1])
-        elif line.startswith(b"Shared_Clean:"):
-            sc = int(line.split()[1])
-        elif line.startswith(b"Private_Clean:"):
-            pc = int(line.split()[1])
-        elif line.startswith(b"Shared_Dirty:"):
-            sd = int(line.split()[1])
-        elif line.startswith(b"Private_Dirty:"):
-            pd = int(line.split()[1])
-        elif line.startswith(b"Anonymous:"):
-            anon_rss = int(line.split()[1])
-        elif line.startswith(b"LazyFree:"):
-            lazy = int(line.split()[1])
-    if not saw_vma or not finish():
-        return None
-    return tot_anon_rss, tot_anon_pss, tot_lazy, lazy_pss_lo
-
-
 def _parse_rollup(raw: bytes) -> _Rollup | None:
     buf = b"\n" + raw + b"\n"
     anon = find_int(buf, b"\nPss_Anon:")
@@ -317,7 +366,7 @@ def _parse_rollup(raw: bytes) -> _Rollup | None:
     )
 
 
-def _rollup_bounds(r: _Rollup, vma_lazy_lo: int | None = None) -> tuple[int, int]:
+def _rollup_bounds(r: _Rollup) -> tuple[int, int]:
     if r.lazy <= 0:
         exact = max(0, r.anon + r.shmem) * 1024
         return exact, exact
@@ -327,8 +376,6 @@ def _rollup_bounds(r: _Rollup, vma_lazy_lo: int | None = None) -> tuple[int, int
         hi_anon = min(hi_anon, max(0, r.anon_rss - r.lazy))
     if r.sc is not None:
         hi_anon = min(hi_anon, max(0, r.anon - max(0, r.lazy - r.sc)))
-    if vma_lazy_lo is not None:
-        hi_anon = min(hi_anon, max(0, r.anon - vma_lazy_lo))
     hi_anon = max(lo_anon, hi_anon)
     return max(0, lo_anon + r.shmem) * 1024, max(0, hi_anon + r.shmem) * 1024
 
@@ -360,53 +407,20 @@ def _job_pids(
 def _pid_non_reclaimable_bounds(
     pid: int, procs: Mapping[int, Process]
 ) -> tuple[int, int]:
-    def next_rollup() -> _Rollup | None:
-        raw = _read_smaps_rollup(pid)
-        if not raw:
-            raise ProcessLookupError
-        return _parse_rollup(raw)
-
     try:
-        r1 = next_rollup()
+        raw = _read_smaps_rollup(pid)
     except (FileNotFoundError, ProcessLookupError):
         return 0, 0
     except PermissionError:
         rss = procs[pid].rss
         return rss, rss
-    if r1 is None:
+    if not raw:
+        return 0, 0
+    r = _parse_rollup(raw)
+    if r is None:
         rss = procs[pid].rss
         return rss, rss
-    for _ in range(2):
-        bounds = _rollup_bounds(r1)
-        if bounds[0] >= bounds[1]:
-            return bounds
-        parsed = _scan_smaps_lazyfree(pid)
-        if parsed is None:
-            return bounds
-        try:
-            r2 = next_rollup()
-        except (FileNotFoundError, ProcessLookupError):
-            return 0, 0
-        except PermissionError:
-            rss = procs[pid].rss
-            return rss, rss
-        if r2 is None:
-            rss = procs[pid].rss
-            return rss, rss
-        tot_anon_rss, tot_anon_pss, tot_lazy, lazy_pss_lo = parsed
-        if (
-            r1.anon == r2.anon
-            and tot_lazy == r1.lazy == r2.lazy
-            and (
-                r1.anon_rss is None
-                or r2.anon_rss is None
-                or tot_anon_rss == r1.anon_rss == r2.anon_rss
-            )
-            and tot_anon_pss <= r2.anon
-        ):
-            return _rollup_bounds(r2, lazy_pss_lo)
-        r1 = r2
-    return _rollup_bounds(r1)
+    return _rollup_bounds(r)
 
 
 def _pid_non_reclaimable(pid: int, procs: Mapping[int, Process]) -> int:

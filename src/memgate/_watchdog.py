@@ -10,13 +10,15 @@ import contextlib
 import ctypes
 import os
 import resource
+import signal
+import sys
 import threading
 import time
 from collections.abc import Sequence
 
 from memgate import _proctree
 from memgate._launch import KILL_WAIT, drain, finish, start, wait
-from memgate.common import fail
+from memgate.common import fail, warn
 
 POLL = 0.25
 PR_SET_CHILD_SUBREAPER = 36
@@ -32,14 +34,31 @@ class Tree:
         self.leader, self.claim = leader, claim
         self.peak = 0
         self.oom_killed = False
+        self.failed = False
+        self._leader_fd: int | None = None
+        with contextlib.suppress(OSError):
+            self._leader_fd = os.pidfd_open(leader)
         self._stopped = threading.Event()
         self._thread = threading.Thread(target=self._watch, daemon=True)
         self._thread.start()
 
     def _watch(self) -> None:
-        self.enforce()
-        while not self._stopped.wait(POLL):
+        done = False
+        try:
             self.enforce()
+            while not self._stopped.wait(POLL):
+                self.enforce()
+            done = True
+        finally:
+            if not done:
+                self.failed = True
+                warn(f"watchdog failed: {sys.exc_info()[1]}")
+                try:
+                    self.kill_job()
+                finally:
+                    if self._leader_fd is not None:
+                        with contextlib.suppress(OSError):
+                            signal.pidfd_send_signal(self._leader_fd, signal.SIGKILL)
 
     def _live(self) -> dict[int, _proctree.Process]:
         """Reap adopted orphans that exited and return the job's other processes."""
@@ -77,7 +96,11 @@ class Tree:
     def stop(self) -> None:
         self._stopped.set()
         self._thread.join()
-        self._live()
+        if self._leader_fd is not None:
+            os.close(self._leader_fd)
+            self._leader_fd = None
+        if not self.failed:
+            self._live()
         # Covers a peak between two polls, for the largest process of the job. It
         # includes file pages, which do not count toward the claim, so cap it there.
         largest = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024
@@ -100,7 +123,13 @@ def launch(
     env = {"MEMRUN_JOB": unit, "MEMRUN_WATCHDOG_PID": str(os.getpid())}
     proc = start(cmd, env, pass_fds)
     tree = Tree(proc.pid, claim)
-    rc = wait(proc, tree)
-    drain(proc, tree)
-    tree.stop()
+    try:
+        rc = wait(proc, tree)
+        if not tree.failed:
+            drain(proc, tree)
+    finally:
+        tree.stop()
+    if tree.failed and not tree.oom_killed:
+        fail_rc = rc if rc == -signal.SIGTERM else 125
+        return finish(claim, unit, fail_rc, False, tree.peak, None)
     return finish(claim, unit, rc, tree.oom_killed, tree.peak, stats_file)

@@ -36,7 +36,7 @@ class _FakeProc:
     def kill(self) -> None:
         self.killed = True
 
-    def wait(self) -> int:
+    def wait(self, timeout: float | None = None) -> int:
         return self._rc
 
 
@@ -350,6 +350,48 @@ def _check_retire_and_signals() -> list[str]:
     ):
         if _cgroup.systemctl("show", "memrun-1-00000001.scope") is not None:
             return ["L3 REAL_CODE: systemctl() did not return None on TimeoutExpired"]
+
+    wait_dt: list[float | None] = []
+    now = [0.0]
+
+    class _UnkillableProc:
+        pid = 12346
+
+        def poll(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            raise PermissionError
+
+        def wait(self, timeout: float | None = None) -> int:
+            wait_dt.append(timeout)
+            now[0] += timeout or 0.0
+            raise subprocess.TimeoutExpired(["sleep"], timeout or 0.0)
+
+    class _PopScope(_CleanScope):
+        def job_pids(self) -> set[int]:
+            return {12346}
+
+        def job_populated(self) -> bool:
+            return True
+
+        def kill_job(self) -> None:
+            pass
+
+    up: Any = _UnkillableProc()
+    ps: Any = _PopScope("memrun-1-00000001.scope", "/fake")
+    with (
+        mock.patch.object(_launch.os, "kill"),
+        mock.patch.object(_launch.time, "monotonic", side_effect=lambda: now[0]),
+        mock.patch.object(
+            _launch.time,
+            "sleep",
+            side_effect=lambda dt: now.__setitem__(0, now[0] + dt),
+        ),
+    ):
+        _launch._terminate(up, ps)
+    if wait_dt != [_launch.KILL_WAIT]:
+        return [f"L3 REAL_CODE: _terminate wait timeout={wait_dt}"]
     return []
 
 

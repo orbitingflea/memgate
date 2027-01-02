@@ -40,8 +40,9 @@ class Tree:
         self._thread.start()
 
     def _fail(self, err: BaseException) -> None:
-        self.failed = True
-        warn(f"watchdog failed: {err}")
+        if not self.failed:
+            self.failed = True
+            warn(f"watchdog failed: {err}")
         try:
             with contextlib.suppress(OSError, ValueError):
                 self._kill_all()
@@ -100,7 +101,8 @@ class Tree:
         self._stopped.set()
         self._thread.join()
         if not self.failed:
-            self._live()
+            with contextlib.suppress(OSError, ValueError):
+                self._live()
         # Covers a peak between two polls, for the largest process of the job. It
         # includes file pages, which do not count toward the claim, so cap it there.
         largest = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024
@@ -123,11 +125,17 @@ def launch(
     env = {"MEMRUN_JOB": unit, "MEMRUN_WATCHDOG_PID": str(os.getpid())}
     proc = start(cmd, env, pass_fds)
     tree: Tree | None = None
+    rc = 125
     try:
         tree = Tree(proc.pid, claim)
         rc = wait(proc, tree)
         if not tree.failed:
             drain(proc, tree)
+    except (OSError, ValueError) as e:
+        if tree is None or not tree.failed:
+            warn(f"watchdog failed: {e}")
+        if tree is not None:
+            tree.failed = True
     finally:
         if tree is not None:
             tree.stop()
@@ -135,6 +143,6 @@ def launch(
             with contextlib.suppress(OSError):
                 proc.kill()
             proc.wait()
-    if tree.failed and not tree.oom_killed:
+    if tree is None or (tree.failed and not tree.oom_killed):
         return 125
     return finish(claim, unit, rc, tree.oom_killed, tree.peak, stats_file)

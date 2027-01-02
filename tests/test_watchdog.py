@@ -3,9 +3,12 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from helpers import SRC, unit
+
+from memgate import _proctree
 
 
 def _run_watchdog_case(tmp_path: Path, body: str) -> tuple[int, str, Path]:
@@ -23,15 +26,22 @@ def _run_watchdog_case(tmp_path: Path, body: str) -> tuple[int, str, Path]:
 
 
 def test_watchdog_fails_closed_on_scan_error(tmp_path: Path) -> None:
-    body = """
+    ready = tmp_path / "ready"
+    body = f"""
 import os, sys
 from memgate import _proctree, _watchdog
 
+_watchdog.POLL = 0.02
+ready_path = {str(ready)!r}
+real_processes = _proctree.processes
+
 def boom():
+    if not os.path.exists(ready_path):
+        return real_processes()
     raise OSError("scan boom")
 
 _proctree.processes = boom
-cmd = ["sh", "-c", "trap '' TERM; exec sleep 60"]
+cmd = ["sh", "-c", "trap '' TERM; : > " + ready_path + "; exec sleep 60"]
 rc = _watchdog.launch(64 << 20, sys.argv[1], cmd, stats_file=sys.argv[2])
 os._exit(rc)
 """
@@ -69,4 +79,28 @@ os._exit(rc)
     assert "memgate: watchdog failed: smaps boom\n" in err
     assert not stats.exists()
     child_pid = int(child_pid_file.read_text().strip())
-    assert not Path(f"/proc/{child_pid}").exists()
+    deadline = time.monotonic() + 5
+    while True:
+        procs = _proctree.processes()
+        if child_pid not in procs or procs[child_pid].zombie:
+            break
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+
+def test_watchdog_fails_closed_on_drain_error(tmp_path: Path) -> None:
+    body = """
+import os, sys
+from memgate import _watchdog
+
+def fail_drain(_proc, _scope):
+    raise OSError("drain boom")
+
+_watchdog.drain = fail_drain
+rc = _watchdog.launch(64 << 20, sys.argv[1], ["true"], stats_file=sys.argv[2])
+os._exit(rc)
+"""
+    rc, err, stats = _run_watchdog_case(tmp_path, body)
+    assert rc == 125
+    assert err == "memgate: watchdog failed: drain boom\n"
+    assert not stats.exists()

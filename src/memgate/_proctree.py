@@ -37,7 +37,7 @@ def descendants(roots: Iterable[int], procs: Mapping[int, Process]) -> set[int]:
     for pid, proc in procs.items():
         children.setdefault(proc.parent, []).append(pid)
     found: set[int] = set()
-    pending = list(roots)
+    pending = [pid for pid in roots if pid > 0]
     while pending:
         new = set(children.get(pending.pop(), ())) - found
         found |= new

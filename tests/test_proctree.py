@@ -51,6 +51,12 @@ def test_descendants_exclude_roots_and_strangers() -> None:
     }
     assert _proctree.descendants([5], procs) == {6, 7}
     assert _proctree.descendants([99], procs) == set()
+    assert _proctree.descendants([0, -1], procs) == set()
+
+
+def test_zero_peer_pid_does_not_measure_unrelated_processes() -> None:
+    job = TaggedJob(unit(os.getpid()), 0)
+    assert job.sample_non_reclaimable() == (0, 0)
 
 
 def test_shared_pages_count_once(job: tuple[TaggedJob, subprocess.Popen[str]]) -> None:

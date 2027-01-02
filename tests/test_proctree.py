@@ -258,7 +258,9 @@ def test_tagged_job_kill_ignores_reused_root_pid(
 ) -> None:
     job = TaggedJob(unit(os.getpid()), os.getpid())
     with running([sys.executable, "-c", "import time; time.sleep(60)"]) as unrelated:
-        monkeypatch.setattr(TaggedJob, "_tagged", lambda _self: {unrelated.pid})
+        monkeypatch.setattr(
+            _proctree, "_tagged_by_unit", lambda _units: {job.unit: {unrelated.pid}}
+        )
         job.kill()
         time.sleep(0.05)
         assert unrelated.poll() is None

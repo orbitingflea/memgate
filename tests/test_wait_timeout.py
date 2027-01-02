@@ -155,7 +155,6 @@ def test_wait_timeout_cancels_queued_job_and_unblocks_fifo_follower(
                         "memgate.memrun",
                         "--socket",
                         sock,
-                        "--quiet",
                         "--mem",
                         "64M",
                         "--name",
@@ -175,6 +174,7 @@ def test_wait_timeout_cancels_queued_job_and_unblocks_fifo_follower(
                 )
                 assert follower.returncode == 0, follower.stderr
                 assert follower.stdout == "ran\n"
+                assert "queued at position 2" in follower.stderr
 
                 _, blocker_err = blocker.communicate(timeout=10)
                 assert blocker.returncode == 124

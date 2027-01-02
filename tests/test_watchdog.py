@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -151,3 +152,89 @@ def test_watchdog_enforce_is_noop_when_failed_or_stopped(
     tree._stopped.set()
     tree.enforce()
     assert not called and tree.peak == 40 and not tree.oom_killed
+
+
+def test_watchdog_kills_forked_workers_sharing_lazyfree_pages(tmp_path: Path) -> None:
+    worker = """
+import ctypes, mmap, os, time
+libc = ctypes.CDLL(None, use_errno=True)
+chunk = 10 << 20
+buf = mmap.mmap(-1, 5 * chunk, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+base = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+for off in range(0, 5 * chunk, chunk):
+    for i in range(off, off + chunk, 4096):
+        buf[i] = 1
+    assert libc.madvise(ctypes.c_void_p(base + off), ctypes.c_size_t(chunk), 8) == 0
+r, w = os.pipe()
+pids = []
+for _ in range(3):
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        live = bytearray(30 << 20)
+        for i in range(0, len(live), 4096):
+            live[i] = 2
+        os.write(w, b"x")
+        time.sleep(5)
+        os._exit(0)
+    pids.append(pid)
+os.close(w)
+got = b""
+while len(got) < 3:
+    got += os.read(r, 3 - len(got))
+os.close(r)
+time.sleep(2)
+for pid in pids:
+    os.waitpid(pid, 0)
+"""
+    body = f"""
+import os, sys
+from memgate import _watchdog
+
+_watchdog.POLL = 0.05
+rc = _watchdog.launch(
+    48 << 20,
+    sys.argv[1],
+    [sys.executable, "-c", {worker!r}],
+    stats_file=sys.argv[2],
+)
+os._exit(rc)
+"""
+    rc, err, stats = _run_watchdog_case(tmp_path, body)
+    assert rc == 99
+    assert "retry with a larger --mem" in err
+    data = json.loads(stats.read_text())
+    assert data["oom_killed"] is True
+    assert data["returncode"] == 99
+    assert data["peak_bytes"] > 48 << 20
+
+
+def test_watchdog_credits_unshared_lazyfree_pages(tmp_path: Path) -> None:
+    worker = """
+import ctypes, mmap, time
+libc = ctypes.CDLL(None, use_errno=True)
+chunk = 10 << 20
+buf = mmap.mmap(-1, 6 * chunk, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+base = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+for off in range(0, 6 * chunk, chunk):
+    for i in range(off, off + chunk, 4096):
+        buf[i] = 1
+    assert libc.madvise(ctypes.c_void_p(base + off), ctypes.c_size_t(chunk), 8) == 0
+time.sleep(0.3)
+"""
+    body = f"""
+import os, sys
+from memgate import _watchdog
+
+_watchdog.POLL = 0.05
+rc = _watchdog.launch(
+    48 << 20,
+    sys.argv[1],
+    [sys.executable, "-c", {worker!r}],
+    stats_file=sys.argv[2],
+)
+os._exit(rc)
+"""
+    rc, err, stats = _run_watchdog_case(tmp_path, body)
+    assert rc == 0, err
+    assert json.loads(stats.read_text())["oom_killed"] is False

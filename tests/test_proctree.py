@@ -137,6 +137,22 @@ def test_smaps_without_pss_fields_falls_back_to_rss(
     assert _proctree.non_reclaimable(procs, procs) == 12 * M
 
 
+def test_smaps_lazyfree_preserves_shared_anon_and_shmem(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = [
+        (b"Pss_Anon: 90 kB\nPss_Shmem: 10 kB\nAnonymous: 90 kB\nLazyFree: 40 kB\n", 60),
+        (b"Pss_Anon: 30 kB\nPss_Shmem: 5 kB\nAnonymous: 65 kB\nLazyFree: 40 kB\n", 30),
+        (b"Pss_Anon: 10 kB\nPss_Shmem: 20 kB\nAnonymous: 10 kB\nLazyFree: 50 kB\n", 20),
+        (b"Pss_Anon: 30 kB\nPss_Shmem: 5 kB\nLazyFree: 40 kB\n", 35),
+        (b"Pss_Anon: 20 kB\nPss_Shmem: 5 kB\nAnonymous: 80 kB\nLazyFree: 40 kB\n", 25),
+    ]
+    procs = {1: Process(0, False, 999 * 1024)}
+    for payload, expected_kb in cases:
+        monkeypatch.setattr(_proctree, "read_bytes", lambda _p, b=payload: b)
+        assert _proctree.non_reclaimable({1}, procs) == expected_kb * 1024
+
+
 def test_smaps_rollup_supported(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _proctree.smaps_rollup_supported() is True
     monkeypatch.setattr(

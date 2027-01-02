@@ -323,8 +323,6 @@ os._exit(rc)
 
 
 def test_watchdog_credits_shared_lazyfree_in_shared_live_vma(tmp_path: Path) -> None:
-    if b"\nPss_Dirty:" not in Path("/proc/self/smaps_rollup").read_bytes():
-        pytest.skip("kernel does not expose Pss_Dirty")
     worker = """
 import ctypes, mmap, os, time
 libc = ctypes.CDLL(None, use_errno=True)

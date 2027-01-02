@@ -1,7 +1,7 @@
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, max, min, not, true, ℕ,
-    ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from Rattle.memgate_core.types use proctree-ProcEntry as ProcEntry
 from native.List use get_elem?
 
@@ -19,20 +19,22 @@ abbrev pub vma_lazy_pss_lo_base : ℕ → ℕ → ℕ → ℕ → ℕ
 vma_lazy_pss_lo_base pss anon_rss sc lazy =
   max (lazy - (anon_rss - pss)) (lazy - sc)
 
-abbrev pub vma_lazy_pss_lo_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Option ℕ → ℕ → ℕ
-vma_lazy_pss_lo_spec rss pss anon_rss sc pc pss_dirty lazy =
+abbrev pub vma_lazy_pss_lo_spec : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Option ℕ → ℕ → ℕ
+vma_lazy_pss_lo_spec rss pss anon_rss sc pc sd pd pss_dirty lazy =
   cond (eqb lazy 0 || not (eqb anon_rss rss)) 0
     (let base = vma_lazy_pss_lo_base pss anon_rss sc lazy in
-     min pss
-       (elim pss_dirty [
-         None ↦ base
-       | Some pd ↦
-           let clean_total = min (sc + pc) U64_MAX in
-           let dirty_rss = anon_rss - clean_total in
-           let pd_ub = cond (ltb pd dirty_rss) (pd + 1) pd in
-           let clean_live = clean_total - lazy in
-           max base (pss - pd_ub - clean_live)
-       ]))
+     let sd_half = sd / 2 + sd % 2 in
+     let dirty_ub0 = min (pd + sd_half) U64_MAX in
+     let dirty_ub : ℕ = elim pss_dirty [
+           None ↦ dirty_ub0
+         | Some p_dirty ↦
+             let dirty_rss = min (sd + pd) U64_MAX in
+             let pd_ub = cond (ltb p_dirty dirty_rss) (p_dirty + 1) p_dirty in
+             min dirty_ub0 pd_ub
+         ] in
+     let clean_total = min (sc + pc) U64_MAX in
+     let clean_live = clean_total - lazy in
+     min (min pss lazy) (max base (pss - dirty_ub - clean_live)))
 
 abbrev pub smaps_bound_rss : ℕ → Option ℕ → ℕ → ℕ
 smaps_bound_rss acc None _ = acc

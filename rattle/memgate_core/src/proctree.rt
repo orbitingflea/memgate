@@ -29,7 +29,8 @@ pub fn is_live_process(leader_zombie: bool, threads: u64, has_live_sibling: bool
 }
 
 /// Sound lower bound on LazyFree PSS (in KiB) for a single anonymous VMA from /proc/PID/smaps,
-/// accounting for Linux's independent floor-to-KiB truncation of Pss and Pss_Dirty.
+/// accounting for Linux's independent floor-to-KiB truncation of Pss and Pss_Dirty and
+/// using Private_Dirty + ceil(Shared_Dirty / 2) even on kernels without Pss_Dirty.
 #[total]
 pub fn vma_lazy_pss_lo(
     rss_kb: u64,
@@ -37,11 +38,13 @@ pub fn vma_lazy_pss_lo(
     anon_rss_kb: u64,
     shared_clean_kb: u64,
     private_clean_kb: u64,
+    shared_dirty_kb: u64,
+    private_dirty_kb: u64,
     pss_dirty_kb: Option<u64>,
     lazy_free_kb: u64,
 ) -> u64
     ensures {
-        result ≡ pt.vma_lazy_pss_lo_spec rss_kb pss_kb anon_rss_kb shared_clean_kb private_clean_kb pss_dirty_kb lazy_free_kb
+        result ≡ pt.vma_lazy_pss_lo_spec rss_kb pss_kb anon_rss_kb shared_clean_kb private_clean_kb shared_dirty_kb private_dirty_kb pss_dirty_kb lazy_free_kb
     }
 {
     if lazy_free_kb == 0 || anon_rss_kb != rss_kb {
@@ -51,21 +54,27 @@ pub fn vma_lazy_pss_lo(
     let from_rss = sat_sub(lazy_free_kb, rss_excess);
     let from_sc = sat_sub(lazy_free_kb, shared_clean_kb);
     let mut best = if from_rss >= from_sc { from_rss } else { from_sc };
+    let sd_half = (shared_dirty_kb / 2) + (shared_dirty_kb % 2);
+    let mut dirty_pss_ub = sat_add(private_dirty_kb, sd_half);
     if let Some(pss_dirty) = pss_dirty_kb {
-        let clean_total = sat_add(shared_clean_kb, private_clean_kb);
-        let dirty_rss = sat_sub(anon_rss_kb, clean_total);
+        let dirty_rss = sat_add(shared_dirty_kb, private_dirty_kb);
         let pss_dirty_ub = if pss_dirty < dirty_rss {
             pss_dirty + 1
         } else {
             pss_dirty
         };
-        let clean_live = sat_sub(clean_total, lazy_free_kb);
-        let from_dirty = sat_sub(sat_sub(pss_kb, pss_dirty_ub), clean_live);
-        if from_dirty > best {
-            best = from_dirty;
+        if pss_dirty_ub < dirty_pss_ub {
+            dirty_pss_ub = pss_dirty_ub;
         }
     }
-    if best < pss_kb { best } else { pss_kb }
+    let clean_total = sat_add(shared_clean_kb, private_clean_kb);
+    let clean_live = sat_sub(clean_total, lazy_free_kb);
+    let from_dirty = sat_sub(sat_sub(pss_kb, dirty_pss_ub), clean_live);
+    if from_dirty > best {
+        best = from_dirty;
+    }
+    let cap = if pss_kb < lazy_free_kb { pss_kb } else { lazy_free_kb };
+    if best < cap { best } else { cap }
 }
 
 /// Sound upper bound on non-reclaimable bytes from smaps_rollup plus optional
@@ -250,11 +259,13 @@ mod tests {
             parse_smaps_pss_bytes(Some(30), Some(5), Some(65), Some(40), None, 40),
             Some(30720)
         ));
-        assert_eq!(vma_lazy_pss_lo(100, 60, 100, 0, 20, Some(40), 20), 20);
-        assert_eq!(vma_lazy_pss_lo(100, 60, 100, 0, 20, None, 20), 20);
-        assert_eq!(vma_lazy_pss_lo(80, 40, 80, 40, 0, Some(20), 40), 19);
-        assert_eq!(vma_lazy_pss_lo(70, 50, 70, 40, 30, Some(0), 40), 20);
-        assert_eq!(vma_lazy_pss_lo(8, 1, 8, 4, 0, Some(0), 4), 0);
+        assert_eq!(vma_lazy_pss_lo(100, 60, 100, 0, 20, 80, 0, Some(40), 20), 20);
+        assert_eq!(vma_lazy_pss_lo(100, 60, 100, 0, 20, 80, 0, None, 20), 20);
+        assert_eq!(vma_lazy_pss_lo(80, 40, 80, 40, 0, 40, 0, Some(20), 40), 20);
+        assert_eq!(vma_lazy_pss_lo(80, 40, 80, 40, 0, 40, 0, None, 40), 20);
+        assert_eq!(vma_lazy_pss_lo(70, 50, 70, 40, 30, 0, 0, Some(0), 40), 20);
+        assert_eq!(vma_lazy_pss_lo(8, 1, 8, 4, 0, 4, 0, Some(0), 4), 0);
+        assert_eq!(vma_lazy_pss_lo(8, 1, 8, 4, 0, 4, 0, None, 4), 0);
         assert!(matches!(
             parse_smaps_pss_bytes(Some(60), Some(20), Some(100), Some(20), Some(20), 20),
             Some(61440)

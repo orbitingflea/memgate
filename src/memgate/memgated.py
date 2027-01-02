@@ -48,10 +48,15 @@ class Client:
 
 
 class Server:
+    _next_step: float | None = None
+    _released: bool = False
+
     def __init__(self, lsock: socket.socket, admission: Admission) -> None:
         lsock.setblocking(False)
         self.lsock, self.admission = lsock, admission
         self.claimants: dict[Job, Client] = {}
+        self._next_step = None
+        self._released = False
         self.sel = selectors.DefaultSelector()
         self.sel.register(lsock, selectors.EVENT_READ)
 
@@ -75,29 +80,53 @@ class Server:
             return 0.2
         return 1.0
 
+    def _select_timeout(self) -> float:
+        timeout = self._poll_timeout()
+        if self._next_step is not None:
+            remaining = self._next_step - self.admission.mono_clock()
+            timeout = min(timeout, max(0.0, remaining))
+        return timeout
+
     def serve_forever(self) -> None:
         while True:
-            self.serve_once(self._poll_timeout())
+            self.serve_once(self._select_timeout())
 
     def serve_once(self, timeout: float) -> None:
         submitted: list[Job] = []
-        for key, _ in self.sel.select(timeout):
+        self._released = False
+        events = self.sel.select(timeout)
+        for key, _ in events:
             if key.data is None:
                 self._accept()
             elif key.data.status:
                 self._write_status(key.data)
             elif job := self._read(key.data):
                 submitted.append(job)
-        for job, event in self.admission.step():
-            client = self.claimants[job]
-            if not self._send(client, event) or event["event"] == "refused":
-                self._drop(client)
-        for job in submitted:
-            if job in self.admission.queue:
-                position = self.admission.queue.index(job) + 1
-                queued = {"event": "queued", "position": position}
-                if not self._send(self.claimants[job], queued):
-                    self._drop(self.claimants[job])
+        now = self.admission.mono_clock()
+        if (
+            not events
+            or submitted
+            or self._released
+            or self._next_step is None
+            or now >= self._next_step
+        ):
+            for job, event in self.admission.step():
+                client = self.claimants[job]
+                if not self._send(client, event) or event["event"] == "refused":
+                    self._drop(client)
+            queued_dropped = False
+            for job in submitted:
+                if job in self.admission.queue:
+                    position = self.admission.queue.index(job) + 1
+                    queued = {"event": "queued", "position": position}
+                    if not self._send(self.claimants[job], queued):
+                        self._drop(self.claimants[job])
+                        queued_dropped = True
+            self._next_step = (
+                0.0
+                if queued_dropped
+                else self.admission.mono_clock() + self._poll_timeout()
+            )
 
     def _accept(self) -> None:
         for _ in range(BACKLOG):
@@ -139,7 +168,10 @@ class Server:
                     client.job, client.buf, self.claimants[job] = job, b"", client
                     return job
                 if msg.get("op") == "status":
+                    before = len(self.admission.surviving)
                     status = json.dumps(self.admission.status()) + "\n"
+                    if len(self.admission.surviving) < before:
+                        self._released = True
                     client.status = status.encode()
                     self.sel.modify(client.sock, selectors.EVENT_WRITE, client)
                     return None
@@ -174,6 +206,7 @@ class Server:
         if client.job:
             del self.claimants[client.job]
             self.admission.release(client.job)
+            self._released = True
 
 
 @contextlib.contextmanager

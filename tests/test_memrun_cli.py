@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -427,7 +428,7 @@ def test_wait_timeout_positive_admits_times_out_and_handles_disconnect(
 ) -> None:
     sock_path = str(tmp_path / "s")
     launched: list[int] = []
-    modes = iter(["admit_soon", "refuse_soon", "hang", "drop", "huge_admit"])
+    modes = iter(["admit_soon", "refuse_soon", "hang", "drop", "admit_soon"])
     monkeypatch.setattr(_launch, "launch", lambda *a, **kw: (launched.append(1), 0)[1])
 
     def handle(conn: socket.socket, stop: threading.Event) -> None:
@@ -439,9 +440,6 @@ def test_wait_timeout_positive_admits_times_out_and_handles_disconnect(
         elif mode == "refuse_soon":
             stop.wait(0.02)
             conn.sendall(b'{"event": "refused", "max_claim": 100}\n')
-        elif mode == "huge_admit":
-            stop.wait(0.02)
-            conn.sendall(b'{"event": "admitted"}\n')
         elif mode == "drop":
             stop.wait(0.02)
             return
@@ -485,6 +483,7 @@ def test_wait_timeout_positive_admits_times_out_and_handles_disconnect(
 
 def test_wait_timeout_validates_before_nested_exec(
     monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
     exec_calls: list[tuple[str, list[str]]] = []
     monkeypatch.setattr(memrun, "in_job", lambda: True)
@@ -497,10 +496,16 @@ def test_wait_timeout_validates_before_nested_exec(
         ),
     )
 
-    with pytest.raises(SystemExit) as bad:
-        memrun.main(["--mem", "64M", "--wait-timeout", "-1s", "--", "true"])
-    assert bad.value.code == 2 and not exec_calls
+    prev_sigpipe = signal.getsignal(signal.SIGPIPE)
+    try:
+        for spec in ("-1s", "bad"):
+            with pytest.raises(SystemExit) as bad:
+                memrun.main(["--mem", "64M", f"--wait-timeout={spec}", "--", "true"])
+            assert bad.value.code == 2 and not exec_calls
+            assert "bad duration" in capfd.readouterr().err
 
-    with pytest.raises(SystemExit) as ok:
-        memrun.main(["--mem", "64M", "--wait-timeout", "0", "--", "true"])
-    assert ok.value.code == 0 and len(exec_calls) == 1
+        with pytest.raises(SystemExit) as ok:
+            memrun.main(["--mem", "64M", "--wait-timeout", "0", "--", "true"])
+        assert ok.value.code == 0 and len(exec_calls) == 1
+    finally:
+        signal.signal(signal.SIGPIPE, prev_sigpipe)

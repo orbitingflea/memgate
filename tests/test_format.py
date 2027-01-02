@@ -213,3 +213,24 @@ def test_fmt_bytes_and_duration_boundaries() -> None:
     assert _format._fmt_duration(3600.0) == "1h"
     assert _format._fmt_duration(86400.0) == "1d"
     assert _format._fmt_duration(90000.0) == "1d 1h"
+
+
+def test_format_surviving_scopes_in_text_and_prometheus() -> None:
+    payload = _full_payload()
+    payload["surviving"] = [{"unit": unit(9), "mem": 512 * M}]
+    text = _format.format_text(payload)
+    lines = text.splitlines()
+    assert (
+        lines[2]
+        == "claims: 3.0 GiB unused | 1 running | 1 queued | 1 dying | 1 surviving"
+    )
+    assert "surviving (1):" in lines
+    assert any("512 MiB" in line and f"({unit(9)})" in line for line in lines)
+
+    prom = _format.format_prometheus(payload)
+    assert "memgate_jobs_surviving 1" in prom.splitlines()
+    assert unit(9) not in prom
+
+    bad = {**_full_payload(), "surviving": ["bad"]}
+    with pytest.raises(TypeError):
+        _format.format_text(bad)

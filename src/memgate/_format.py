@@ -21,6 +21,7 @@ class _Snapshot:
     now: float
     running: list[Mapping[str, Any]]
     queued: list[Mapping[str, Any]]
+    surviving: list[Mapping[str, Any]] | None
     mode: str | None
     dying: int | None
     metrics: Mapping[str, Any] | None
@@ -64,6 +65,7 @@ def _parse_status(data: Mapping[str, Any]) -> _Snapshot:
     now = _float(data, "now")
     running = _jobs(data, "running")
     queued = _jobs(data, "queued")
+    surviving = _jobs(data, "surviving") if "surviving" in data else None
 
     mode: str | None = None
     if "mode" in data:
@@ -93,6 +95,7 @@ def _parse_status(data: Mapping[str, Any]) -> _Snapshot:
         now=now,
         running=running,
         queued=queued,
+        surviving=surviving,
         mode=mode,
         dying=dying,
         metrics=metrics,
@@ -164,6 +167,8 @@ def format_text(data: Mapping[str, Any]) -> str:
     ]
     if snap.dying is not None:
         claims_parts.append(f"{snap.dying} dying")
+    if snap.surviving:
+        claims_parts.append(f"{len(snap.surviving)} surviving")
 
     lines = [
         header,
@@ -220,6 +225,14 @@ def format_text(data: Mapping[str, Any]) -> str:
             name = _clean_text(job.get("name", "")) or "-"
             unit = _clean_text(job.get("unit", ""))
             lines.append(f"  #{pos:<3}  {mem:>9}  wait {waited:<8}  {name}  ({unit})")
+
+    if snap.surviving:
+        lines.append("")
+        lines.append(f"surviving ({len(snap.surviving)}):")
+        for job in snap.surviving:
+            mem = _fmt_bytes(_int(job, "mem"))
+            unit = _clean_text(job.get("unit", ""))
+            lines.append(f"  {mem:>9}  ({unit})")
 
     return "\n".join(lines)
 
@@ -305,6 +318,16 @@ def format_prometheus(data: Mapping[str, Any]) -> str:
                 "gauge",
                 "Number of released scopes still in their kill window.",
                 snap.dying,
+                "",
+            )
+        )
+    if snap.surviving is not None:
+        samples.append(
+            (
+                "memgate_jobs_surviving",
+                "gauge",
+                "Number of recovered scopes still running from before daemon start.",
+                len(snap.surviving),
                 "",
             )
         )

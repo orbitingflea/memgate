@@ -86,6 +86,7 @@ def check_bracketing_exhaustive() -> list[str]:
     reserve = 10 * M
     real_read = _cgroup.read_non_reclaimable
     real_kill = _cgroup._kill_cgroup
+    real_kv = _cgroup.read_kv
 
     levels = (0, 20 * M, 40 * M)
     monotone = [
@@ -110,6 +111,7 @@ def check_bracketing_exhaustive() -> list[str]:
 
     _cgroup.read_non_reclaimable = fake_read
     _cgroup._kill_cgroup = lambda _d: None
+    _cgroup.read_kv = lambda _p: {"populated": 1}
 
     try:
         for r1 in monotone:
@@ -133,67 +135,76 @@ def check_bracketing_exhaustive() -> list[str]:
                         current_scope[f"/fake/{u3}"] = (dy[0], dy[2])
 
                         for cand_claim in (16 * M, 20 * M, 24 * M, 40 * M, 80 * M):
-                            phase = 0
+                            for r2_surviving in (False, True):
+                                phase = 0
 
-                            def limits_cb(a: int = avail_mid) -> tuple[int, int]:
-                                nonlocal phase
-                                phase = 1
-                                return total, a
+                                def limits_cb(a: int = avail_mid) -> tuple[int, int]:
+                                    nonlocal phase
+                                    phase = 1
+                                    return total, a
 
-                            adm = Admission(
-                                "10M",
-                                "/fake",
-                                limits=limits_cb,
-                                clock=lambda: 100.0,
-                                mono_clock=lambda: 100.0,
-                            )
-                            s1 = Scope.parse(u1, "/fake")
-                            s2 = Scope.parse(u2, "/fake")
-                            s3 = Scope.parse(u3, "/fake")
-                            s4 = Scope.parse(u4, "/fake")
-                            assert s1 and s2 and s3 and s4
-                            adm.running.append(Job("r1", 40 * M, s1, 0.0, started=0.0))
-                            adm.running.append(Job("r2", 40 * M, s2, 0.0, started=0.0))
-                            adm.dying[s3] = 102.0
-                            cand = Job("c", cand_claim, s4, 90.0, unfit_since=90.0)
-                            adm.queue.append(cand)
-                            decided = adm.step()
-                            checked += 1
-                            if decided:
-                                ev = decided[0][1]["event"]
-                                if ev == "admitted":
-                                    admits += 1
-                                    committed = (
-                                        40 * M
-                                        + 40 * M
-                                        + cand_claim
-                                        + keep
-                                        + ext_mid
-                                        + dy[1]
-                                        + reserve
+                                adm = Admission(
+                                    "10M",
+                                    "/fake",
+                                    limits=limits_cb,
+                                    clock=lambda: 100.0,
+                                    mono_clock=lambda: 100.0,
+                                )
+                                s1 = Scope.parse(u1, "/fake")
+                                s2 = Scope.parse(u2, "/fake")
+                                s3 = Scope.parse(u3, "/fake")
+                                s4 = Scope.parse(u4, "/fake")
+                                assert s1 and s2 and s3 and s4
+                                adm.running.append(
+                                    Job("r1", 40 * M, s1, 0.0, started=0.0)
+                                )
+                                if r2_surviving:
+                                    adm.surviving[s2] = 40 * M
+                                else:
+                                    adm.running.append(
+                                        Job("r2", 40 * M, s2, 0.0, started=0.0)
                                     )
-                                    if committed > total:
-                                        errors.append(
-                                            "A2 BRACKETING_OVER_ADMIT: "
-                                            f"r1={r1} r2={r2} dy={dy} "
-                                            f"ext={ext_mid // M}M "
-                                            f"cand={cand_claim // M}M "
-                                            f"committed={committed // M}M"
+                                adm.dying[s3] = 102.0
+                                cand = Job("c", cand_claim, s4, 90.0, unfit_since=90.0)
+                                adm.queue.append(cand)
+                                decided = adm.step()
+                                checked += 1
+                                if decided:
+                                    ev = decided[0][1]["event"]
+                                    if ev == "admitted":
+                                        admits += 1
+                                        committed = (
+                                            40 * M
+                                            + 40 * M
+                                            + cand_claim
+                                            + keep
+                                            + ext_mid
+                                            + dy[1]
+                                            + reserve
                                         )
-                                        return errors
-                                elif ev == "refused":
-                                    refuses += 1
-                                    if cand_claim + ext_mid + reserve <= total:
-                                        errors.append(
-                                            "A4 BRACKETING_FALSE_REFUSE: "
-                                            f"r1={r1} r2={r2} dy={dy} "
-                                            f"ext={ext_mid // M}M "
-                                            f"cand={cand_claim // M}M"
-                                        )
-                                        return errors
+                                        if committed > total:
+                                            errors.append(
+                                                "A2 BRACKETING_OVER_ADMIT: "
+                                                f"r1={r1} r2={r2} surv={r2_surviving} "
+                                                f"dy={dy} ext={ext_mid // M}M "
+                                                f"cand={cand_claim // M}M "
+                                                f"committed={committed // M}M"
+                                            )
+                                            return errors
+                                    elif ev == "refused":
+                                        refuses += 1
+                                        if cand_claim + ext_mid + reserve <= total:
+                                            errors.append(
+                                                "A4 BRACKETING_FALSE_REFUSE: "
+                                                f"r1={r1} r2={r2} surv={r2_surviving} "
+                                                f"dy={dy} ext={ext_mid // M}M "
+                                                f"cand={cand_claim // M}M"
+                                            )
+                                            return errors
     finally:
         _cgroup.read_non_reclaimable = real_read
         _cgroup._kill_cgroup = real_kill
+        _cgroup.read_kv = real_kv
 
     if admits == 0 or refuses == 0:
         return [f"A2/A4 BRACKETING_VACUOUS: admits={admits} refuses={refuses}"]

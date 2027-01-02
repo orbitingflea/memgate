@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import subprocess
 from typing import NamedTuple
@@ -91,6 +92,25 @@ class Scope(NamedTuple):
             with open(f"{self.job}/memory.pressure") as f:
                 return _parse_pressure(f.read())
         except OSError:
+            return None
+
+    def memory_max(self) -> int | None:
+        for cg in (f"{self.base}/job", self.base):
+            try:
+                with open(f"{cg}/memory.max") as f:
+                    val = int(f.read())
+            except (OSError, ValueError):
+                continue
+            if val > 0:
+                return val
+        return None
+
+    def populated(self) -> bool | None:
+        try:
+            return read_kv(f"{self.base}/cgroup.events").get("populated", 0) > 0
+        except OSError as exc:
+            return False if exc.errno in (errno.ENOENT, errno.ENODEV) else None
+        except ValueError:
             return None
 
     def job_populated(self) -> bool:

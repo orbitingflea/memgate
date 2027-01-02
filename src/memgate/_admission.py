@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 import time
 from collections.abc import Callable
 from typing import Any, NamedTuple
@@ -67,6 +68,37 @@ class Admission:
         self.queue: list[Job] = []
         self.running: list[Job] = []
         self.dying: dict[Scope | TaggedJob, float] = {}
+        self.surviving: dict[Scope, int] = {}
+        self.recover()
+
+    def recover(self) -> None:
+        """Discover live capped scopes already running in slice_dir."""
+        if self.watchdog:
+            return
+        try:
+            with os.scandir(self.slice_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if not is_dir:
+                continue
+            scope = Scope.parse(entry.name, self.slice_dir)
+            if scope is None or scope.populated() is not True:
+                continue
+            claim = scope.memory_max()
+            if claim is None:
+                continue
+            self.surviving[scope] = claim
+
+    def _prune_surviving(self) -> None:
+        for scope in list(self.surviving):
+            if scope.populated() is False:
+                del self.surviving[scope]
 
     def submit(self, name: str, mem: Any, unit: str, client: int) -> Job:
         """Append a claim of process client to the queue; step() decides it."""
@@ -77,7 +109,11 @@ class Admission:
             if self.watchdog
             else Scope.parse(unit, self.slice_dir)
         )
-        active = [job.scope for job in self.queue + self.running] + list(self.dying)
+        active = (
+            [job.scope for job in self.queue + self.running]
+            + list(self.dying)
+            + list(self.surviving)
+        )
         if scope is None or unit in {other.unit for other in active}:
             raise ValueError(f"bad or active unit {unit!r}")
         job = Job(name, mem, scope, self.mono_clock())
@@ -101,6 +137,7 @@ class Admission:
             scope.kill()
             if now >= deadline:
                 del self.dying[scope]
+        self._prune_surviving()
         decided: list[tuple[Job, dict[str, Any]]] = []
         admission: dict[str, Any] = {"event": "admitted"}
         if self.watchdog:
@@ -147,12 +184,17 @@ class Admission:
 
     def budget(self) -> Budget:
         running = [job.scope for job in self.running]
+        surviving = list(self.surviving.items())
         dying = list(self.dying)
 
         def sample() -> tuple[list[int], list[int]]:
             jobs: list[int] = []
             scopes: list[int] = []
             for scope in running:
+                job_used, scope_used = scope.sample_non_reclaimable()
+                jobs.append(job_used)
+                scopes.append(scope_used)
+            for scope, _claim in surviving:
                 job_used, scope_used = scope.sample_non_reclaimable()
                 jobs.append(job_used)
                 scopes.append(scope_used)
@@ -163,8 +205,9 @@ class Admission:
         jobs_before, scopes_before = sample()
         total, avail = self.limits()
         jobs_after, scopes_after = sample()
+        claims = [j.mem for j in self.running] + [claim for _, claim in surviving]
         used = map(min, jobs_before, jobs_after)
-        unused = sum(max(0, j.mem - u) for j, u in zip(self.running, used))
+        unused = sum(max(0, claim - u) for claim, u in zip(claims, used))
         occupied_bytes = sum(map(max, scopes_before, scopes_after))
         try:
             reserve = parse_reserve(self.reserve, total)
@@ -174,6 +217,7 @@ class Admission:
         return Budget(total, avail, reserve, max_claim, unused)
 
     def status(self) -> dict[str, Any]:
+        self._prune_surviving()
         now, mono = self.clock(), self.mono_clock()
         b = self.budget()
         admissible = max(0, b.mem_available - b.unused_claims - b.reserve)
@@ -205,4 +249,8 @@ class Admission:
             },
             "running": [info(job) for job in self.running],
             "queued": [info(job) for job in self.queue],
+            "surviving": [
+                {"unit": scope.unit, "mem": claim}
+                for scope, claim in self.surviving.items()
+            ],
         }

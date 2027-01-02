@@ -1,8 +1,8 @@
 """Socket front end of the FIFO memory admission daemon.
 
 Each client holds its connection open for as long as it holds its claim.
-Does not set slice-level MemoryMax on memgate.slice or recover surviving
-scopes across restarts.
+Recovers surviving cgroup scopes in memgate.slice on startup; does not set
+slice-level MemoryMax on memgate.slice.
 """
 
 from __future__ import annotations
@@ -55,9 +55,16 @@ class Server:
         self.sel = selectors.DefaultSelector()
         self.sel.register(lsock, selectors.EVENT_READ)
 
+    def _poll_timeout(self) -> float:
+        if self.admission.dying:
+            return 0.05
+        if self.admission.surviving and self.admission.queue:
+            return 0.2
+        return 1.0
+
     def serve_forever(self) -> None:
         while True:
-            self.serve_once(0.05 if self.admission.dying else 1.0)
+            self.serve_once(self._poll_timeout())
 
     def serve_once(self, timeout: float) -> None:
         submitted: list[Job] = []

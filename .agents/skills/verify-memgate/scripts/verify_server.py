@@ -89,8 +89,12 @@ def check_server_lifecycle() -> list[str]:
     errors: list[str] = []
     real_read = _cgroup.read_non_reclaimable
     real_kill = _cgroup._kill_cgroup
+    real_kv = _cgroup.read_kv
     _cgroup.read_non_reclaimable = lambda _d: 0
     _cgroup._kill_cgroup = lambda _d: None
+    _cgroup.read_kv = lambda _p: {"populated": 1}
+    surv_scope = _cgroup.Scope.parse("memrun-9-00000009.scope", "/fake")
+    assert surv_scope is not None
 
     claims = (50 * M, 50 * M, 200 * M)
     checked = 0
@@ -106,6 +110,8 @@ def check_server_lifecycle() -> list[str]:
                     clock=lambda: 0.0,
                     mono_clock=lambda: 0.0,
                 )
+                if perm[0] == 2:
+                    adm.surviving[surv_scope] = 20 * M
                 decided_seen: list[tuple[Job, dict[str, Any]]] = []
                 orig_step = adm.step
 
@@ -202,6 +208,7 @@ def check_server_lifecycle() -> list[str]:
     finally:
         _cgroup.read_non_reclaimable = real_read
         _cgroup._kill_cgroup = real_kill
+        _cgroup.read_kv = real_kv
 
     if admitted_failed_to_dying == 0:
         return [

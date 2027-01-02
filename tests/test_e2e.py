@@ -425,3 +425,94 @@ def test_environment_and_nesting(
         nested = [*nested[:-1], "--stats-file", str(inner_stats), "--"]
         assert memrun(*nested, "true").wait(timeout=20) == 0
         assert not inner_stats.exists()
+
+
+@systemd_only
+@pytest.mark.parametrize("mode", ["plain", "stats"])
+def test_daemon_restart_recovers_running_scope(
+    enforcer: str, mode: str, tmp_path: Path
+) -> None:
+    assert enforcer == "systemd"
+    sock1 = str(tmp_path / "s1")
+    sock2 = str(tmp_path / "s2")
+    ready = tmp_path / "ready"
+    release = tmp_path / "release"
+    stats = tmp_path / "stats.json" if mode == "stats" else None
+    daemon_cmd = [sys.executable, "-m", "memgate.memgated", "--reserve", "0%"]
+    with running(
+        [*daemon_cmd, "--socket", sock1], env=_env(), stdout=subprocess.PIPE
+    ) as d1:
+        assert d1.stdout is not None and d1.stdout.readline()
+        stats_opts = ("--stats-file", str(stats)) if stats else ()
+        script = f"touch {ready}; while ! [ -e {release} ]; do sleep 0.02; done; exit 0"
+        run_cmd = [
+            sys.executable,
+            "-m",
+            "memgate.memrun",
+            "--socket",
+            sock1,
+            "--quiet",
+            "--mem",
+            "64M",
+            *stats_opts,
+            "--",
+            "sh",
+            "-c",
+            script,
+        ]
+        with running(run_cmd, env=_env(), start_new_session=True) as job:
+            _wait_for(ready)
+            d1.terminate()
+            assert d1.wait(timeout=10) == 0
+
+            with running(
+                [*daemon_cmd, "--socket", sock2], env=_env(), stdout=subprocess.PIPE
+            ) as d2:
+                assert d2.stdout is not None and d2.stdout.readline()
+                out = subprocess.check_output(
+                    [
+                        sys.executable,
+                        "-m",
+                        "memgate.memrun",
+                        "--socket",
+                        sock2,
+                        "--status",
+                    ],
+                    env=_env(),
+                    text=True,
+                    timeout=10,
+                )
+                status = json.loads(out)
+                prefix = f"memrun-{job.pid}-"
+                matches = [
+                    s for s in status["surviving"] if s["unit"].startswith(prefix)
+                ]
+                assert len(matches) == 1 and matches[0]["mem"] == 64 << 20
+
+                release.touch()
+                assert job.wait(timeout=20) == 0
+
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    out = subprocess.check_output(
+                        [
+                            sys.executable,
+                            "-m",
+                            "memgate.memrun",
+                            "--socket",
+                            sock2,
+                            "--status",
+                        ],
+                        env=_env(),
+                        text=True,
+                        timeout=10,
+                    )
+                    surviving = json.loads(out)["surviving"]
+                    if not any(s["unit"].startswith(prefix) for s in surviving):
+                        break
+                    time.sleep(0.05)
+                else:
+                    pytest.fail("recovered scope was not pruned after job exit")
+
+                d2.terminate()
+                assert d2.wait(timeout=10) == 0

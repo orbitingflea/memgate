@@ -182,8 +182,11 @@ class Admission:
         )
         return decided
 
-    def budget(self) -> Budget:
-        running = [job.scope for job in self.running]
+    def _sample_budget(
+        self,
+    ) -> tuple[Budget, list[tuple[Job, int]], list[tuple[Scope, int, int]]]:
+        running_jobs = list(self.running)
+        running = [job.scope for job in running_jobs]
         surviving = list(self.surviving.items())
         dying = list(self.dying)
 
@@ -205,8 +208,8 @@ class Admission:
         jobs_before, scopes_before = sample()
         total, avail = self.limits()
         jobs_after, scopes_after = sample()
-        claims = [j.mem for j in self.running] + [claim for _, claim in surviving]
-        used = map(min, jobs_before, jobs_after)
+        claims = [j.mem for j in running_jobs] + [claim for _, claim in surviving]
+        used = [min(before, after) for before, after in zip(jobs_before, jobs_after)]
         unused = sum(max(0, claim - u) for claim, u in zip(claims, used))
         occupied_bytes = sum(map(max, scopes_before, scopes_after))
         try:
@@ -214,23 +217,38 @@ class Admission:
         except ValueError:
             reserve = total
         max_claim = max(0, min(total, avail + occupied_bytes) - reserve)
-        return Budget(total, avail, reserve, max_claim, unused)
+        n_running = len(running_jobs)
+        running_used = list(zip(running_jobs, used[:n_running]))
+        surviving_used = [
+            (scope, claim, u) for (scope, claim), u in zip(surviving, used[n_running:])
+        ]
+        return (
+            Budget(total, avail, reserve, max_claim, unused),
+            running_used,
+            surviving_used,
+        )
+
+    def budget(self) -> Budget:
+        return self._sample_budget()[0]
 
     def status(self) -> dict[str, Any]:
         self._prune_surviving()
         now, mono = self.clock(), self.mono_clock()
-        b = self.budget()
+        b, running_used, surviving_used = self._sample_budget()
         admissible = max(0, b.mem_available - b.unused_claims - b.reserve)
 
-        def info(job: Job) -> dict[str, Any]:
+        def info(job: Job, used: int | None = None) -> dict[str, Any]:
             started = job.started
-            return {
+            entry: dict[str, Any] = {
                 "name": job.name,
                 "mem": job.mem,
                 "unit": job.scope.unit,
                 "queued_at": now - (mono - job.queued),
                 "started_at": None if started is None else now - (mono - started),
             }
+            if used is not None:
+                entry["used"] = used
+            return entry
 
         return {
             **b._asdict(),
@@ -247,10 +265,10 @@ class Admission:
                 "max_queue_depth": self.metrics.max_queue_depth,
                 "uptime_seconds": max(0.0, mono - self._started),
             },
-            "running": [info(job) for job in self.running],
+            "running": [info(job, used) for job, used in running_used],
             "queued": [info(job) for job in self.queue],
             "surviving": [
-                {"unit": scope.unit, "mem": claim}
-                for scope, claim in self.surviving.items()
+                {"unit": scope.unit, "mem": claim, "used": used}
+                for scope, claim, used in surviving_used
             ],
         }

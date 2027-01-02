@@ -516,3 +516,43 @@ def test_daemon_restart_recovers_running_scope(
 
                 d2.terminate()
                 assert d2.wait(timeout=10) == 0
+
+
+@pytest.mark.parametrize("mode", ["plain"])
+def test_status_reports_live_used_memory(
+    memrun: Memrun, sock: str, tmp_path: Path
+) -> None:
+    ready, stop = tmp_path / "ready", tmp_path / "stop"
+    code = (
+        "import pathlib, time\n"
+        "b = bytearray(24 << 20)\n"
+        "for i in range(0, len(b), 4096): b[i] = 1\n"
+        f"pathlib.Path({str(ready)!r}).touch()\n"
+        f"while not pathlib.Path({str(stop)!r}).exists(): time.sleep(0.02)\n"
+    )
+    proc = memrun(sys.executable, "-c", code, opts=("--name", "alloc"))
+    try:
+        _wait_for(ready)
+        cmd = [sys.executable, "-m", "memgate.memrun", "--socket", sock, "--status"]
+        raw = subprocess.check_output(cmd, env=_env(), text=True, timeout=10)
+        data = json.loads(raw)
+        matches = [j for j in data["running"] if j["name"] == "alloc"]
+        assert len(matches) == 1
+        assert 16 << 20 < matches[0]["used"] <= 64 << 20
+        text = subprocess.check_output(
+            [*cmd, "--format", "text"], env=_env(), text=True, timeout=10
+        )
+        assert "/ 64.0 MiB" in text
+        prom = subprocess.check_output(
+            [*cmd, "--format", "prometheus"], env=_env(), text=True, timeout=10
+        )
+        metrics = dict(
+            line.split()
+            for line in prom.splitlines()
+            if line and not line.startswith("#")
+        )
+        assert int(metrics["memgate_memory_claimed_bytes"]) >= 64 << 20
+        assert int(metrics["memgate_memory_used_claims_bytes"]) > 16 << 20
+    finally:
+        stop.touch()
+        assert proc.wait(timeout=20) == 0

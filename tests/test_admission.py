@@ -314,3 +314,71 @@ def test_admission_default_limits_follow_slice_or_self_cgroup(
     watchdog_adm = Admission("0%", str(slice_dir), watchdog=True)
     wb = watchdog_adm.budget()
     assert (wb.mem_total, wb.mem_available) == (80 * M, 70 * M)
+
+
+def test_status_reports_mode_admissible_dying_and_metrics(
+    host: Host, tmp_path: Path
+) -> None:
+    st0 = host.admission.status()
+    assert st0["mode"] == "systemd"
+    assert st0["admissible"] == 900 * M
+    assert st0["dying"] == 0
+    assert st0["metrics"] == {
+        "admitted": 0,
+        "refused": 0,
+        "released": 0,
+        "cancelled": 0,
+        "wait_seconds_total": 0.0,
+        "max_queue_depth": 0,
+        "uptime_seconds": 0.0,
+    }
+
+    j1 = host.run(1, 600)
+    host.submit(2, 400)
+    j3 = host.submit(3, 200)
+    host.submit(4, 950)
+    assert host.step() == [("j4", "refused")]
+    assert host.admission.status()["admissible"] == 300 * M
+
+    host.mono += 4.0
+    host.admission.release(j3)
+    host.admission.release(j1)
+    assert host.admission.status()["dying"] == 1
+    assert host.step() == [("j2", "admitted")]
+
+    host.mono += KILL_WINDOW
+    assert host.step() == []
+    host.avail = 300 * M
+    host.submit(5, 500)
+    assert host.step() == []
+    host.mono += REFUSE_GRACE
+    assert host.step() == [("j5", "refused")]
+    st = host.admission.status()
+    assert st["dying"] == 0
+    assert st["metrics"] == {
+        "admitted": 2,
+        "refused": 2,
+        "released": 1,
+        "cancelled": 1,
+        "wait_seconds_total": 4.0,
+        "max_queue_depth": 2,
+        "uptime_seconds": 4.0 + KILL_WINDOW + REFUSE_GRACE,
+    }
+    assert st["metrics"]["admitted"] == st["metrics"]["released"] + len(st["running"])
+    assert (
+        5
+        == len(st["queued"])
+        + st["metrics"]["admitted"]
+        + st["metrics"]["refused"]
+        + st["metrics"]["cancelled"]
+    )
+
+    wd = Admission(
+        "100M",
+        str(tmp_path),
+        lambda: (1000 * M, 1000 * M),
+        clock=lambda: 10.0,
+        mono_clock=lambda: 10.0,
+        watchdog=True,
+    )
+    assert wd.status()["mode"] == "watchdog"

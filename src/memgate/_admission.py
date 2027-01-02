@@ -33,6 +33,16 @@ class Job:
     unfit_since: float | None = None
 
 
+@dataclasses.dataclass(slots=True)
+class Metrics:
+    admitted: int = 0
+    refused: int = 0
+    released: int = 0
+    cancelled: int = 0
+    wait_seconds_total: float = 0.0
+    max_queue_depth: int = 0
+
+
 class Admission:
     def __init__(
         self,
@@ -52,6 +62,8 @@ class Admission:
         )
         self.clock, self.mono_clock = clock, mono_clock
         self.watchdog = watchdog
+        self._started = self.mono_clock()
+        self.metrics = Metrics()
         self.queue: list[Job] = []
         self.running: list[Job] = []
         self.dying: dict[Scope | TaggedJob, float] = {}
@@ -76,9 +88,11 @@ class Admission:
         """Forget a job whose client left; step() kills its scope if it ran."""
         if job in self.queue:
             self.queue.remove(job)
+            self.metrics.cancelled += 1
         elif job in self.running:
             self.running.remove(job)
             self.dying[job.scope] = self.mono_clock() + KILL_WINDOW
+            self.metrics.released += 1
 
     def step(self) -> list[tuple[Job, dict[str, Any]]]:
         """Admit or refuse what can be decided now, in order."""
@@ -99,6 +113,7 @@ class Admission:
         kept: list[Job] = []
         for job in self.queue:
             if job.mem > limit:
+                self.metrics.refused += 1
                 decided.append((job, refusal.copy()))
             else:
                 kept.append(job)
@@ -111,6 +126,7 @@ class Admission:
                     head.unfit_since = now
                 if now - head.unfit_since < REFUSE_GRACE:
                     break
+                self.metrics.refused += 1
                 decided.append((head, refusal.copy()))
             else:
                 head.unfit_since = None
@@ -119,9 +135,14 @@ class Admission:
                 head.started = now
                 self.running.append(head)
                 unused_claims += head.mem
+                self.metrics.admitted += 1
+                self.metrics.wait_seconds_total += max(0.0, now - head.queued)
                 decided.append((head, admission))
             consumed += 1
         del self.queue[:consumed]
+        self.metrics.max_queue_depth = max(
+            self.metrics.max_queue_depth, len(self.queue)
+        )
         return decided
 
     def budget(self) -> Budget:
@@ -154,6 +175,8 @@ class Admission:
 
     def status(self) -> dict[str, Any]:
         now, mono = self.clock(), self.mono_clock()
+        b = self.budget()
+        admissible = max(0, b.mem_available - b.unused_claims - b.reserve)
 
         def info(job: Job) -> dict[str, Any]:
             started = job.started
@@ -166,8 +189,20 @@ class Admission:
             }
 
         return {
-            **self.budget()._asdict(),
+            **b._asdict(),
+            "admissible": admissible,
+            "mode": "watchdog" if self.watchdog else "systemd",
+            "dying": len(self.dying),
             "now": now,
+            "metrics": {
+                "admitted": self.metrics.admitted,
+                "refused": self.metrics.refused,
+                "released": self.metrics.released,
+                "cancelled": self.metrics.cancelled,
+                "wait_seconds_total": self.metrics.wait_seconds_total,
+                "max_queue_depth": self.metrics.max_queue_depth,
+                "uptime_seconds": max(0.0, mono - self._started),
+            },
             "running": [info(job) for job in self.running],
             "queued": [info(job) for job in self.queue],
         }

@@ -187,6 +187,60 @@ def test_status_command_rejects_a_cut_reply(
     assert exc.value.code == 97 and "truncated" in capfd.readouterr().err
 
 
+@pytest.mark.parametrize("fmt", ["text", "prometheus"])
+@pytest.mark.parametrize("payload", [b'{"unexpected": true}\n', b"[1, 2]\n"])
+def test_status_format_rejects_invalid_payload(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str], fmt: str, payload: bytes
+) -> None:
+    path = str(tmp_path / "s")
+
+    def serve(lsock: socket.socket) -> None:
+        conn, _ = lsock.accept()
+        with conn:
+            conn.recv(4096)
+            conn.sendall(payload)
+
+    with memgated.listen(path) as lsock:
+        thread = threading.Thread(target=serve, args=(lsock,))
+        thread.start()
+        with pytest.raises(SystemExit) as exc:
+            memrun.main(["--status", "--format", fmt, "--socket", path])
+        thread.join()
+    assert exc.value.code == 97 and "invalid status" in capfd.readouterr().err
+
+
+def test_status_formats_end_to_end(
+    path: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    a, b, c = Conn(path), Conn(path), Conn(path)
+    try:
+        assert a.claim(1, 600, name="alpha") == {"event": "admitted"}
+        assert b.claim(2, 400, name="beta") == {"event": "queued", "position": 1}
+        assert c.claim(3, 950, name="huge")["event"] == "refused"
+
+        assert memrun.main(["--status", "--format", "text", "--socket", path]) == 0
+        text = capsys.readouterr().out
+        assert "memgate (systemd, up " in text
+        assert "1 admitted | 0 released | 1 refused | 0 cancelled | max queue 1" in text
+        assert f"alpha  ({unit(1)})" in text
+        assert f"beta  ({unit(2)})" in text
+
+        assert (
+            memrun.main(["--status", "--format", "prometheus", "--socket", path]) == 0
+        )
+        prom = capsys.readouterr().out
+        assert 'memgate_info{mode="systemd"} 1' in prom
+        assert "memgate_jobs_running 1" in prom
+        assert "memgate_jobs_queued 1" in prom
+        assert "memgate_jobs_admitted_total 1" in prom
+        assert "memgate_jobs_refused_total 1" in prom
+        assert "memgate_queue_depth_max 1" in prom
+    finally:
+        a.close()
+        b.close()
+        c.close()
+
+
 def test_listen_owns_the_path(
     tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:

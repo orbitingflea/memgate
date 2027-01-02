@@ -34,6 +34,10 @@ CMD = ("--", "true")
         ((*STATUS, "--name", "n"), 2),
         ((*STATUS, "--quiet"), 2),
         ((*STATUS, *CMD), 2),
+        ((*STATUS, "--format", "yaml"), 2),
+        (("--format", "text"), 2),
+        ((*RUN, "--format", "text", *CMD), 2),
+        ((*RUN, "--format", "json", *CMD), 2),
     ],
 )
 def test_exit_codes_without_daemon(
@@ -120,6 +124,11 @@ def test_entrypoint_keeps_normal_exit_for_help_interrupt_and_failures(
         with pytest.raises(SystemExit) as exc:
             memrun.entrypoint()
         assert exc.value.code == 97 and not fast_exits
+
+
+def test_status_rejects_bad_format_argument() -> None:
+    with pytest.raises(ValueError, match="bad status format"):
+        memrun.status("/nonexistent/s", fmt="yaml")
 
 
 def test_main_returns_in_process_without_os_exit(
@@ -265,6 +274,7 @@ def test_memrun_defers_heavy_imports_until_non_nested_run() -> None:
         "from memgate import memrun\n"
         "blocked = {\n"
         "    'memgate._cgroup',\n"
+        "    'memgate._format',\n"
         "    'memgate._launch',\n"
         "    'subprocess',\n"
         "    'tempfile',\n"

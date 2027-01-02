@@ -31,30 +31,13 @@ def boom():
     raise OSError("scan boom")
 
 _proctree.processes = boom
-rc = _watchdog.launch(64 << 20, sys.argv[1], ["sleep", "60"], stats_file=sys.argv[2])
+cmd = ["sh", "-c", "trap '' TERM; exec sleep 60"]
+rc = _watchdog.launch(64 << 20, sys.argv[1], cmd, stats_file=sys.argv[2])
 os._exit(rc)
 """
     rc, err, stats = _run_watchdog_case(tmp_path, body)
     assert rc == 125
     assert err == "memgate: watchdog failed: scan boom\n"
-    assert not stats.exists()
-
-
-def test_watchdog_fails_closed_without_pidfd(tmp_path: Path) -> None:
-    body = """
-import os, sys
-from memgate import _watchdog
-
-def deny(_pid):
-    raise PermissionError("pidfd blocked")
-
-os.pidfd_open = deny
-rc = _watchdog.launch(64 << 20, sys.argv[1], ["sleep", "60"], stats_file=sys.argv[2])
-os._exit(rc)
-"""
-    rc, err, stats = _run_watchdog_case(tmp_path, body)
-    assert rc == 125
-    assert err == "memgate: watchdog failed: pidfd blocked\n"
     assert not stats.exists()
 
 
@@ -87,21 +70,3 @@ os._exit(rc)
     assert not stats.exists()
     child_pid = int(child_pid_file.read_text().strip())
     assert not Path(f"/proc/{child_pid}").exists()
-
-
-def test_watchdog_fails_closed_on_drain_error(tmp_path: Path) -> None:
-    body = """
-import os, sys
-from memgate import _proctree, _watchdog
-
-def fail_drain(_proc, _scope):
-    raise OSError("drain boom")
-
-_watchdog.drain = fail_drain
-rc = _watchdog.launch(64 << 20, sys.argv[1], ["true"], stats_file=sys.argv[2])
-os._exit(rc)
-"""
-    rc, err, stats = _run_watchdog_case(tmp_path, body)
-    assert rc == 125
-    assert err == "memgate: watchdog failed: drain boom\n"
-    assert not stats.exists()

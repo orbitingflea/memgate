@@ -34,26 +34,19 @@ class Tree:
         self.peak = 0
         self.oom_killed = False
         self.failed = False
-        self._leader_fd = os.pidfd_open(leader)
+        self._main = threading.get_ident()
         self._stopped = threading.Event()
         self._thread = threading.Thread(target=self._watch, daemon=True)
-        try:
-            self._thread.start()
-        except BaseException:
-            os.close(self._leader_fd)
-            raise
+        self._thread.start()
 
     def _fail(self, err: BaseException) -> None:
-        first = not self.failed
         self.failed = True
-        if first:
-            warn(f"watchdog failed: {err}")
+        warn(f"watchdog failed: {err}")
         try:
             with contextlib.suppress(OSError, ValueError):
-                self.kill_job()
+                self._kill_all()
         finally:
-            with contextlib.suppress(OSError):
-                signal.pidfd_send_signal(self._leader_fd, signal.SIGKILL)
+            signal.pthread_kill(self._main, signal.SIGTERM)
 
     def _watch(self) -> None:
         try:
@@ -87,25 +80,27 @@ class Tree:
             self.kill_job()
 
     def job_pids(self) -> set[int]:
-        return set(self._live())
+        return set() if self.failed else set(self._live())
 
     def job_populated(self) -> bool:
-        return bool(self._live())
+        return False if self.failed else bool(self._live())
 
-    def kill_job(self) -> None:
-        """Kill until nothing is left, since a process can fork before it is hit."""
+    def _kill_all(self) -> None:
         deadline = time.monotonic() + KILL_WAIT
         while (job := self._live()) and time.monotonic() < deadline:
             _proctree.kill(job)
             time.sleep(0.01)
 
+    def kill_job(self) -> None:
+        """Kill until nothing is left, since a process can fork before it is hit."""
+        if not self.failed:
+            self._kill_all()
+
     def stop(self) -> None:
         self._stopped.set()
         self._thread.join()
-        os.close(self._leader_fd)
         if not self.failed:
-            with contextlib.suppress(OSError, ValueError):
-                self._live()
+            self._live()
         # Covers a peak between two polls, for the largest process of the job. It
         # includes file pages, which do not count toward the claim, so cap it there.
         largest = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024
@@ -128,31 +123,18 @@ def launch(
     env = {"MEMRUN_JOB": unit, "MEMRUN_WATCHDOG_PID": str(os.getpid())}
     proc = start(cmd, env, pass_fds)
     tree: Tree | None = None
-    rc = 125
     try:
         tree = Tree(proc.pid, claim)
         rc = wait(proc, tree)
         if not tree.failed:
             drain(proc, tree)
-    except (OSError, ValueError) as e:
-        if tree is None or not tree.failed:
-            warn(f"watchdog failed: {e}")
-        if tree is not None:
-            tree.failed = True
-        if proc.poll() is None:
-            with contextlib.suppress(OSError):
-                proc.kill()
-            proc.wait()
-    except BaseException:
-        if proc.poll() is None:
-            with contextlib.suppress(OSError):
-                proc.kill()
-            proc.wait()
-        raise
     finally:
         if tree is not None:
             tree.stop()
-    if tree is None or (tree.failed and not tree.oom_killed):
-        fail_rc = rc if rc == -signal.SIGTERM else 125
-        return finish(claim, unit, fail_rc, False, tree.peak if tree else 0, None)
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            proc.wait()
+    if tree.failed and not tree.oom_killed:
+        return 125
     return finish(claim, unit, rc, tree.oom_killed, tree.peak, stats_file)

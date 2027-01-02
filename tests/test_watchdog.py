@@ -6,6 +6,7 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
 from helpers import SRC, unit
 
 from memgate import _proctree
@@ -104,3 +105,33 @@ os._exit(rc)
     assert rc == 125
     assert err == "memgate: watchdog failed: drain boom\n"
     assert not stats.exists()
+
+
+def test_watchdog_enforce_is_noop_when_failed_or_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from memgate import _watchdog
+
+    tree = object.__new__(_watchdog.Tree)
+    tree.leader = 1
+    tree.claim = 100
+    tree.peak = 40
+    tree.oom_killed = False
+    tree.failed = True
+    tree._stopped = _watchdog.threading.Event()
+
+    called = False
+
+    def fail_live() -> dict[int, _proctree.Process]:
+        nonlocal called
+        called = True
+        return {}
+
+    monkeypatch.setattr(tree, "_live", fail_live)
+    tree.enforce()
+    assert not called and tree.peak == 40 and not tree.oom_killed
+
+    tree.failed = False
+    tree._stopped.set()
+    tree.enforce()
+    assert not called and tree.peak == 40 and not tree.oom_killed

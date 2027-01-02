@@ -54,6 +54,19 @@ def test_descendants_exclude_roots_and_strangers() -> None:
     assert _proctree.descendants([0, -1], procs) == set()
 
 
+def test_descendants_exclude_roots_under_cycles_and_non_positive_pids() -> None:
+    cyclic = {
+        0: Process(5, False, 0),
+        -2: Process(5, False, 0),
+        5: Process(6, False, 0),
+        6: Process(5, False, 0),
+        7: Process(6, False, 0),
+    }
+    assert _proctree.descendants([5], cyclic) == {6, 7}
+    self_loop = {5: Process(5, False, 0), 6: Process(5, False, 0)}
+    assert _proctree.descendants([5], self_loop) == {6}
+
+
 def test_zero_peer_pid_does_not_measure_unrelated_processes() -> None:
     job = TaggedJob(unit(os.getpid()), 0)
     assert job.sample_non_reclaimable() == (0, 0)

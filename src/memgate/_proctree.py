@@ -77,7 +77,8 @@ def _kill_pidfd(fd: int) -> None:
 def _children(procs: Mapping[int, Process]) -> dict[int, list[int]]:
     children: dict[int, list[int]] = {}
     for pid, proc in procs.items():
-        children.setdefault(proc.parent, []).append(pid)
+        if pid > 0:
+            children.setdefault(proc.parent, []).append(pid)
     return children
 
 
@@ -150,10 +151,11 @@ def processes() -> dict[int, Process]:
 def descendants(roots: Iterable[int], procs: Mapping[int, Process]) -> set[int]:
     """Return every process below roots, without the roots."""
     children = _children(procs)
+    root_set = {pid for pid in roots if pid > 0}
     found: set[int] = set()
-    pending = [pid for pid in roots if pid > 0]
+    pending = list(root_set)
     while pending:
-        new = set(children.get(pending.pop(), ())) - found
+        new = set(children.get(pending.pop(), ())) - found - root_set
         found |= new
         pending += new
     return found

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -37,14 +38,14 @@ from memgate import _proctree, _watchdog
 
 _watchdog.POLL = 0.02
 ready_path = {str(ready)!r}
-real_processes = _proctree.processes
+real_listdir = _proctree.os.listdir
 
-def boom():
-    if not os.path.exists(ready_path):
-        return real_processes()
-    raise OSError("scan boom")
+def boom(path):
+    if (isinstance(path, int) or path.startswith("/proc")) and os.path.exists(ready_path):
+        raise OSError("scan boom")
+    return real_listdir(path)
 
-_proctree.processes = boom
+_proctree.os.listdir = boom
 cmd = ["sh", "-c", 'trap "" TERM; : > "$1"; exec sleep 60', "sh", ready_path]
 rc = _watchdog.launch(64 << 20, sys.argv[1], cmd, stats_file=sys.argv[2])
 os._exit(rc)
@@ -146,3 +147,206 @@ def test_watchdog_enforce_is_noop_when_failed_or_stopped(
     tree._stopped.set()
     tree.enforce()
     assert not called and tree.peak == 40 and not tree.oom_killed
+
+
+def _patch_procfs(
+    monkeypatch: pytest.MonkeyPatch,
+    tids_by_pid: dict[int, list[str]],
+    files: dict[tuple[int, str], bytes | BaseException],
+) -> None:
+    open_fds: dict[int, tuple[int, str]] = {}
+    next_fd = 10000
+
+    def fake_open(path: str, flags: int, dir_fd: int | None = None) -> int:
+        nonlocal next_fd
+        if dir_fd is None:
+            pid = int(path.removeprefix("/proc/"))
+            kind = "proc"
+        else:
+            pid, base = open_fds[dir_fd]
+            assert base == "proc" and path == "task"
+            kind = "task"
+        fd = next_fd
+        next_fd += 1
+        open_fds[fd] = (pid, kind)
+        return fd
+
+    def fake_close(fd: int) -> None:
+        open_fds.pop(fd)
+
+    def fake_listdir(target: int | str) -> list[str]:
+        assert isinstance(target, int)
+        pid, kind = open_fds[target]
+        assert kind == "task"
+        return list(tids_by_pid[pid])
+
+    def fake_read_at(dfd: int, rel: str) -> bytes:
+        pid, kind = open_fds[dfd]
+        key = (pid, f"task/{rel}" if kind == "task" else rel)
+        val = files[key]
+        if isinstance(val, BaseException):
+            raise val
+        return val
+
+    monkeypatch.setattr(_proctree.os, "open", fake_open)
+    monkeypatch.setattr(_proctree.os, "close", fake_close)
+    monkeypatch.setattr(_proctree.os, "listdir", fake_listdir)
+    monkeypatch.setattr(_proctree, "_read_at", fake_read_at)
+
+
+def test_subtree_catches_reparented_child_and_blocks_pid_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    me = os.getpid()
+    tid = str(threading.get_native_id())
+    p1, p2, p3 = me + 1000, me + 1001, me + 1002
+    root_reads = 0
+
+    tids_by_pid = {me: [tid], p1: [str(p1)], p2: [str(p2)], p3: [str(p3)]}
+    files: dict[tuple[int, str], bytes | BaseException] = {
+        (p1, "status"): (
+            f"Name:\ta\nState:\tS (sleeping)\nPPid:\t{me}\nThreads:\t1\nRssAnon:\t10 kB\n".encode()
+        ),
+        (p1, f"task/{p1}/children"): b"",
+        (p2, "status"): (
+            f"Name:\tb\nState:\tS (sleeping)\nPPid:\t{me}\nThreads:\t1\nRssAnon:\t20 kB\n".encode()
+        ),
+        (p2, f"task/{p2}/children"): b"",
+        (p3, "status"): (
+            b"Name:\tc\nState:\tS (sleeping)\nPPid:\t1\nThreads:\t1\nRssAnon:\t999 kB\n"
+        ),
+    }
+    _patch_procfs(monkeypatch, tids_by_pid, files)
+    orig_read_at = _proctree._read_at
+
+    def read_with_reparent(dfd: int, rel: str) -> bytes:
+        nonlocal root_reads
+        if rel == f"{tid}/children":
+            root_reads += 1
+            return f"{p1} {p3}\n".encode() if root_reads == 1 else f"{p2}\n".encode()
+        return orig_read_at(dfd, rel)
+
+    monkeypatch.setattr(_proctree, "_read_at", read_with_reparent)
+    monkeypatch.setattr(
+        _proctree,
+        "processes",
+        lambda: (_ for _ in ()).throw(AssertionError("unexpected full scan")),
+    )
+    found = _proctree.subtree(me)
+    assert set(found) == {p2}
+    assert found[p2].parent == me and found[p2].rss == 20 * 1024
+
+
+@pytest.mark.parametrize(
+    ("on_root", "exc"),
+    [
+        (True, FileNotFoundError("no children")),
+        (False, PermissionError("denied")),
+    ],
+)
+def test_subtree_falls_back_on_unsupported_or_denied_children(
+    monkeypatch: pytest.MonkeyPatch, on_root: bool, exc: BaseException
+) -> None:
+    me = os.getpid()
+    tid = str(threading.get_native_id())
+    child = me + 2000
+    fallback_called = False
+    tids_by_pid = {me: [tid], child: [str(child)]}
+    files: dict[tuple[int, str], bytes | BaseException] = {
+        (me, f"task/{tid}/children"): exc if on_root else f"{child}\n".encode(),
+        (child, "status"): (
+            f"Name:\tk\nState:\tS (sleeping)\nPPid:\t{me}\nThreads:\t1\nRssAnon:\t4 kB\n".encode()
+        ),
+        (child, f"task/{child}/children"): exc,
+    }
+    _patch_procfs(monkeypatch, tids_by_pid, files)
+
+    def fake_processes() -> dict[int, _proctree.Process]:
+        nonlocal fallback_called
+        fallback_called = True
+        return {
+            me: _proctree.Process(1, False, 0),
+            child: _proctree.Process(me, False, 4096),
+        }
+
+    monkeypatch.setattr(_proctree, "processes", fake_processes)
+    found = _proctree.subtree(me)
+    assert fallback_called and set(found) == {child}
+
+
+def test_subtree_handles_zombie_leader_without_full_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    me = os.getpid()
+    tid = str(threading.get_native_id())
+    zl, worker, kid = me + 3000, me + 3001, me + 3002
+    tids_by_pid = {me: [tid], zl: [str(zl), str(worker)], kid: [str(kid)]}
+    files: dict[tuple[int, str], bytes | BaseException] = {
+        (me, f"task/{tid}/children"): f"{zl}\n".encode(),
+        (zl, "status"): (
+            f"Name:\tz\nState:\tZ (zombie)\nPPid:\t{me}\nThreads:\t2\n".encode()
+        ),
+        (zl, f"task/{worker}/status"): (
+            f"Name:\tz\nState:\tS (sleeping)\nPPid:\t{me}\nThreads:\t2\nRssAnon:\t32 kB\n".encode()
+        ),
+        (zl, f"task/{zl}/children"): b"",
+        (zl, f"task/{worker}/children"): f"{kid}\n".encode(),
+        (kid, "status"): (
+            f"Name:\tk\nState:\tS (sleeping)\nPPid:\t{zl}\nThreads:\t1\nRssAnon:\t8 kB\n".encode()
+        ),
+        (kid, f"task/{kid}/children"): b"",
+    }
+    _patch_procfs(monkeypatch, tids_by_pid, files)
+    monkeypatch.setattr(
+        _proctree,
+        "processes",
+        lambda: (_ for _ in ()).throw(AssertionError("unexpected full scan")),
+    )
+    found = _proctree.subtree(me)
+    assert set(found) == {zl, kid}
+    assert not found[zl].zombie and found[zl].rss == 32 * 1024
+    assert found[kid].parent == zl and found[kid].rss == 8 * 1024
+
+
+def test_subtree_real_nondumpable_child_and_reparented_grandchild() -> None:
+    code = """
+import ctypes, os, sys, time
+from memgate import _proctree
+ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)
+r, w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(r)
+    gpid = os.fork()
+    if gpid == 0:
+        ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0)
+        b = bytearray(8 << 20)
+        for i in range(0, len(b), 4096):
+            b[i] = 1
+        os.write(w, f"{os.getpid()}\\n".encode())
+        os.close(w)
+        time.sleep(30)
+        os._exit(0)
+    os.close(w)
+    os._exit(0)
+os.close(w)
+os.waitpid(pid, 0)
+gpid = int(os.read(r, 64).decode().strip())
+os.close(r)
+try:
+    sub = _proctree.subtree(os.getpid())
+    assert gpid in sub, sub
+    assert not sub[gpid].zombie and sub[gpid].rss >= (7 << 20), sub[gpid]
+finally:
+    os.kill(gpid, 9)
+    os.waitpid(gpid, 0)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=clean_env(),
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, proc.stderr

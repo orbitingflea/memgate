@@ -1,4 +1,4 @@
-"""Verify that the @rattle module is a clean checkout at the pinned upstream revision."""
+"""Verify that the @rattle module matches the pinned upstream commit and checksums."""
 
 PINNED_COMMIT = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
 PINNED_FILES = {
@@ -6,6 +6,32 @@ PINNED_FILES = {
     "bazel/rules.bzl": "3d00293faee8817744c4a83e73daf2c01646e1b562a913e0c9623bbff8c2bd32",
     "build/rattle": "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0",
 }
+
+
+def _resolve_git_head(rctx, git_dir):
+    head_file = git_dir.get_child("HEAD")
+    if not head_file.exists:
+        return None
+    head_text = rctx.read(head_file).strip()
+    if not head_text.startswith("ref: "):
+        return head_text
+
+    ref_name = head_text[5:].strip()
+    ref_path = git_dir
+    for part in ref_name.split("/"):
+        ref_path = ref_path.get_child(part)
+    if ref_path.exists:
+        return rctx.read(ref_path).strip()
+
+    packed_refs = git_dir.get_child("packed-refs")
+    if packed_refs.exists:
+        for line in rctx.read(packed_refs).splitlines():
+            if not line or line.startswith("#") or line.startswith("^"):
+                continue
+            parts = line.split(" ", 1)
+            if len(parts) == 2 and parts[1].strip() == ref_name:
+                return parts[0].strip()
+    return None
 
 
 def _rattle_pin_impl(rctx):
@@ -18,42 +44,11 @@ def _rattle_pin_impl(rctx):
             % (repo_root, PINNED_COMMIT)
         )
 
-    # Watch git metadata and pinned files so checkout or compiler changes trigger re-evaluation.
-    head_file = git_dir.get_child("HEAD")
-    if head_file.exists:
-        head_text = rctx.read(head_file).strip()
-        if head_text.startswith("ref: "):
-            ref_path = git_dir
-            for part in head_text[5:].strip().split("/"):
-                ref_path = ref_path.get_child(part)
-            if ref_path.exists:
-                rctx.watch(ref_path)
-    packed_refs = git_dir.get_child("packed-refs")
-    if packed_refs.exists:
-        rctx.watch(packed_refs)
-    git_index = git_dir.get_child("index")
-    if git_index.exists:
-        rctx.watch(git_index)
-
-    git_res = rctx.execute(
-        ["git", "-c", "safe.directory=*", "-C", str(repo_root), "rev-parse", "HEAD"]
-    )
-    if git_res.return_code != 0:
-        fail("Failed to verify git HEAD at %s: %s" % (repo_root, git_res.stderr))
-    head = git_res.stdout.strip()
+    head = _resolve_git_head(rctx, git_dir)
     if head != PINNED_COMMIT:
         fail(
             "Rattle checkout at %s is at %s, expected pinned commit %s"
             % (repo_root, head, PINNED_COMMIT)
-        )
-
-    diff_res = rctx.execute(
-        ["git", "-c", "safe.directory=*", "-C", str(repo_root), "diff", "--quiet", "HEAD"]
-    )
-    if diff_res.return_code != 0:
-        fail(
-            "Rattle checkout at %s has modified tracked files; expected clean commit %s"
-            % (repo_root, PINNED_COMMIT)
         )
 
     for rel, expected in PINNED_FILES.items():

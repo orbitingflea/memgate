@@ -22,14 +22,14 @@
 
 - Monotonic clocks for admission wait/grace deadlines and watchdog polling.
 - Within a single `compute_budget` call, each active or dying scope's non-reclaimable memory is bracketed between its pre- and post-`MemAvailable` samples (no unobserved free-then-reallocate trough).
-- Memory accounting inequalities at the `MemAvailable` sample point:
-  - `bracketing_reserve_safety` assumes `mem_available + ext + sum(active_mid) + dying_mid <= mem_total` and `sum_unused_exact(active) <= u64::MAX`.
-  - `bracketing_no_false_refusal` assumes `mem_total <= mem_available + ext + sum(active_mid) + sum(dying_mid)`.
+- Memory accounting and bracketing inequalities at the `MemAvailable` sample point:
+  - `bracketing_reserve_safety` assumes each active scope's job memory is lower-bounded by `min(job_before, job_after)` (`JobsBracketed`), `mem_available + ext + sum(active_mid) + dying_mid <= mem_total`, and `sum_unused_exact(active) <= u64::MAX`.
+  - `bracketing_no_false_refusal` assumes each active and dying scope's memory is upper-bounded by `max(scope_before, scope_after)` (`ScopesBracketed`, `DyingBracketed`) and `mem_total <= mem_available + ext + sum(active_mid) + sum(dying_mid)`.
 - Linux kernel `/proc` and cgroup v2 counters report process memory and liveness faithfully within standard kernel rstat/watermark lag.
 
 ## Verification
 
-`rattle/setup.sh` clones and bootstraps `https://github.com/anthropics/rattle` at pinned commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` into `third_party/rattle`, and `rattle/pin.bzl` verifies that exact clean git revision and the SHA-256 checksums of `MODULE.bazel`, `bazel/rules.bzl`, and `build/rattle` (watching `.git/HEAD`, refs, `.git/index`, and those pinned files for changes).
+`rattle/setup.sh` clones and bootstraps `https://github.com/anthropics/rattle` at pinned commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` into `third_party/rattle`, and `rattle/pin.bzl` verifies `.git/HEAD` (or its ref) equals that commit plus the SHA-256 checksums of `MODULE.bazel`, `bazel/rules.bzl`, and `build/rattle` (watching those files for changes).
 
 Prerequisites on x86-64 Linux (AVX2):
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import signal
 from collections.abc import Collection, Iterable, Iterator, Mapping
@@ -50,12 +51,16 @@ def _pidfd_supported() -> bool:
         return False
     try:
         fd = os.pidfd_open(os.getpid())
-    except OSError:
-        return False
+    except OSError as e:
+        return not (
+            isinstance(e, PermissionError) or e.errno in (errno.ENOSYS, errno.EPERM)
+        )
     try:
         signal.pidfd_send_signal(fd, 0)
-    except OSError:
-        return False
+    except OSError as e:
+        return not (
+            isinstance(e, PermissionError) or e.errno in (errno.ENOSYS, errno.EPERM)
+        )
     finally:
         os.close(fd)
     return True

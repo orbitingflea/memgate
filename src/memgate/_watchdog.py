@@ -11,7 +11,6 @@ import ctypes
 import os
 import resource
 import signal
-import sys
 import threading
 import time
 from collections.abc import Sequence
@@ -35,46 +34,37 @@ class Tree:
         self.peak = 0
         self.oom_killed = False
         self.failed = False
-        self._leader_fd: int | None = None
-        with contextlib.suppress(OSError):
-            self._leader_fd = os.pidfd_open(leader)
+        self._leader_fd = os.pidfd_open(leader)
         self._stopped = threading.Event()
         self._thread = threading.Thread(target=self._watch, daemon=True)
         try:
             self._thread.start()
         except BaseException:
-            self._close_leader_fd()
+            os.close(self._leader_fd)
             raise
 
-    def _close_leader_fd(self) -> None:
-        if self._leader_fd is not None:
-            os.close(self._leader_fd)
-            self._leader_fd = None
-
-    def _fail(self, err: object) -> None:
+    def _fail(self, err: BaseException) -> None:
+        first = not self.failed
         self.failed = True
-        warn(f"watchdog failed: {err}")
+        if first:
+            warn(f"watchdog failed: {err}")
         try:
             with contextlib.suppress(OSError, ValueError):
                 self.kill_job()
         finally:
-            if self._leader_fd is not None:
-                with contextlib.suppress(OSError):
-                    signal.pidfd_send_signal(self._leader_fd, signal.SIGKILL)
+            with contextlib.suppress(OSError):
+                signal.pidfd_send_signal(self._leader_fd, signal.SIGKILL)
 
     def _watch(self) -> None:
-        done = False
         try:
             self.enforce()
             while not self._stopped.wait(POLL):
                 self.enforce()
-            done = True
         except (OSError, ValueError) as e:
-            done = True
             self._fail(e)
-        finally:
-            if not done:
-                self._fail(sys.exc_info()[1])
+        except BaseException as e:
+            self._fail(e)
+            raise
 
     def _live(self) -> dict[int, _proctree.Process]:
         """Reap adopted orphans that exited and return the job's other processes."""
@@ -112,7 +102,7 @@ class Tree:
     def stop(self) -> None:
         self._stopped.set()
         self._thread.join()
-        self._close_leader_fd()
+        os.close(self._leader_fd)
         if not self.failed:
             with contextlib.suppress(OSError, ValueError):
                 self._live()
@@ -137,22 +127,32 @@ def launch(
     cmd = ["/bin/sh", "-c", 'exec "$@"', "memrun", *argv]
     env = {"MEMRUN_JOB": unit, "MEMRUN_WATCHDOG_PID": str(os.getpid())}
     proc = start(cmd, env, pass_fds)
-    tree = Tree(proc.pid, claim)
+    tree: Tree | None = None
     rc = 125
     try:
+        tree = Tree(proc.pid, claim)
         rc = wait(proc, tree)
         if not tree.failed:
             drain(proc, tree)
     except (OSError, ValueError) as e:
-        tree.failed = True
-        warn(f"watchdog failed: {e}")
+        if tree is None or not tree.failed:
+            warn(f"watchdog failed: {e}")
+        if tree is not None:
+            tree.failed = True
         if proc.poll() is None:
             with contextlib.suppress(OSError):
                 proc.kill()
             proc.wait()
+    except BaseException:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            proc.wait()
+        raise
     finally:
-        tree.stop()
-    if tree.failed and not tree.oom_killed:
+        if tree is not None:
+            tree.stop()
+    if tree is None or (tree.failed and not tree.oom_killed):
         fail_rc = rc if rc == -signal.SIGTERM else 125
-        return finish(claim, unit, fail_rc, False, tree.peak, None)
+        return finish(claim, unit, fail_rc, False, tree.peak if tree else 0, None)
     return finish(claim, unit, rc, tree.oom_killed, tree.peak, stats_file)

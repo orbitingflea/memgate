@@ -186,11 +186,20 @@ def test_format_prometheus_escapes_mode_label() -> None:
         {},
         {"mem_total": True},
         {**_full_payload(), "mem_total": "100"},
+        {**_full_payload(), "mem_total": -1},
+        {**_full_payload(), "dying": -1},
         {**_full_payload(), "now": float("nan")},
         {**_full_payload(), "now": True},
         {**_full_payload(), "mode": ""},
+        {**_full_payload(), "mode": "   "},
+        {**_full_payload(), "mode": "\x1b"},
         {**_full_payload(), "mode": 1},
         {**_full_payload(), "metrics": []},
+        {**_full_payload(), "metrics": {**_full_payload()["metrics"], "admitted": -1}},
+        {
+            **_full_payload(),
+            "metrics": {**_full_payload()["metrics"], "uptime_seconds": -1.0},
+        },
         {**_full_payload(), "running": ["bad"]},
         {**_full_payload(), "running": [{**_full_payload()["running"][0], "mem": -1}]},
         {**_full_payload(), "running": [{**_full_payload()["running"][0], "used": -1}]},
@@ -202,6 +211,9 @@ def test_format_prometheus_escapes_mode_label() -> None:
             **_full_payload(),
             "running": [{**_full_payload()["running"][0], "used": "10"}],
         },
+        {**_full_payload(), "queued": [{}]},
+        {**_full_payload(), "queued": [{**_full_payload()["queued"][0], "mem": -1}]},
+        {**_full_payload(), "surviving": ["bad"]},
         {
             **_full_payload(),
             "surviving": [{"unit": unit(9), "mem": 64 * M, "used": -5}],
@@ -248,10 +260,6 @@ def test_format_surviving_scopes_in_text_and_prometheus() -> None:
     prom = _format.format_prometheus(payload)
     assert "memgate_jobs_surviving 1" in prom.splitlines()
     assert unit(9) not in prom
-
-    bad = {**_full_payload(), "surviving": ["bad"]}
-    with pytest.raises(TypeError):
-        _format.format_text(bad)
 
 
 def test_format_text_and_prometheus_with_used_memory() -> None:

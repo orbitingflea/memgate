@@ -1,7 +1,7 @@
 """Exhaustive explicit-state BFS for memgate scope launch and teardown (_launch.py).
 
 Models GUARD, wait, _terminate, drain/kill waits, _retire, and stats write across
-plain and --stats-file modes, checking invariants L1-L5.
+plain and --stats-file modes, checking invariants L1-L6.
 """
 
 from __future__ import annotations
@@ -146,6 +146,19 @@ def _check_mode(mode: str) -> list[str]:
                     return [f"[{mode}] L4 STALE_PEAK:\n{_trace(parent, st)}"]
             if mode == "stats" and st.started and not st.stats_written:
                 return [f"[{mode}] L4 MISSING_STATS:\n{_trace(parent, st)}"]
+            if mode == "stats" and not st.started and st.stats_written:
+                return [f"[{mode}] L4 UNSTARTED_WROTE_STATS:\n{_trace(parent, st)}"]
+            if (
+                not st.started
+                and st.proc == "killed_sigkill"
+                and not st.oom_ever
+                and not st.sigterm_before_check
+                and not st.timed_out
+                and st.final_rc != 137
+            ):
+                return [
+                    f"[{mode}] L4 UNSTARTED_SIGKILL_RC={st.final_rc}:\n{_trace(parent, st)}"
+                ]
             if st.sigterm_before_check and not st.oom_ever and st.final_rc != 143:
                 return [f"[{mode}] L5 SIGTERM_RC={st.final_rc}:\n{_trace(parent, st)}"]
             expect_to = st.timed_out and not st.oom_ever and not st.sigterm_before_check
@@ -476,7 +489,7 @@ def _check_mode(mode: str) -> list[str]:
 
 
 def check_launch_model() -> list[str]:
-    """Exhaustive explicit-state BFS of _launch.py in plain and stats modes (L1-L5)."""
+    """Exhaustive explicit-state BFS of _launch.py in plain and stats modes (L1-L6)."""
     for mode in ("plain", "stats"):
         if errs := _check_mode(mode):
             return errs

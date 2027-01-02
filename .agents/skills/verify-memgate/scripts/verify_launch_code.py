@@ -1,8 +1,8 @@
 """Code-coupled assertions directly exercising memgate._launch and memgate._cgroup.
 
 Catches regressions in GUARD, systemd-run properties, leftover drain/kill-wait,
-reaped PID handling, _retire OOM/cleanup, SIGTERM status (L5), unstarted signal
-preservation, and systemctl timeout handling.
+reaped PID handling, _retire OOM/cleanup, SIGTERM status (L5), run timeout (L6),
+memory events/pressure, unstarted signal preservation, and systemctl timeouts.
 """
 
 from __future__ import annotations
@@ -294,8 +294,6 @@ def _check_retire_and_signals() -> list[str]:
     if verbs != ["show", "stop", "show", "reset-failed"] or not was_oom:
         return [f"L2/L3 REAL_CODE: _retire verbs={verbs} was_oom={was_oom}"]
 
-    # _retire OOM propagates to rc=99 even when scope.oom_killed() is False (L2)
-    # and pending SIGTERM returns 143 unless OOM (L5).
     for retire_oom, pending, expect in (
         (True, set(), 99),
         (True, {signal.SIGTERM}, 99),
@@ -356,7 +354,7 @@ def _check_retire_and_signals() -> list[str]:
 
 
 def check_real_launch_code() -> list[str]:
-    """Verify real _launch.py, GUARD, and _cgroup.py against L1-L5 contracts."""
+    """Verify real _launch.py, GUARD, and _cgroup.py against L1-L6 contracts."""
     if errs := _check_guard_and_cmd():
         return errs
 
@@ -431,6 +429,8 @@ def check_real_launch_code() -> list[str]:
                 return [
                     f"L4 REAL_CODE: unstarted rc={sig} gave {rc}, expected {expect}"
                 ]
+            if Path(sp).exists():
+                return [f"L4 REAL_CODE: unstarted rc={sig} wrote stats file"]
 
     if errs := _check_retire_and_signals():
         return errs
@@ -452,6 +452,13 @@ def check_real_launch_code() -> list[str]:
             return ["L4 REAL_CODE: Scope.memory_events() mismatch"]
         if scope.memory_pressure() != _cgroup.MemoryPressure(120, 45):
             return ["L4 REAL_CODE: Scope.memory_pressure() mismatch"]
+        (job_dir / "memory.pressure").write_text(
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=-5\n"
+            "full avg10=0.00 avg60=0.00 avg300=0.00 total=45\n",
+            encoding="utf-8",
+        )
+        if scope.memory_pressure() is not None:
+            return ["L4 REAL_CODE: negative memory.pressure did not return None"]
         (job_dir / "memory.pressure").unlink()
         if scope.memory_pressure() is not None:
             return ["L4 REAL_CODE: missing memory.pressure did not return None"]

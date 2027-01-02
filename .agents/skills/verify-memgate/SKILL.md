@@ -31,7 +31,7 @@ Tool choice: pure Python 3.11+ standard library (the same runtime `memgate` requ
 
 | Check | Covered files and symbols |
 |---|---|
-| `verify_accounting.py` | `src/memgate/common.py`: `read_non_reclaimable`, `NONRECLAIM`; `src/memgate/_cgroup.py`: `Scope.non_reclaimable`, `Scope.sample_non_reclaimable`; `src/memgate/_admission.py`: `Admission.budget`, `Admission.step` |
+| `verify_accounting.py` | `src/memgate/common.py`: `read_non_reclaimable`, `NONRECLAIM`, `mem_limits`; `src/memgate/_cgroup.py`: `Scope.non_reclaimable`, `Scope.sample_non_reclaimable`; `src/memgate/_admission.py`: `Admission.budget`, `Admission.step` |
 | `verify_admission.py` | `src/memgate/_admission.py`: `Admission.submit`, `Admission.release`, `Admission.step`, `KILL_WINDOW`, `REFUSE_GRACE` |
 | `verify_server.py` | `src/memgate/memgated.py`: `Server.serve_once`, `Server._read`, `Server._send`, `Server._drop` |
 | `verify_launch_model.py` | `src/memgate/_launch.py`: `GUARD`, `start`, `_terminate`, `wait`, `drain`, `finish`, `_retire`, `launch`, `DRAIN_GRACE`, `TERM_GRACE`, `KILL_WAIT`; `src/memgate/_cgroup.py`: `Scope`, `systemctl` |

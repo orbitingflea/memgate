@@ -24,7 +24,15 @@ from typing import Any
 
 from memgate._admission import Admission, Job
 from memgate._proctree import smaps_rollup_supported
-from memgate.common import UID, fail, mem_limits, parse_reserve, peer_cred, socket_path
+from memgate.common import (
+    SLICE,
+    UID,
+    fail,
+    mem_limits,
+    parse_reserve,
+    peer_cred,
+    socket_path,
+)
 
 MAX_REQUEST = 4096
 BACKLOG = 64
@@ -175,7 +183,7 @@ def main(argv: Sequence[str]) -> int:
     a = parser.parse_args(argv)
     path = socket_path(a.socket)
     try:
-        parse_reserve(a.reserve, mem_limits()[0])
+        parse_reserve(a.reserve, mem_limits(None if a.watchdog else SLICE)[0])
     except ValueError as e:
         fail(2, e)
     if a.watchdog and not smaps_rollup_supported():

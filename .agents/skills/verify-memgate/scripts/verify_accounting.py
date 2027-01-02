@@ -15,10 +15,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "src"))
 
-from memgate import _cgroup
+from memgate import _cgroup, common
 from memgate._admission import Admission, Job
 from memgate._cgroup import Scope
-from memgate.common import read_non_reclaimable
+from memgate.common import mem_limits, read_non_reclaimable
 
 M = 1 << 20
 
@@ -204,10 +204,170 @@ def check_bracketing_exhaustive() -> list[str]:
     return errors
 
 
+def check_hierarchical_limits() -> list[str]:
+    """Verify mem_limits() and Admission.step() across nested cgroup v2 caps (A2, A4)."""
+    errors: list[str] = []
+    checked = 0
+    admits = 0
+    refuses = 0
+    host_total = 200 * M
+    reserve = 10 * M
+    real_meminfo = common.MEMINFO
+    real_root = common.CGROUP_ROOT
+    real_self = common.SELF_CGROUP
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            meminfo = base / "meminfo"
+            root = base / "cgroup"
+            outer = root / "user.slice" / "user-1000.slice"
+            inner = outer / "user@1000.service" / "memgate.slice"
+            u1 = "memrun-1-00000001.scope"
+            u2 = "memrun-2-00000002.scope"
+            job_dir = inner / u1
+            job_dir.mkdir(parents=True)
+            self_cg = base / "self_cgroup"
+            self_cg.write_text(
+                "0::/user.slice/user-1000.slice/user@1000.service/memgate.slice\n"
+            )
+            common.MEMINFO = str(meminfo)
+            common.CGROUP_ROOT = str(root)
+            common.SELF_CGROUP = str(self_cg)
+
+            for outer_cap, inner_cap in itertools.product(
+                (None, 160 * M, 100 * M), (None, 120 * M, 80 * M)
+            ):
+                for host_ext, outer_ext in itertools.product((0, 40 * M), (0, 30 * M)):
+                    for run_used in (0, 20 * M):
+                        total_used = host_ext + outer_ext + run_used
+                        if total_used > host_total:
+                            continue
+                        host_avail = host_total - total_used
+                        meminfo.write_text(
+                            f"MemTotal: {host_total // 1024} kB\n"
+                            f"MemAvailable: {host_avail // 1024} kB\n",
+                            encoding="utf-8",
+                        )
+                        if outer_cap is None:
+                            (outer / "memory.max").write_text("max\n", encoding="utf-8")
+                        else:
+                            (outer / "memory.max").write_text(
+                                f"{outer_cap}\n", encoding="utf-8"
+                            )
+                        (outer / "memory.stat").write_text(
+                            f"active_anon {outer_ext + run_used}\n", encoding="utf-8"
+                        )
+                        if inner_cap is None:
+                            (inner / "memory.max").write_text("max\n", encoding="utf-8")
+                        else:
+                            (inner / "memory.max").write_text(
+                                f"{inner_cap}\n", encoding="utf-8"
+                            )
+                        (inner / "memory.stat").write_text(
+                            f"active_anon {run_used}\n", encoding="utf-8"
+                        )
+                        (job_dir / "memory.stat").write_text(
+                            f"active_anon {run_used}\n", encoding="utf-8"
+                        )
+
+                        eff_total = min(
+                            v
+                            for v in (host_total, outer_cap, inner_cap)
+                            if v is not None
+                        )
+                        eff_avail_bounds = [host_avail]
+                        if outer_cap is not None:
+                            eff_avail_bounds.append(
+                                max(0, outer_cap - outer_ext - run_used)
+                            )
+                        if inner_cap is not None:
+                            eff_avail_bounds.append(max(0, inner_cap - run_used))
+                        eff_avail = min(eff_avail_bounds)
+                        got = mem_limits(str(inner))
+                        got_self = mem_limits()
+                        if got != (eff_total, eff_avail) or got_self != got:
+                            msg = (
+                                "A2/A4 HIERARCHICAL_LIMITS_MISMATCH: "
+                                f"got={got} self={got_self} "
+                                f"expected={(eff_total, eff_avail)}"
+                            )
+                            return [msg]
+
+                        for cand_claim in (16 * M, 40 * M, 80 * M, 120 * M):
+                            adm = Admission(
+                                "10M",
+                                str(inner),
+                                clock=lambda: 100.0,
+                                mono_clock=lambda: 100.0,
+                            )
+                            s1 = Scope.parse(u1, str(inner))
+                            s2 = Scope.parse(u2, str(inner))
+                            assert s1 and s2
+                            adm.running.append(Job("r1", 40 * M, s1, 0.0, started=0.0))
+                            adm.queue.append(
+                                Job("c", cand_claim, s2, 90.0, unfit_since=90.0)
+                            )
+                            decided = adm.step()
+                            checked += 1
+                            if decided:
+                                ev = decided[0][1]["event"]
+                                if ev == "admitted":
+                                    admits += 1
+                                    if (
+                                        40 * M
+                                        + cand_claim
+                                        + host_ext
+                                        + outer_ext
+                                        + reserve
+                                        > host_total
+                                    ):
+                                        return ["A2 HIERARCHICAL_HOST_OVER_ADMIT"]
+                                    if (
+                                        outer_cap is not None
+                                        and 40 * M + cand_claim + outer_ext + reserve
+                                        > outer_cap
+                                    ):
+                                        return ["A2 HIERARCHICAL_OUTER_OVER_ADMIT"]
+                                    if (
+                                        inner_cap is not None
+                                        and 40 * M + cand_claim + reserve > inner_cap
+                                    ):
+                                        return ["A2 HIERARCHICAL_INNER_OVER_ADMIT"]
+                                elif ev == "refused":
+                                    refuses += 1
+                                    fits_host = (
+                                        cand_claim + host_ext + outer_ext + reserve
+                                        <= host_total
+                                    )
+                                    fits_outer = (
+                                        outer_cap is None
+                                        or cand_claim + outer_ext + reserve <= outer_cap
+                                    )
+                                    fits_inner = (
+                                        inner_cap is None
+                                        or cand_claim + reserve <= inner_cap
+                                    )
+                                    if fits_host and fits_outer and fits_inner:
+                                        return ["A4 HIERARCHICAL_FALSE_REFUSAL"]
+    finally:
+        common.MEMINFO = real_meminfo
+        common.CGROUP_ROOT = real_root
+        common.SELF_CGROUP = real_self
+
+    if admits == 0 or refuses == 0:
+        return [f"A2/A4 HIERARCHICAL_VACUOUS: admits={admits} refuses={refuses}"]
+    print(
+        f"[hierarchical] checked {checked} nested cgroup cases "
+        f"(admits={admits}, refuses={refuses}), errors=0"
+    )
+    return errors
+
+
 def run_all() -> list[str]:
     errors: list[str] = []
     errors.extend(check_non_reclaimable_accounting())
     errors.extend(check_bracketing_exhaustive())
+    errors.extend(check_hierarchical_limits())
     return errors
 
 

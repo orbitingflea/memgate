@@ -52,6 +52,50 @@ def test_mem_limits_preserves_cap_when_memory_stat_unreadable(
     assert common.mem_limits(str(tmp_path)) == (1024, 0)
 
 
+def test_mem_limits_walks_cgroup_ancestors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(f"MemTotal: {1000 * 1024} kB\nMemAvailable: {900 * 1024} kB\n")
+    root = tmp_path / "cgroup"
+    self_cg = tmp_path / "self_cgroup"
+    monkeypatch.setattr(common, "MEMINFO", str(meminfo))
+    monkeypatch.setattr(common, "CGROUP_ROOT", str(root))
+    monkeypatch.setattr(common, "SELF_CGROUP", str(self_cg))
+
+    outer = root / "kubepods" / "pod1"
+    inner = outer / "ctr1"
+    inner.mkdir(parents=True)
+    (outer / "memory.max").write_text(f"{200 * M}\n")
+    write_stat(outer, 160 * M)
+    (inner / "memory.max").write_text(f"{100 * M}\n")
+    write_stat(inner, 10 * M)
+    self_cg.write_text("12:memory:/ignored\n0::/kubepods/pod1/ctr1\n")
+    assert common.mem_limits() == (100 * M, 40 * M)
+
+    user_slice = root / "user.slice" / "user-1000.slice"
+    user_slice.mkdir(parents=True)
+    (root / "user.slice" / "memory.max").write_text("max\n")
+    (user_slice / "memory.max").write_text(f"{256 * M}\n")
+    write_stat(user_slice, 100 * M)
+    missing_slice = user_slice / "user@1000.service" / "memgate.slice"
+    assert common.mem_limits(str(missing_slice)) == (256 * M, 156 * M)
+
+    (outer / "memory.stat").unlink()
+    assert common.mem_limits(str(inner)) == (100 * M, 0)
+
+    (root / "memory.max").write_text(f"{150 * M}\n")
+    write_stat(root, 20 * M)
+    for content in ("0::/\n", "0::/../../escape\n", "12:memory:/v1only\n"):
+        self_cg.write_text(content)
+        assert common.mem_limits() == (150 * M, 130 * M)
+    self_cg.unlink()
+    assert common.mem_limits() == (150 * M, 130 * M)
+
+    (root / "memory.max").write_text("-1\n")
+    assert common.mem_limits() == (1000 * M, 900 * M)
+
+
 def test_read_non_reclaimable_parsing_edge_cases(tmp_path: Path) -> None:
     stat = tmp_path / "memory.stat"
     stat.write_text(

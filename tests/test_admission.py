@@ -281,3 +281,36 @@ def test_madv_free_is_not_double_credited_and_sock_prevents_false_refusal(
     host.mono += REFUSE_GRACE
     host.admission.queue[0].mem = 800 * M
     assert host.step() == [] and host.admission.queue[0].unfit_since is None
+
+
+def test_admission_default_limits_follow_slice_or_self_cgroup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from memgate import common
+
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(f"MemTotal: {1000 * 1024} kB\nMemAvailable: {900 * 1024} kB\n")
+    root = tmp_path / "cgroup"
+    user_slice = root / "user.slice" / "user-1000.slice"
+    slice_dir = user_slice / "user@1000.service" / "memgate.slice"
+    daemon_cg = root / "system.slice" / "memgated.service"
+    user_slice.mkdir(parents=True)
+    daemon_cg.mkdir(parents=True)
+    (user_slice / "memory.max").write_text(f"{300 * M}\n")
+    write_stat(user_slice, 50 * M)
+    (daemon_cg / "memory.max").write_text(f"{80 * M}\n")
+    write_stat(daemon_cg, 10 * M)
+    self_cg = tmp_path / "self_cgroup"
+    self_cg.write_text("0::/system.slice/memgated.service\n")
+
+    monkeypatch.setattr(common, "MEMINFO", str(meminfo))
+    monkeypatch.setattr(common, "CGROUP_ROOT", str(root))
+    monkeypatch.setattr(common, "SELF_CGROUP", str(self_cg))
+
+    systemd_adm = Admission("0%", str(slice_dir))
+    sb = systemd_adm.budget()
+    assert (sb.mem_total, sb.mem_available) == (300 * M, 250 * M)
+
+    watchdog_adm = Admission("0%", str(slice_dir), watchdog=True)
+    wb = watchdog_adm.budget()
+    assert (wb.mem_total, wb.mem_available) == (80 * M, 70 * M)

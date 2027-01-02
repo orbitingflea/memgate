@@ -38,13 +38,18 @@ class Admission:
         self,
         reserve: str,
         slice_dir: str = SLICE,
-        limits: Callable[[], tuple[int, int]] = mem_limits,
+        limits: Callable[[], tuple[int, int]] | None = None,
         clock: Callable[[], float] = time.time,
         mono_clock: Callable[[], float] = time.monotonic,
         *,
         watchdog: bool = False,
     ) -> None:
-        self.reserve, self.slice_dir, self.limits = reserve, slice_dir, limits
+        self.reserve, self.slice_dir = reserve, slice_dir
+        self.limits: Callable[[], tuple[int, int]] = (
+            limits
+            if limits is not None
+            else (mem_limits if watchdog else lambda: mem_limits(self.slice_dir))
+        )
         self.clock, self.mono_clock = clock, mono_clock
         self.watchdog = watchdog
         self.queue: list[Job] = []

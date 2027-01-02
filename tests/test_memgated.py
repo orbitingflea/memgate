@@ -258,6 +258,50 @@ def test_watchdog_rejects_smaps_without_pss_fields(
     assert exc.value.code == 1 and "Pss_Anon" in capfd.readouterr().err
 
 
+def test_reserve_checked_against_hierarchical_cgroup_cap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from memgate import common
+
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(f"MemTotal: {1000 * 1024} kB\nMemAvailable: {900 * 1024} kB\n")
+    root = tmp_path / "cgroup"
+    user_slice = root / "user.slice" / "user-1000.slice"
+    slice_dir = user_slice / "user@1000.service" / "memgate.slice"
+    pod_cg = root / "kubepods" / "pod1"
+    user_slice.mkdir(parents=True)
+    pod_cg.mkdir(parents=True)
+    (user_slice / "memory.max").write_text(f"{128 * M}\n")
+    (pod_cg / "memory.max").write_text(f"{256 * M}\n")
+    self_cg = tmp_path / "self_cgroup"
+    self_cg.write_text("0::/kubepods/pod1\n")
+
+    monkeypatch.setattr(common, "MEMINFO", str(meminfo))
+    monkeypatch.setattr(common, "CGROUP_ROOT", str(root))
+    monkeypatch.setattr(common, "SELF_CGROUP", str(self_cg))
+    monkeypatch.setattr(memgated, "SLICE", str(slice_dir))
+    monkeypatch.setattr(memgated.Server, "serve_forever", lambda _self: None)
+    monkeypatch.setattr(os, "umask", lambda _mask: 0)
+    monkeypatch.setattr(signal, "signal", lambda _sig, _handler: None)
+
+    with pytest.raises(SystemExit) as exc:
+        memgated.main(["--socket", str(tmp_path / "s"), "--reserve", "200M"])
+    assert exc.value.code == 2
+
+    assert (
+        memgated.main(
+            ["--socket", str(tmp_path / "s"), "--reserve", "200M", "--watchdog"]
+        )
+        == 0
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        memgated.main(
+            ["--socket", str(tmp_path / "s"), "--reserve", "300M", "--watchdog"]
+        )
+    assert exc.value.code == 2
+
+
 def test_accept_drains_backlog_in_one_turn(tmp_path: Path) -> None:
     with open_server(tmp_path) as (server, path, conns):
         for _ in range(16):

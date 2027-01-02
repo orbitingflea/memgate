@@ -15,7 +15,9 @@ MIN_CLAIM = 16 << 20
 PAGE = os.sysconf("SC_PAGE_SIZE")
 UID = os.getuid()
 UNIT_RE = re.compile(r"[a-z][a-z0-9-]{0,31}-[0-9]+-[0-9a-f]{8}\.scope")
-SLICE = f"/sys/fs/cgroup/user.slice/user-{UID}.slice/user@{UID}.service"
+CGROUP_ROOT = "/sys/fs/cgroup"
+SELF_CGROUP = "/proc/self/cgroup"
+SLICE = f"{CGROUP_ROOT}/user.slice/user-{UID}.slice/user@{UID}.service"
 SLICE += "/memgate.slice"
 UNITS = {"k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40}
 MEMINFO = "/proc/meminfo"
@@ -101,7 +103,44 @@ def read_non_reclaimable(cg_dir: str) -> int:
     return max(0, total)
 
 
-def mem_limits(cg: str = "/sys/fs/cgroup") -> tuple[int, int]:
+def _within_root(path: str, root: str) -> bool:
+    prefix = "/" if root == "/" else f"{root}/"
+    return path == root or path.startswith(prefix)
+
+
+def _self_cgroup(root: str) -> str:
+    try:
+        buf = b"\n" + read_bytes(SELF_CGROUP) + b"\n"
+    except OSError:
+        return root
+    pos = buf.find(b"\n0::")
+    if pos == -1:
+        return root
+    end = buf.find(b"\n", pos + 4)
+    rel = buf[pos + 4 : end].decode("utf-8", errors="surrogateescape").strip("\r\n/")
+    if not rel:
+        return root
+    cg = os.path.normpath(f"{root}/{rel}")
+    return cg if _within_root(cg, root) else root
+
+
+def _cgroup_ancestors(cg: str, root: str) -> list[str]:
+    cg = os.path.normpath(cg)
+    if not _within_root(cg, root):
+        return [cg]
+    rel = cg[len(root) :].strip("/")
+    if not rel:
+        return [root]
+    dirs = [root]
+    cur = "" if root == "/" else root
+    for part in rel.split("/"):
+        cur = f"{cur}/{part}"
+        dirs.append(cur)
+    return dirs
+
+
+def mem_limits(cg: str | None = None) -> tuple[int, int]:
+    """Return effective total and available memory across meminfo and cgroup ancestors."""
     buf = b"\n" + read_bytes(MEMINFO) + b"\n"
     total = find_int(buf, b"\nMemTotal:")
     avail = find_int(buf, b"\nMemAvailable:")
@@ -109,16 +148,23 @@ def mem_limits(cg: str = "/sys/fs/cgroup") -> tuple[int, int]:
         raise ValueError(f"missing MemTotal or MemAvailable in {MEMINFO}")
     total *= 1024
     avail *= 1024
-    try:
-        cap = int(read_bytes(f"{cg}/memory.max"))
-    except (OSError, ValueError):
-        return total, avail
-    cap_total = min(total, cap)
-    try:
-        used = read_non_reclaimable(cg)
-    except (OSError, ValueError):
-        return cap_total, 0
-    return cap_total, min(avail, max(0, cap - used))
+    root = os.path.normpath(CGROUP_ROOT)
+    target = _self_cgroup(root) if cg is None else cg
+    for d in _cgroup_ancestors(target, root):
+        try:
+            cap = int(read_bytes(f"{d}/memory.max"))
+        except (OSError, ValueError):
+            continue
+        if cap < 0:
+            continue
+        total = min(total, cap)
+        try:
+            used = read_non_reclaimable(d)
+        except (OSError, ValueError):
+            avail = 0
+        else:
+            avail = min(avail, max(0, cap - used))
+    return total, avail
 
 
 def peer_cred(sock: socket.socket) -> tuple[int, int]:

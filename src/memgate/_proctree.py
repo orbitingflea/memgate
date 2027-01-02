@@ -530,6 +530,8 @@ def sample_jobs(
         return [], []
     units = {job.unit for job in running} | {job.unit for job in dying}
     tagged_by_unit = _tagged_by_unit(units)
+    if not running and not any(tagged_by_unit.values()):
+        return [], [0] * len(dying)
     procs = processes()
     children = _children(procs)
     pid_cache: dict[int, int] = {}

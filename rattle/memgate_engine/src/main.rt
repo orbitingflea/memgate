@@ -130,9 +130,9 @@ fn handle_pss(words: &[&str]) -> String {
     let shmem = parse_opt_u64(words[3]);
     let anon_rss = parse_opt_u64(words[4]);
     let shared_clean = parse_opt_u64(words[5]);
-    let vma_lo = parse_opt_u64(words[6]);
+    let smaps_hi = parse_opt_u64(words[6]);
     let lazy = parse_u64(words[7]);
-    let pss = parse_smaps_pss_bytes(anon, shmem, anon_rss, shared_clean, vma_lo, lazy);
+    let pss = parse_smaps_pss_bytes(anon, shmem, anon_rss, shared_clean, smaps_hi, lazy);
     let eff = effective_non_reclaimable(rss, pss);
     format!("{eff}")
 }
@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(dispatch_line("PSS 4096 - 20 20 0 - 0"), "4096");
         assert_eq!(dispatch_line("PSS 4096 10 20 10 0 - 5"), "25600");
         assert_eq!(dispatch_line("PSS 4096 30 5 65 40 - 40"), "30720");
-        assert_eq!(dispatch_line("PSS 4096 60 20 100 20 20 20"), "61440");
+        assert_eq!(dispatch_line("PSS 4096 60 20 100 20 41 20"), "62464");
         assert_eq!(dispatch_line("LIVE 1 3 1"), "1");
         assert_eq!(dispatch_line("LIVE 1 1 1"), "0");
         assert_eq!(

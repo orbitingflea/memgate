@@ -10,8 +10,9 @@ from Rattle.memgate_core.crate.needs use
     proctree-descendants-returns-clause-closed-goal,
     proctree-descendants-scan-preserved-goal
 from Rattle.memgate_core.specs.Proctree use
-    IsClosed, IsClosedPrefix, Reachable, mem_u64, no_dups, reach_root, reach_step, smaps_adj_anon,
-    smaps_bound_rss, smaps_bound_sc, smaps_bound_vma, unfound_count, vma_lazy_pss_lo_spec
+    IsClosed, IsClosedPrefix, Reachable, U64_MAX, mem_u64, no_dups, reach_root, reach_step,
+    smaps_adj_anon, smaps_bound_rss, smaps_bound_sc, smaps_bound_smaps, unfound_count,
+    vma_live_anon_hi_spec
 from Rattle.memgate_core.types use proctree-ProcEntry as ProcEntry
 from native.List use get_elem?
 from std.Bool use false≢true
@@ -62,77 +63,202 @@ pub smaps_bound_sc-le : (acc anon lazy : ℕ) (shared_clean : Option ℕ) →
 smaps_bound_sc-le _ _ _ None = omega
 smaps_bound_sc-le acc anon lazy (Some sc) = grind_qf
 
-pub smaps_bound_vma-le : (acc anon : ℕ) (vma_lo : Option ℕ) →
-  smaps_bound_vma acc anon vma_lo ≤ acc
-smaps_bound_vma-le _ _ None = omega
-smaps_bound_vma-le acc anon (Some vl) = grind_qf
+pub smaps_bound_smaps-le : (acc : ℕ) (smaps_hi : Option ℕ) →
+  smaps_bound_smaps acc smaps_hi ≤ acc
+smaps_bound_smaps-le _ None = omega
+smaps_bound_smaps-le acc (Some sh) = grind_qf
 
 pub smaps_lower-sound : (anon live lazy : ℕ) →
   anon ≤ live + lazy →
   anon - lazy ≤ live
 smaps_lower-sound anon live lazy h = omega
 
-pub vma_lazy_pss_lo-sound-none : (pss anon_rss sc pc lazy a_pss a_rss c_pss c_rss lp ls ls_pss : ℕ) →
-  a_pss + lp + ls_pss + c_pss ≡ pss →
-  a_rss + lp + ls + c_rss ≡ anon_rss →
-  a_pss ≤ a_rss →
-  c_pss ≤ c_rss →
-  ls_pss ≤ ls →
-  lp + ls ≡ lazy →
-  ls ≤ sc →
-  vma_lazy_pss_lo_spec pss anon_rss sc pc None lazy ≤ lp + ls_pss
-vma_lazy_pss_lo-sound-none pss anon_rss sc pc lazy a_pss a_rss c_pss c_rss lp ls ls_pss h1 h2 h3 h4 h5 h6 h7 = grind_qf
+pub mul-mono-l : (a b s : ℕ) → a ≤ b → a * s ≤ b * s
+mul-mono-l a b zero _ = omega
+mul-mono-l a b (suc k) h =
+  let ih = mul-mono-l a b k h in
+  omega only (h, ih)
 
-pub vma_lazy_pss_lo-sound-dirty : (pss anon_rss sc pc lazy a_pss a_rss c_pss c_rss lp ls ls_pss : ℕ) →
-  a_pss + lp + ls_pss + c_pss ≡ pss →
-  a_rss + lp + ls + c_rss ≡ anon_rss →
-  a_pss ≤ a_rss →
-  c_pss ≤ c_rss →
-  ls_pss ≤ ls →
-  lp + ls ≡ lazy →
-  ls ≤ sc →
-  lp + ls + c_rss ≡ sc + pc →
-  vma_lazy_pss_lo_spec pss anon_rss sc pc (Some a_pss) lazy ≤ lp + ls_pss
-vma_lazy_pss_lo-sound-dirty pss anon_rss sc pc lazy a_pss a_rss c_pss c_rss lp ls ls_pss h1 h2 h3 h4 h5 h6 h7 h8 = grind_qf
+pub mul-add-l : (a b s : ℕ) → (a + b) * s ≡ a * s + b * s
+mul-add-l a b zero = omega
+mul-add-l a b (suc k) =
+  let ih = mul-add-l a b k in
+  omega only (ih)
 
-pub vma_lazy_pss_lo-exact-dirty : (pss anon_rss sc pc a_pss a_rss lp ls ls_pss lazy : ℕ) →
-  a_pss + lp + ls_pss ≡ pss →
-  a_rss + lp + ls ≡ anon_rss →
-  a_pss ≤ a_rss →
-  ls_pss ≤ ls →
+pub mul-sub-l : (a b s : ℕ) → b ≤ a → (a - b) * s ≡ a * s - b * s
+mul-sub-l a b s h =
+  let h_add = mul-add-l (a - b) b s in
+  let h_eq : (a - b) + b ≡ a = omega only (h) in
+  grind_qf (h_add, h_eq)
+
+pub pss_ub-sound : (rss pss exact s : ℕ) →
+  exact ≤ rss * s →
+  exact < (pss + 1) * s →
+  exact ≤ (cond (ltb pss rss) (pss + 1) pss) * s
+pss_ub-sound rss pss exact s h_rss h_trunc =
+  let h_cmp : (pss < rss) ⊎ (rss ≤ pss) = omega in
+  elim h_cmp [
+    inl h_lt ↦ grind_qf (h_lt, h_trunc)
+  | inr h_ge ↦
+      let h_mul = mul-mono-l rss pss s h_ge in
+      grind_qf (h_ge, h_rss, h_mul)
+  ]
+
+pub vma_live_anon_hi-sound-mixed : (rss pss anon sc pc lazy live_exact total_exact s : ℕ) (pd : Option ℕ) →
+  (lazy ≡ 0) ⊎ (anon ≢ rss) →
+  live_exact ≤ anon * s →
+  live_exact ≤ total_exact →
+  total_exact ≤ rss * s →
+  total_exact < (pss + 1) * s →
+  live_exact ≤ vma_live_anon_hi_spec rss pss anon sc pc pd lazy * s
+vma_live_anon_hi-sound-mixed rss pss anon sc pc lazy live_exact total_exact s pd h_case h_anon h_le h_rss h_trunc =
+  let h_ub = pss_ub-sound rss pss total_exact s h_rss h_trunc in
+  let h_anon0 : (anon ≡ 0) ⊎ (0 < anon) = omega in
+  elim h_anon0 [
+    inl h0 ↦
+      let h_zero : live_exact ≡ 0 = grind_qf (h0, h_anon) in
+      grind_qf (h0, h_zero)
+  | inr hpos ↦
+      let pss_ub = cond (ltb pss rss) (pss + 1) pss in
+      let h_min : (anon ≤ pss_ub) ⊎ (pss_ub < anon) = omega in
+      elim h_case [
+        inl h_lz ↦ elim h_min [
+          inl h1 ↦ grind_qf (hpos, h_lz, h1, h_anon)
+        | inr h2 ↦ grind_qf (hpos, h_lz, h2, h_le, h_ub)
+        ]
+      | inr h_neq ↦ elim h_min [
+          inl h1 ↦ grind_qf (hpos, h_neq, h1, h_anon)
+        | inr h2 ↦ grind_qf (hpos, h_neq, h2, h_le, h_ub)
+        ]
+      ]
+  ]
+
+pub vma_live_anon_hi-sound-none : (rss pss sc pc lazy r_d r_c lp ls d_exact c_exact l_exact s : ℕ) →
+  0 < rss →
+  0 < lazy →
   lp + ls ≡ lazy →
   ls ≤ sc →
+  r_d + lazy + r_c ≡ rss →
+  d_exact ≤ r_d * s →
+  c_exact ≤ r_c * s →
+  l_exact ≤ lazy * s →
+  lp * s ≤ l_exact →
+  d_exact + c_exact + l_exact < (pss + 1) * s →
+  d_exact + c_exact ≤ vma_live_anon_hi_spec rss pss rss sc pc None lazy * s
+vma_live_anon_hi-sound-none rss pss sc pc lazy r_d r_c lp ls d_exact c_exact l_exact s
+    h_rss_pos h_lz_pos h_split h_sc h_sum h_d h_c h_l h_lp h_trunc =
+  let h_tot_rss : d_exact + c_exact + l_exact ≤ rss * s =
+        let h1 = mul-add-l (r_d + lazy) r_c s in
+        let h2 = mul-add-l r_d lazy s in
+        grind_qf (h_sum, h_d, h_c, h_l, h1, h2) in
+  let pss_ub = cond (ltb pss rss) (pss + 1) pss in
+  let h_ub : d_exact + c_exact + l_exact ≤ pss_ub * s =
+        pss_ub-sound rss pss (d_exact + c_exact + l_exact) s h_tot_rss h_trunc in
+  let h_b1 : d_exact + c_exact ≤ rss * s = omega only (h_tot_rss) in
+  let h_b2 : d_exact + c_exact ≤ pss_ub * s = omega only (h_ub) in
+  let h_b3 : d_exact + c_exact ≤ (rss - lazy) * s =
+        let h_eq : rss - lazy ≡ r_d + r_c = omega only (h_sum) in
+        let h_mul = mul-add-l r_d r_c s in
+        grind_qf (h_eq, h_d, h_c, h_mul) in
+  let priv = lazy - sc in
+  let h_priv_le : priv * s ≤ l_exact =
+        let h_ple : priv ≤ lp = omega only (h_split, h_sc) in
+        let h_pmul = mul-mono-l priv lp s h_ple in
+        omega only (h_pmul, h_lp) in
+  let h_b4 : d_exact + c_exact ≤ (pss_ub - priv) * s =
+        let h_cmp : (priv ≤ pss_ub) ⊎ (pss_ub < priv) = omega in
+        elim h_cmp [
+          inl h_le ↦
+            let h_sub = mul-sub-l pss_ub priv s h_le in
+            omega only (h_ub, h_priv_le, h_sub)
+        | inr h_gt ↦
+            let h_pmul = mul-mono-l pss_ub priv s (omega only (h_gt)) in
+            let h_zero : d_exact + c_exact ≡ 0 = omega only (h_ub, h_priv_le, h_pmul) in
+            omega only (h_zero)
+        ] in
+  let h_rss_ub : (rss ≤ pss_ub) ⊎ (pss_ub < rss) = omega in
+  let h_m1 = min rss pss_ub in
+  let h_m2 = min h_m1 (rss - lazy) in
+  let h_c1 : (h_m1 ≤ rss - lazy) ⊎ (rss - lazy < h_m1) = omega in
+  let h_c2 : (h_m2 ≤ pss_ub - priv) ⊎ (pss_ub - priv < h_m2) = omega in
+  elim h_c2 [
+    inl h2 ↦ elim h_c1 [
+      inl h1 ↦ elim h_rss_ub [
+        inl h0 ↦ grind_qf (h_rss_pos, h_lz_pos, h0, h1, h2, h_b1)
+      | inr h0 ↦ grind_qf (h_rss_pos, h_lz_pos, h0, h1, h2, h_b2)
+      ]
+    | inr h1 ↦ grind_qf (h_rss_pos, h_lz_pos, h1, h2, h_b3)
+    ]
+  | inr h2 ↦ grind_qf (h_rss_pos, h_lz_pos, h2, h_b4)
+  ]
+
+pub vma_live_anon_hi-sound-dirty : (rss pss sc pc pd lazy r_d r_c lp ls d_exact c_exact l_exact s : ℕ) →
+  0 < rss →
+  0 < lazy →
+  rss ≤ U64_MAX →
+  lp + ls ≡ lazy →
+  ls ≤ sc →
+  lazy + r_c ≡ sc + pc →
+  r_d + lazy + r_c ≡ rss →
+  d_exact ≤ r_d * s →
+  c_exact ≤ r_c * s →
+  l_exact ≤ lazy * s →
+  lp * s ≤ l_exact →
+  d_exact + c_exact + l_exact < (pss + 1) * s →
+  d_exact < (pd + 1) * s →
+  d_exact + c_exact ≤ vma_live_anon_hi_spec rss pss rss sc pc (Some pd) lazy * s
+vma_live_anon_hi-sound-dirty rss pss sc pc pd lazy r_d r_c lp ls d_exact c_exact l_exact s
+    h_rss_pos h_lz_pos h_u64 h_split h_sc h_clean h_sum h_d h_c h_l h_lp h_trunc h_dtrunc =
+  let h_base = vma_live_anon_hi-sound-none rss pss sc pc lazy r_d r_c lp ls d_exact c_exact l_exact s
+        h_rss_pos h_lz_pos h_split h_sc h_sum h_d h_c h_l h_lp h_trunc in
+  let h_clean_u64 : sc + pc ≤ U64_MAX = omega only (h_clean, h_sum, h_u64) in
+  let h_rd_eq : rss - (sc + pc) ≡ r_d = omega only (h_clean, h_sum) in
+  let pd_ub = cond (ltb pd r_d) (pd + 1) pd in
+  let h_pd_ub : d_exact ≤ pd_ub * s = pss_ub-sound r_d pd d_exact s h_d h_dtrunc in
+  let h_rc_eq : (sc + pc) - lazy ≡ r_c = omega only (h_clean) in
+  let h_dirty_sum : d_exact + c_exact ≤ (pd_ub + r_c) * s =
+        let h_mul = mul-add-l pd_ub r_c s in
+        omega only (h_pd_ub, h_c, h_mul) in
+  let h_base_le_u64 : vma_live_anon_hi_spec rss pss rss sc pc None lazy ≤ U64_MAX =
+        grind_qf (h_rss_pos, h_lz_pos, h_u64) in
+  let h_cmp : (vma_live_anon_hi_spec rss pss rss sc pc None lazy ≤ pd_ub + r_c) ⊎ (pd_ub + r_c < vma_live_anon_hi_spec rss pss rss sc pc None lazy) = omega in
+  elim h_cmp [
+    inl h1 ↦ grind_qf (h_rss_pos, h_lz_pos, h_clean_u64, h_rd_eq, h_rc_eq, h_base_le_u64, h1, h_base)
+  | inr h2 ↦ grind_qf (h_rss_pos, h_lz_pos, h_clean_u64, h_rd_eq, h_rc_eq, h_base_le_u64, h2, h_dirty_sum)
+  ]
+
+pub vma_live_anon_hi-exact-private : (rss pss pc lazy : ℕ) →
+  0 < rss →
+  0 < lazy →
+  lazy ≤ rss →
+  rss ≡ pss →
+  vma_live_anon_hi_spec rss pss rss 0 pc None lazy ≡ rss - lazy
+vma_live_anon_hi-exact-private rss pss pc lazy h1 h2 h3 h4 = grind_qf
+
+pub vma_live_anon_hi-tight-shared-dirty : (rss pss sc pc pd lazy : ℕ) →
+  0 < rss →
+  0 < lazy →
+  rss ≤ U64_MAX →
   sc + pc ≡ lazy →
-  vma_lazy_pss_lo_spec pss anon_rss sc pc (Some a_pss) lazy ≡ lp + ls_pss
-vma_lazy_pss_lo-exact-dirty pss anon_rss sc pc a_pss a_rss lp ls ls_pss lazy h1 h2 h3 h4 h5 h6 h7 = grind_qf
+  pd < rss - lazy →
+  vma_live_anon_hi_spec rss pss rss sc pc (Some pd) lazy ≤ pd + 1
+vma_live_anon_hi-tight-shared-dirty rss pss sc pc pd lazy h1 h2 h3 h4 h5 = grind_qf
 
-pub vma_lazy_pss_lo-exact-private : (pss anon_rss pc lazy : ℕ) →
-  lazy ≤ pss →
-  vma_lazy_pss_lo_spec pss anon_rss 0 pc None lazy ≡ lazy
-vma_lazy_pss_lo-exact-private pss anon_rss pc lazy h = grind_qf
-
-pub vma_lazy_pss_lo-exact-shared-private-live : (pss anon_rss live ls_pss lazy : ℕ) →
-  live + ls_pss ≡ pss →
-  live + lazy ≡ anon_rss →
-  ls_pss ≤ lazy →
-  vma_lazy_pss_lo_spec pss anon_rss lazy live (Some 0) lazy ≡ ls_pss
-vma_lazy_pss_lo-exact-shared-private-live pss anon_rss live ls_pss lazy h1 h2 h3 = grind_qf
-
-pub smaps_adj_anon-sound : (anon r sc vma_lo live lazy lp ls : ℕ) →
+pub smaps_adj_anon-sound : (anon r sc smaps_hi live lazy lp ls : ℕ) →
   live + lp ≤ anon →
   lp + ls ≡ lazy →
   live + lazy ≤ r →
   ls ≤ sc →
-  live + vma_lo ≤ anon →
-  live ≤ smaps_adj_anon anon (Some r) (Some sc) (Some vma_lo) lazy
-smaps_adj_anon-sound anon r sc vma_lo live lazy lp ls h_pss h_split h_rss h_sc h_vma = grind_qf
+  live ≤ smaps_hi →
+  live ≤ smaps_adj_anon anon (Some r) (Some sc) (Some smaps_hi) lazy
+smaps_adj_anon-sound anon r sc smaps_hi live lazy lp ls h_pss h_split h_rss h_sc h_smaps = grind_qf
 
-pub smaps_adj_anon-le-pss : (anon lazy : ℕ) (anon_rss shared_clean vma_lo : Option ℕ) →
-  smaps_adj_anon anon anon_rss shared_clean vma_lo lazy ≤ anon
-smaps_adj_anon-le-pss anon lazy anon_rss shared_clean vma_lo =
+pub smaps_adj_anon-le-pss : (anon lazy : ℕ) (anon_rss shared_clean smaps_hi : Option ℕ) →
+  smaps_adj_anon anon anon_rss shared_clean smaps_hi lazy ≤ anon
+smaps_adj_anon-le-pss anon lazy anon_rss shared_clean smaps_hi =
   let h1 = smaps_bound_rss-le anon lazy anon_rss in
   let h2 = smaps_bound_sc-le (smaps_bound_rss anon anon_rss lazy) anon lazy shared_clean in
-  let h3 = smaps_bound_vma-le (smaps_bound_sc (smaps_bound_rss anon anon_rss lazy) anon shared_clean lazy) anon vma_lo in
+  let h3 = smaps_bound_smaps-le (smaps_bound_sc (smaps_bound_rss anon anon_rss lazy) anon shared_clean lazy) smaps_hi in
   grind_qf (h1, h2, h3)
 
 pub smaps_adj_anon-exact-unshared : (anon lazy : ℕ) (shared_clean : Option ℕ) →

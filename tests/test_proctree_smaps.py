@@ -12,20 +12,22 @@ from memgate._proctree import Process, TaggedJob
 def test_smaps_lazyfree_bounds_cover_shared_anon_clean_swap_and_shmem(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    vma_i01 = (
-        b"0-1 rw-p 0 0:0 0\nSize: 100 kB\nPss: 60 kB\nPss_Dirty: 40 kB\n"
+    vma_shared_live_private_lazy = (
+        b"0-1 rw-p 0 0:0 0\nSize: 100 kB\nRss: 100 kB\nPss: 60 kB\nPss_Dirty: 40 kB\n"
         b"Shared_Clean: 0 kB\nPrivate_Clean: 20 kB\nAnonymous: 100 kB\nLazyFree: 20 kB\n"
-        b"1-2 r--p 0 0:1 9 /usr/lib/libfoo.so\nSize: 20 kB\nPss: 10 kB\nPss_Dirty: 0 kB\n"
-        b"Shared_Clean: 20 kB\nPrivate_Clean: 0 kB\nAnonymous: 0 kB\nLazyFree: 0 kB\n"
-        b"2-3 rw-s 0 0:2 8 /memfd:x\nSize: 40 kB\nPss: 20 kB\nPss_Dirty: 20 kB\n"
-        b"Shared_Clean: 0 kB\nPrivate_Clean: 0 kB\nAnonymous: 0 kB\nLazyFree: 0 kB\n"
+        b"1-2 r--p 0 0:1 9 /usr/lib/libfoo.so\nSize: 20 kB\nRss: 20 kB\nPss: 10 kB\n"
+        b"Pss_Dirty: 0 kB\nShared_Clean: 20 kB\nPrivate_Clean: 0 kB\n"
+        b"Anonymous: 0 kB\nLazyFree: 0 kB\n"
+        b"2-3 rw-s 0 0:2 8 /memfd:x\nSize: 40 kB\nRss: 40 kB\nPss: 20 kB\n"
+        b"Pss_Dirty: 20 kB\nShared_Clean: 0 kB\nPrivate_Clean: 0 kB\n"
+        b"Anonymous: 0 kB\nLazyFree: 0 kB\n"
     )
-    vma_i02 = (
-        b"0-1 rw-p 0 0:0 0\nSize: 80 kB\nPss: 40 kB\nPss_Dirty: 20 kB\n"
+    vma_shared_live_and_lazy = (
+        b"0-1 rw-p 0 0:0 0\nSize: 80 kB\nRss: 80 kB\nPss: 40 kB\nPss_Dirty: 20 kB\n"
         b"Shared_Clean: 40 kB\nPrivate_Clean: 0 kB\nAnonymous: 80 kB\nLazyFree: 40 kB\n"
     )
-    vma_i03_swap = (
-        b"0-1 rw-p 0 0:0 0\nSize: 70 kB\nPss: 50 kB\nPss_Dirty: 0 kB\n"
+    vma_clean_swapped_in = (
+        b"0-1 rw-p 0 0:0 0\nSize: 70 kB\nRss: 70 kB\nPss: 50 kB\nPss_Dirty: 0 kB\n"
         b"Shared_Clean: 40 kB\nPrivate_Clean: 30 kB\nAnonymous: 70 kB\nLazyFree: 40 kB\n"
     )
     cases = [
@@ -38,28 +40,22 @@ def test_smaps_lazyfree_bounds_cover_shared_anon_clean_swap_and_shmem(
         ),
         (
             (
-                b"Pss: 90\nPss_Anon: 60\nPss_Shmem: 20\nAnonymous: 100\n"
-                b"Shared_Clean: 20\nPrivate_Clean: 20\nLazyFree: 20\n"
+                b"Pss_Anon: 60\nPss_Shmem: 20\nAnonymous: 100\n"
+                b"Shared_Clean: 20\nLazyFree: 20\n"
             ),
-            vma_i01,
+            vma_shared_live_private_lazy,
             60,
-            60,
+            61,
         ),
         (
-            (
-                b"Pss: 40\nPss_Anon: 40\nPss_Shmem: 0\nAnonymous: 80\n"
-                b"Shared_Clean: 40\nPrivate_Clean: 0\nLazyFree: 40\n"
-            ),
-            vma_i02,
+            b"Pss_Anon: 40\nPss_Shmem: 0\nAnonymous: 80\nShared_Clean: 40\nLazyFree: 40\n",
+            vma_shared_live_and_lazy,
             0,
-            20,
+            21,
         ),
         (
-            (
-                b"Pss: 50\nPss_Anon: 50\nPss_Shmem: 0\nAnonymous: 70\n"
-                b"Shared_Clean: 40\nPrivate_Clean: 30\nLazyFree: 40\n"
-            ),
-            vma_i03_swap,
+            b"Pss_Anon: 50\nPss_Shmem: 0\nAnonymous: 70\nShared_Clean: 40\nLazyFree: 40\n",
+            vma_clean_swapped_in,
             10,
             30,
         ),
@@ -71,8 +67,8 @@ def test_smaps_lazyfree_bounds_cover_shared_anon_clean_swap_and_shmem(
         monkeypatch.setattr(_proctree, "_read_smaps_rollup", lambda _p, b=rollup: b)
         monkeypatch.setattr(
             _proctree,
-            "_scan_smaps_lazyfree",
-            lambda _p, b=smaps: _proctree._parse_smaps_lazyfree(
+            "_scan_smaps_live_anon_hi",
+            lambda _p, b=smaps: _proctree._parse_smaps_live_anon_hi(
                 b.splitlines(keepends=True)
             ),
         )
@@ -83,32 +79,54 @@ def test_smaps_lazyfree_bounds_cover_shared_anon_clean_swap_and_shmem(
         assert _proctree.non_reclaimable({1}, procs) == hi_kb * 1024
 
 
-def test_smaps_peer_exit_race_never_undercounts(
+def test_smaps_pss_dirty_truncation_never_accumulates_undercount(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    rollup_before = (
-        b"Pss: 50 kB\nPss_Anon: 50 kB\nPss_Shmem: 0 kB\n"
-        b"Anonymous: 70 kB\nShared_Clean: 40 kB\nPrivate_Clean: 0 kB\nLazyFree: 40 kB\n"
+    one_vma = (
+        b"0-1 rw-p 0 0:0 0\nSize: 8 kB\nRss: 8 kB\nPss: 1 kB\nPss_Dirty: 0 kB\n"
+        b"Shared_Clean: 4 kB\nPrivate_Clean: 0 kB\nAnonymous: 8 kB\nLazyFree: 4 kB\n"
     )
-    rollup_after = (
-        b"Pss: 70 kB\nPss_Anon: 70 kB\nPss_Shmem: 0 kB\n"
-        b"Anonymous: 70 kB\nShared_Clean: 0 kB\nPrivate_Clean: 40 kB\nLazyFree: 40 kB\n"
-    )
-    smaps_after = (
-        b"0-1 rw-p 0 0:0 0\nSize: 70 kB\nPss: 70 kB\nPss_Dirty: 30 kB\n"
-        b"Shared_Clean: 0 kB\nPrivate_Clean: 40 kB\nAnonymous: 70 kB\nLazyFree: 40 kB\n"
-    )
-    rollups = iter([rollup_before, rollup_after])
-    monkeypatch.setattr(_proctree, "_read_smaps_rollup", lambda _p: next(rollups))
+    count = 100
+    rollup = (
+        f"Pss_Anon: {count} kB\nPss_Shmem: 0 kB\n"
+        f"Anonymous: {count * 8} kB\nShared_Clean: {count * 4} kB\n"
+        f"LazyFree: {count * 4} kB\n"
+    ).encode()
+    smaps = one_vma * count
+    monkeypatch.setattr(_proctree, "_read_smaps_rollup", lambda _p: rollup)
     monkeypatch.setattr(
         _proctree,
-        "_scan_smaps_lazyfree",
-        lambda _p: _proctree._parse_smaps_lazyfree(
-            smaps_after.splitlines(keepends=True)
+        "_scan_smaps_live_anon_hi",
+        lambda _p: _proctree._parse_smaps_live_anon_hi(smaps.splitlines(keepends=True)),
+    )
+    procs = {1: Process(0, False, count * 8 * 1024)}
+    lo, hi = _proctree._pid_non_reclaimable_bounds(1, procs)
+    assert lo == 0
+    assert hi == count * 1024
+
+
+def test_smaps_sharing_race_with_file_eviction_never_undercounts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rollup = (
+        b"Pss_Anon: 30720 kB\nPss_Shmem: 0 kB\n"
+        b"Anonymous: 71680 kB\nShared_Clean: 61440 kB\nLazyFree: 61440 kB\n"
+    )
+    smaps_two_owners = (
+        b"0-1 rw-p 0 0:0 0\nSize: 71680 kB\nRss: 71680 kB\nPss: 40960 kB\n"
+        b"Pss_Dirty: 10240 kB\nShared_Clean: 61440 kB\nPrivate_Clean: 0 kB\n"
+        b"Anonymous: 71680 kB\nLazyFree: 61440 kB\n"
+    )
+    monkeypatch.setattr(_proctree, "_read_smaps_rollup", lambda _p: rollup)
+    monkeypatch.setattr(
+        _proctree,
+        "_scan_smaps_live_anon_hi",
+        lambda _p: _proctree._parse_smaps_live_anon_hi(
+            smaps_two_owners.splitlines(keepends=True)
         ),
     )
-    procs = {1: Process(0, False, 70 * 1024)}
-    assert _proctree._pid_non_reclaimable_bounds(1, procs) == (30 * 1024, 30 * 1024)
+    procs = {1: Process(0, False, 71680 * 1024)}
+    assert _proctree._pid_non_reclaimable_bounds(1, procs) == (0, 10240 * 1024)
 
 
 def test_sample_jobs_returns_lower_bound_for_admission_and_upper_for_scopes(
@@ -133,7 +151,7 @@ def test_sample_jobs_returns_lower_bound_for_admission_and_upper_for_scopes(
         "_read_smaps_rollup",
         lambda pid: rollup if pid == 101 else b"Pss_Anon: 0 kB\nPss_Shmem: 0 kB\n",
     )
-    monkeypatch.setattr(_proctree, "_scan_smaps_lazyfree", lambda _pid: None)
+    monkeypatch.setattr(_proctree, "_scan_smaps_live_anon_hi", lambda _pid: None)
 
     jobs_used, scopes_used = _proctree.sample_jobs([j1], [])
     assert jobs_used == [10 * 1024]

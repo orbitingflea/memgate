@@ -8,7 +8,7 @@
 
 1. `memgated` listens on a same-user Unix socket (`$XDG_RUNTIME_DIR/memgated.sock` by default) and queues claims in FIFO order.
 2. A claim is admitted when live `MemAvailable` minus running unspent claims stays at or above the configured reserve (15% of total memory by default). Claims larger than the machine can ever fit are refused immediately (exit 98), and a queued head that cannot fit due to external memory use is also refused with exit 98 after a short grace period.
-3. `memrun` holds the socket open while running the command inside a `systemd-run --user --scope` under `memgate.slice` with swap disabled. If the client disconnects, `memgated` writes `1` to `cgroup.kill`.
+3. `memrun` holds the socket open while running the command inside a `systemd-run --user --scope` under `memgate.slice` with swap disabled. If the client disconnects, `memgated` writes `1` to `cgroup.kill`. If `memgated` restarts, it recovers live scopes already running in `memgate.slice` from their cgroup `memory.max` limits so surviving jobs remain budgeted until they exit, and lists them under `surviving` in `--status`.
 
 `memrun` has two modes. In both, the command can use at most the claimed memory, and exceeding it kills the whole job and returns exit 99.
 
@@ -28,6 +28,7 @@ This is weaker than a cgroup limit:
 - Processes whose `/proc/PID/smaps_rollup` is unreadable (such as those running as another user or marked non-dumpable) fall back to `RssAnon + RssShmem`, which counts shared pages in full for each process.
 - The peak memory in the stats file is an estimate from these checks.
 - If `memrun` itself is killed, `memgated` finds the job by the `MEMRUN_JOB` environment variable, so processes that cleared their environment can survive.
+- Surviving jobs are not recovered across `memgated` restarts because `/proc` does not store claim sizes.
 
 The mode is never chosen automatically: without `--watchdog`, a machine without a working `systemd --user` refuses to run the command.
 

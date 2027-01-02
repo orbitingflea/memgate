@@ -31,8 +31,8 @@ Tool choice: pure Python 3.11+ standard library (the same runtime `memgate` requ
 
 | Check | Covered files and symbols |
 |---|---|
-| `verify_accounting.py` | `src/memgate/common.py`: `read_non_reclaimable`, `NONRECLAIM`, `mem_limits`; `src/memgate/_cgroup.py`: `Scope.non_reclaimable`, `Scope.sample_non_reclaimable`; `src/memgate/_admission.py`: `Admission.budget`, `Admission.step` |
-| `verify_admission.py` | `src/memgate/_admission.py`: `Admission.submit`, `Admission.release`, `Admission.step`, `KILL_WINDOW`, `REFUSE_GRACE` |
+| `verify_accounting.py` | `src/memgate/common.py`: `read_non_reclaimable`, `NONRECLAIM`, `mem_limits`; `src/memgate/_cgroup.py`: `Scope.non_reclaimable`, `Scope.sample_non_reclaimable`, `Scope.populated`, `Scope.memory_max`; `src/memgate/_admission.py`: `Admission.budget`, `Admission.step`, `Admission.recover` |
+| `verify_admission.py` | `src/memgate/_admission.py`: `Admission.submit`, `Admission.release`, `Admission.step`, `Admission.recover`, `KILL_WINDOW`, `REFUSE_GRACE` |
 | `verify_server.py` | `src/memgate/memgated.py`: `Server.serve_once`, `Server._read`, `Server._send`, `Server._drop` |
 | `verify_launch_model.py` | `src/memgate/_launch.py`: `GUARD`, `start`, `_terminate`, `wait`, `drain`, `finish`, `_retire`, `launch`, `DRAIN_GRACE`, `TERM_GRACE`, `KILL_WAIT`; `src/memgate/_cgroup.py`: `Scope`, `systemctl` |
 | `verify_launch_code.py` | Direct code-coupled checks on `src/memgate/_launch.py` (`GUARD`, `start`, `_terminate`, `wait`, `drain`, `finish`, `_retire`, `launch`) and `src/memgate/_cgroup.py` (`systemctl`, `SYSTEMCTL_TIMEOUT`) |
@@ -49,9 +49,9 @@ git diff --stat a21f8f6ccf9eb122b61b4ec723a2e6033da29af0 -- \
 
 ### Admission, accounting, and daemon (`verify_accounting.py`, `verify_admission.py`, `verify_server.py`)
 
-- **A1 (Disjoint unique scopes):** A scope unit belongs to at most one of `queue`, `running`, or `dying`, and duplicate active units are rejected.
+- **A1 (Disjoint unique scopes):** A scope unit belongs to at most one of `queue`, `running`, `dying`, or `surviving`, and duplicate active units are rejected.
   - *Harm if broken:* Two jobs share one cgroup limit or one job's teardown kills another job's scope.
-- **A2 (Reserve safety under bracketing):** Every admitted batch keeps `sum(running claims) + ext + dying_held + reserve <= total`, and `read_non_reclaimable()` matches non-`MemAvailable` kernel memory (excluding `MADV_FREE` lazy-freed pages and `slab_reclaimable`, including `unevictable` and `sock`).
+- **A2 (Reserve safety under bracketing):** Every admitted batch keeps `sum(running claims) + sum(surviving claims) + ext + dying_held + reserve <= total`, and `read_non_reclaimable()` matches non-`MemAvailable` kernel memory (excluding `MADV_FREE` lazy-freed pages and `slab_reclaimable`, including `unevictable` and `sock`).
   - *Harm if broken:* The daemon over-admits jobs into the host reserve, triggering system OOM kills.
 - **A3 (Strict FIFO among fit-possible claims):** Claims above `total - reserve` are refused immediately; all other decisions happen in exact queue order with no head-of-line jumping.
   - *Harm if broken:* Large jobs starve indefinitely behind smaller arrivals.
@@ -84,7 +84,7 @@ git diff --stat a21f8f6ccf9eb122b61b4ec723a2e6033da29af0 -- \
   - Within one `budget()` call, each scope's non-reclaimable memory is monotone (a free-then-reallocate trough during one `budget()` call is an accepted sampling bound, observed under 1 MiB on Linux 6.8).
   - A `--stats-file` scope between `mkdir` and `+memory` temporarily credits up to `KEEP_CAP` (8 MiB) of helper memory to the job via `sample_non_reclaimable()` fallback.
   - Dying scopes release their memory within `KILL_WINDOW` (2.0 s); unkillable tasks past 2 s become part of `ext`.
-  - Surviving scopes are not recovered across `memgated` restarts.
+  - Surviving cgroup scopes in `memgate.slice` are recovered across `memgated` restarts from their `memory.max` limits and pruned once unpopulated; watchdog mode does not recover surviving jobs because `/proc` does not store claim sizes.
 - **Launch bounds:** 1 leader process, 1 background descendant (polite or ignoring `SIGTERM`), 1 keeper process, plain and stats modes, and discrete peak levels.
 - **Launch assumptions:**
   - Absent an external `systemctl stop` or kill of `keep/`, the keeper stays alive under `KEEP_CAP` until `kill_keeper()`.

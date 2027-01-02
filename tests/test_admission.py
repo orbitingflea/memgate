@@ -382,3 +382,130 @@ def test_status_reports_mode_admissible_dying_and_metrics(
         watchdog=True,
     )
     assert wd.status()["mode"] == "watchdog"
+
+
+def _make_scope(
+    slice_dir: Path,
+    n: int,
+    mem_max: int | str,
+    used: int,
+    *,
+    populated: int = 1,
+    split_max: int | str | None = None,
+    keep_used: int = 0,
+) -> Path:
+    d = slice_dir / unit(n)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "cgroup.events").write_text(f"populated {populated}\n")
+    (d / "memory.max").write_text(f"{mem_max}\n")
+    write_stat(d, used + keep_used)
+    if split_max is not None:
+        job = d / "job"
+        job.mkdir(exist_ok=True)
+        (job / "memory.max").write_text(f"{split_max}\n")
+        write_stat(job, used)
+    return d
+
+
+def test_recovers_surviving_plain_and_split_scopes_and_prunes_on_exit(
+    tmp_path: Path,
+) -> None:
+    d1 = _make_scope(tmp_path, 1, 400 * M, 100 * M)
+    _make_scope(tmp_path, 2, 308 * M, 200 * M, split_max=300 * M, keep_used=8 * M)
+    _make_scope(tmp_path, 3, 208 * M, 0, split_max="max")
+    _make_scope(tmp_path, 4, 100 * M, 50 * M, populated=0)
+    _make_scope(tmp_path, 5, "max", 50 * M)
+    (tmp_path / "not-a-scope").mkdir()
+    (tmp_path / unit(6)).symlink_to(d1)
+
+    avail = 692 * M
+    now = [100.0]
+    adm = Admission(
+        "100M",
+        str(tmp_path),
+        limits=lambda: (1000 * M, avail),
+        clock=lambda: now[0],
+        mono_clock=lambda: now[0],
+    )
+    assert [(s.unit, c) for s, c in adm.surviving.items()] == [
+        (unit(1), 400 * M),
+        (unit(2), 300 * M),
+        (unit(3), 208 * M),
+    ]
+    b = adm.budget()
+    assert b.unused_claims == (300 + 100 + 208) * M
+    assert b.max_claim == 900 * M
+
+    with pytest.raises(ValueError):
+        adm.submit("dup", 64 * M, unit(1), 1)
+
+    waiting = adm.submit("j7", 300 * M, unit(7), 7)
+    assert adm.step() == []
+    assert waiting.unfit_since is None
+
+    (d1 / "cgroup.events").write_text("populated 0\n")
+    (tmp_path / unit(2) / "cgroup.events").write_text("populated 0\n")
+    (tmp_path / unit(3) / "cgroup.events").write_text("populated 0\n")
+    avail = 1000 * M
+    assert [(j.name, ev["event"]) for j, ev in adm.step()] == [("j7", "admitted")]
+    assert not adm.surviving
+    assert adm.status()["surviving"] == []
+
+
+def test_surviving_scope_prevents_over_admission_and_false_refusal(
+    tmp_path: Path,
+) -> None:
+    d1 = _make_scope(tmp_path, 1, 600 * M, 100 * M)
+    avail = [900 * M]
+    now = [100.0]
+    adm = Admission(
+        "100M",
+        str(tmp_path),
+        limits=lambda: (1000 * M, avail[0]),
+        clock=lambda: now[0],
+        mono_clock=lambda: now[0],
+    )
+    j2 = adm.submit("j2", 400 * M, unit(2), 2)
+    assert adm.step() == []
+    assert j2.unfit_since is None
+
+    write_stat(d1, 550 * M)
+    avail[0] = 450 * M
+    now[0] += REFUSE_GRACE + 1.0
+    assert adm.step() == []
+    assert j2.unfit_since is None
+
+    st = adm.status()
+    assert st["surviving"] == [{"unit": unit(1), "mem": 600 * M}]
+    assert st["unused_claims"] == 50 * M
+    assert st["max_claim"] == 900 * M
+
+    (d1 / "cgroup.events").write_text("populated 0\n")
+    avail[0] = 1000 * M
+    assert adm.status()["surviving"] == []
+    assert [(j.name, ev["event"]) for j, ev in adm.step()] == [("j2", "admitted")]
+
+
+def test_surviving_scope_growing_during_budget_gets_no_credit(tmp_path: Path) -> None:
+    d1 = _make_scope(tmp_path, 1, 600 * M, 0)
+    avail = 600 * M
+
+    def limits() -> tuple[int, int]:
+        write_stat(d1, 400 * M)
+        return 1000 * M, avail
+
+    adm = Admission("100M", str(tmp_path), limits=limits)
+    b = adm.budget()
+    assert (b.unused_claims, b.max_claim) == (600 * M, 900 * M)
+
+
+def test_watchdog_mode_skips_cgroup_recovery(tmp_path: Path) -> None:
+    _make_scope(tmp_path, 1, 400 * M, 100 * M)
+    adm = Admission(
+        "100M",
+        str(tmp_path),
+        limits=lambda: (1000 * M, 900 * M),
+        watchdog=True,
+    )
+    assert not adm.surviving
+    assert adm.recover() == 0

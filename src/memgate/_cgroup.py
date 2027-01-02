@@ -93,6 +93,23 @@ class Scope(NamedTuple):
         except OSError:
             return None
 
+    def memory_max(self) -> int | None:
+        for cg in (f"{self.base}/job", self.base):
+            try:
+                with open(f"{cg}/memory.max") as f:
+                    val = int(f.read())
+            except (OSError, ValueError):
+                continue
+            if val > 0:
+                return val
+        return None
+
+    def populated(self) -> bool:
+        try:
+            return read_kv(f"{self.base}/cgroup.events").get("populated", 0) > 0
+        except (OSError, ValueError):
+            return False
+
     def job_populated(self) -> bool:
         try:
             return read_kv(f"{self.job}/cgroup.events").get("populated", 0) > 0

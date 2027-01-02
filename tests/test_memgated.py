@@ -416,3 +416,48 @@ def test_daemon_process_starts_private_and_stops_clean(tmp_path: Path) -> None:
         assert file.stat().st_mode & 0o077 == 0
         daemon.terminate()
         assert daemon.wait(timeout=10) == 0 and not file.exists()
+
+
+def test_restart_recovers_surviving_scope_and_admits_after_exit(
+    tmp_path: Path,
+) -> None:
+    scope_dir = tmp_path / unit(1)
+    scope_dir.mkdir()
+    (scope_dir / "cgroup.events").write_text("populated 1\n")
+    (scope_dir / "memory.max").write_text(f"{600 * M}\n")
+    (scope_dir / "memory.stat").write_text(f"active_anon {100 * M}\n")
+
+    avail = [900 * M]
+    sock_path = str(tmp_path / "s")
+    adm = Admission("100M", str(tmp_path), lambda: (1000 * M, avail[0]))
+    with memgated.listen(sock_path) as lsock:
+        server = memgated.Server(lsock, adm)
+        assert server._poll_timeout() == 1.0
+        c1 = Conn(sock_path)
+        st = Conn(sock_path)
+        try:
+            server.serve_once(0.1)
+            c1.send({"op": "claim", "mem": 400 * M, "unit": unit(2)})
+            server.serve_once(0.1)
+            assert c1.recv() == {"event": "queued", "position": 1}
+            assert server._poll_timeout() == 0.2
+
+            st.send({"op": "status"})
+            server.serve_once(0.1)
+            server.serve_once(0.1)
+            status = st.recv()
+            assert status["surviving"] == [{"unit": unit(1), "mem": 600 * M}]
+            assert status["unused_claims"] == 500 * M
+
+            (scope_dir / "cgroup.events").write_text("populated 0\n")
+            avail[0] = 1000 * M
+            server.serve_once(0.1)
+            assert c1.recv() == {"event": "admitted"}
+            assert server._poll_timeout() == 1.0
+        finally:
+            c1.close()
+            st.close()
+            for key in list(server.sel.get_map().values()):
+                if key.data:
+                    key.data.sock.close()
+            server.sel.close()

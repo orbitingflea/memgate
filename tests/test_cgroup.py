@@ -159,3 +159,37 @@ def test_scope_memory_pressure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
 
     monkeypatch.setattr("builtins.open", raise_opnotsupp)
     assert scope.memory_pressure() is None
+
+
+def test_scope_populated_and_memory_max(tmp_path: Path) -> None:
+    u = unit(17)
+    scope = _cgroup.Scope.parse(u, str(tmp_path))
+    assert scope is not None
+    scope_dir = tmp_path / u
+    job_dir = scope_dir / "job"
+    assert not scope.populated()
+    assert scope.memory_max() is None
+
+    scope_dir.mkdir()
+    (scope_dir / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+    (scope_dir / "memory.max").write_text(f"{64 * M}\n")
+    assert scope.populated()
+    assert scope.memory_max() == 64 * M
+
+    job_dir.mkdir()
+    (job_dir / "memory.max").write_text("max\n")
+    (scope_dir / "memory.max").write_text(f"{72 * M}\n")
+    assert scope.memory_max() == 72 * M
+
+    (job_dir / "memory.max").write_text(f"{64 * M}\n")
+    assert scope.memory_max() == 64 * M
+
+    (job_dir / "memory.max").write_text("0\n")
+    (scope_dir / "memory.max").write_text("max\n")
+    assert scope.memory_max() is None
+
+    (scope_dir / "cgroup.events").write_text("populated 0\n")
+    assert not scope.populated()
+
+    (scope_dir / "cgroup.events").write_text("populated bad\n")
+    assert not scope.populated()

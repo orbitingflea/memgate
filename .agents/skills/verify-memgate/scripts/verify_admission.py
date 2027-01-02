@@ -28,9 +28,12 @@ class SimState:
     dying: tuple[tuple[int, int, int], ...]
     head_unfit: int
     ext: int
+    surv: tuple[bool, int] = (False, 0)
 
 
-def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[str]:
+def _check_admission_profile(
+    label: str, claims: tuple[int, ...], surv_claim: int | None = None
+) -> list[str]:
     if REFUSE_GRACE <= 0 or KILL_WINDOW <= 0:
         return [
             f"[{label}] A5 BAD_TIMERS: REFUSE_GRACE={REFUSE_GRACE} KILL_WINDOW={KILL_WINDOW}"
@@ -40,8 +43,10 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
     tick = 2.0  # KILL_WINDOW=2.0 (1 tick), REFUSE_GRACE=5.0 (3 ticks)
     real_read = _cgroup.read_non_reclaimable
     real_kill = _cgroup._kill_cgroup
+    real_kv = _cgroup.read_kv
     mem_map: dict[str, int] = {}
     killed: set[str] = set()
+    surv_pop = [False]
 
     def fake_read(cg_dir: str) -> int:
         if cg_dir.endswith("/job"):
@@ -53,17 +58,24 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
 
     _cgroup.read_non_reclaimable = fake_read
     _cgroup._kill_cgroup = fake_kill
+    _cgroup.read_kv = lambda _p: {"populated": 1 if surv_pop[0] else 0}
 
     def unit(jid: int) -> str:
         return f"memrun-{jid}-0000000{jid}.scope"
 
+    surv_scope = Scope.parse(unit(9), "/fake")
+    assert surv_scope is not None
+
     def build(st: SimState, now: float = 100.0) -> tuple[Admission, dict[int, Job]]:
         mem_map.clear()
         killed.clear()
+        surv_pop[0] = st.surv[0]
         for jid, used in st.running:
             mem_map[f"/fake/{unit(jid)}"] = used
         for jid, _rem, mem in st.dying:
             mem_map[f"/fake/{unit(jid)}"] = mem
+        if st.surv[0]:
+            mem_map[surv_scope.base] = st.surv[1]
         avail = max(0, total - st.ext - sum(mem_map.values()))
         adm = Admission(
             "10M",
@@ -72,6 +84,8 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
             clock=lambda: now,
             mono_clock=lambda: now,
         )
+        if surv_claim is not None and st.surv[0]:
+            adm.surviving[surv_scope] = surv_claim
         jobs: dict[int, Job] = {}
         for jid in st.queue:
             sc = Scope.parse(unit(jid), "/fake")
@@ -99,6 +113,7 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
         die_mem: dict[int, int],
         now: float,
         ext: int,
+        surv: tuple[bool, int],
     ) -> SimState:
         q = tuple(int(j.name[1:]) for j in adm.queue)
         r = tuple(
@@ -120,9 +135,16 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
             unfit = min(3, round((now - adm.queue[0].unfit_since) / tick))
         else:
             unfit = -1
-        return SimState(q, r, d, unfit, ext)
+        return SimState(q, r, d, unfit, ext, surv)
 
-    init = SimState(queue=(), running=(), dying=(), head_unfit=-1, ext=0)
+    init = SimState(
+        queue=(),
+        running=(),
+        dying=(),
+        head_unfit=-1,
+        ext=0,
+        surv=(surv_claim is not None, 0),
+    )
     visited: set[SimState] = {init}
     parent: dict[SimState, tuple[SimState | None, str]] = {init: (None, "INIT")}
     bfs: deque[SimState] = deque([init])
@@ -151,7 +173,42 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
                 return [f"[{label}] A1 DISJOINTNESS:\n{trace(st)}"]
 
             transitions: list[tuple[str, SimState]] = []
-            for jid in range(3):
+            if surv_claim is not None and st.surv[0]:
+                adm_dup, _ = build(st)
+                try:
+                    adm_dup.submit("dup", 32 * M, surv_scope.unit, 9)
+                    return [f"[{label}] A1 DUPLICATE_SURVIVING:\n{trace(st)}"]
+                except ValueError:
+                    pass
+                used_all = st.ext + sum(run_d.values()) + sum(die_d.values())
+                if st.surv[1] == 0 and used_all + surv_claim <= total:
+                    transitions.append(
+                        (
+                            "alloc(surv)",
+                            SimState(
+                                st.queue,
+                                st.running,
+                                st.dying,
+                                st.head_unfit,
+                                st.ext,
+                                (True, surv_claim),
+                            ),
+                        )
+                    )
+                transitions.append(
+                    (
+                        "exit(surv)",
+                        SimState(
+                            st.queue,
+                            st.running,
+                            st.dying,
+                            st.head_unfit,
+                            st.ext,
+                            (False, 0),
+                        ),
+                    )
+                )
+            for jid in range(len(claims)):
                 adm, _ = build(st)
                 if jid in active:
                     try:
@@ -161,7 +218,7 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
                         pass
                 else:
                     adm.submit(f"j{jid}", claims[jid], unit(jid), jid)
-                    nxt = extract(adm, run_d, die_d, 100.0, st.ext)
+                    nxt = extract(adm, run_d, die_d, 100.0, st.ext, st.surv)
                     transitions.append((f"submit(j{jid})", nxt))
 
             for jid in list(st.queue) + list(run_d):
@@ -175,11 +232,16 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
                 new_die = dict(die_d)
                 if was_run:
                     new_die[jid] = run_d[jid]
-                nxt = extract(adm, run_d, new_die, 100.0, st.ext)
+                nxt = extract(adm, run_d, new_die, 100.0, st.ext, st.surv)
                 transitions.append((f"release(j{jid})", nxt))
 
             for jid, used in st.running:
-                used_total = st.ext + sum(run_d.values()) + sum(die_d.values())
+                used_total = (
+                    st.ext
+                    + sum(run_d.values())
+                    + sum(die_d.values())
+                    + (st.surv[1] if st.surv[0] else 0)
+                )
                 if used == 0 and used_total + claims[jid] <= total:
                     new_r = tuple(
                         sorted(
@@ -189,7 +251,14 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
                     transitions.append(
                         (
                             f"alloc(j{jid})",
-                            SimState(st.queue, new_r, st.dying, st.head_unfit, st.ext),
+                            SimState(
+                                st.queue,
+                                new_r,
+                                st.dying,
+                                st.head_unfit,
+                                st.ext,
+                                st.surv,
+                            ),
                         )
                     )
 
@@ -202,13 +271,22 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
                         (
                             f"reap(j{jid})",
                             SimState(
-                                st.queue, st.running, new_d, st.head_unfit, st.ext
+                                st.queue,
+                                st.running,
+                                new_d,
+                                st.head_unfit,
+                                st.ext,
+                                st.surv,
                             ),
                         )
                     )
 
             for new_ext in (0, 64 * M):
-                used_jobs = sum(run_d.values()) + sum(die_d.values())
+                used_jobs = (
+                    sum(run_d.values())
+                    + sum(die_d.values())
+                    + (st.surv[1] if st.surv[0] else 0)
+                )
                 if new_ext != st.ext and new_ext + used_jobs <= total:
                     transitions.append(
                         (
@@ -219,6 +297,7 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
                                 st.dying,
                                 st.head_unfit,
                                 new_ext,
+                                st.surv,
                             ),
                         )
                     )
@@ -228,9 +307,17 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
                 now = 100.0 + dt * tick
                 adm, _ = build(st, now=100.0)
                 adm.mono_clock = lambda n=now: n
+                if surv_claim is not None and not st.surv[0]:
+                    adm.surviving[surv_scope] = surv_claim
                 pre_q = list(st.queue)
                 pre_die = {jid for jid, _r, _m in st.dying}
                 decided = adm.step()
+                if (
+                    surv_claim is not None
+                    and not st.surv[0]
+                    and surv_scope in adm.surviving
+                ):
+                    return [f"[{label}] A5 SURVIVING_NOT_PRUNED:\n{trace(st)}"]
 
                 for jid in pre_die:
                     if f"/fake/{unit(jid)}" not in killed:
@@ -265,8 +352,13 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
                     return [f"[{label}] A3 FIFO_VIOLATION:\n{trace(st)}"]
 
                 if admitted:
-                    new_claims = sum(claims[j] for j in run_d) + sum(
-                        claims[j] for j in admitted
+                    surv_res = (
+                        surv_claim if (surv_claim is not None and st.surv[0]) else 0
+                    )
+                    new_claims = (
+                        sum(claims[j] for j in run_d)
+                        + sum(claims[j] for j in admitted)
+                        + surv_res
                     )
                     if new_claims + st.ext + sum(die_d.values()) + reserve > total:
                         return [f"[{label}] A2 OVER_ADMISSION:\n{trace(st)}"]
@@ -278,6 +370,7 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
                 if (
                     not st.running
                     and not st.dying
+                    and not st.surv[0]
                     and pre_q
                     and claims[pre_q[0]] + st.ext + reserve <= total
                     and pre_q[0] not in admitted
@@ -311,7 +404,7 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
                     if idx > 0 and j.unfit_since is not None:
                         return [f"[{label}] A5 STALE_UNFIT {j.name}:\n{trace(st)}"]
 
-                nxt = extract(adm, run_d, die_d, now, st.ext)
+                nxt = extract(adm, run_d, die_d, now, st.ext, st.surv)
                 transitions.append((f"step(dt={dt})", nxt))
 
             for act, nxt in transitions:
@@ -322,6 +415,7 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
     finally:
         _cgroup.read_non_reclaimable = real_read
         _cgroup._kill_cgroup = real_kill
+        _cgroup.read_kv = real_kv
 
     print(f"[admission_bfs:{label}] explored {len(visited)} reachable states, errors=0")
     return []
@@ -329,11 +423,12 @@ def _check_admission_profile(label: str, claims: tuple[int, int, int]) -> list[s
 
 def check_admission_bfs() -> list[str]:
     """Exhaustive BFS over Admission.submit/release/step for A1-A5."""
-    for label, claims in (
-        ("normal_3jobs", (48 * M, 48 * M, 32 * M)),
-        ("with_impossible", (48 * M, 32 * M, 96 * M)),
+    for label, claims, surv_claim in (
+        ("normal_3jobs", (48 * M, 48 * M, 32 * M), None),
+        ("with_impossible", (48 * M, 32 * M, 96 * M), None),
+        ("with_surviving", (48 * M, 32 * M), 48 * M),
     ):
-        if errs := _check_admission_profile(label, claims):
+        if errs := _check_admission_profile(label, claims, surv_claim):
             return errs
     return []
 

@@ -309,13 +309,13 @@ def _check_mode(mode: str) -> list[str]:
             started = (
                 (st.cg == "base_only") if mode == "plain" else (st.cg == "split_capped")
             )
-            next_pc = "drain_wait" if started else "read_peak"
+            next_pc = "drain_wait" if started else "read_events"
             nxt_list.append(
                 ("launch:read_capped", replace(st, pc=next_pc, started=started))
             )
         elif st.pc == "drain_wait":
             if not _job_populated(st):
-                nxt_list.append(("launch:drain_empty", replace(st, pc="read_peak")))
+                nxt_list.append(("launch:drain_empty", replace(st, pc="read_events")))
             else:
                 nxt_list.append(
                     ("launch:drain_expired", replace(st, pc="drain_term_sig"))
@@ -328,7 +328,17 @@ def _check_mode(mode: str) -> list[str]:
         elif st.pc == "drain_term_kill":
             new_bg = "dead" if st.bg in ("polite", "ignore_term") else st.bg
             nxt_list.append(
-                ("drain:kill_and_wait_empty", replace(st, pc="read_peak", bg=new_bg))
+                ("drain:kill_and_wait_empty", replace(st, pc="read_events", bg=new_bg))
+            )
+        elif st.pc == "read_events":
+            oom = (
+                st.oom_in_cg
+                if st.cg in ("base_only", "split_capped", "split_uncapped")
+                else False
+            )
+            next_pc = "read_peak" if mode == "stats" and st.started else "kill_keeper"
+            nxt_list.append(
+                ("launch:read_events", replace(st, pc=next_pc, oom_read=oom))
             )
         elif st.pc == "read_peak":
             peak = (
@@ -337,17 +347,10 @@ def _check_mode(mode: str) -> list[str]:
                 else None
             )
             nxt_list.append(
-                ("launch:read_peak", replace(st, pc="read_oom", peak_read=peak))
+                ("launch:read_peak", replace(st, pc="read_pressure", peak_read=peak))
             )
-        elif st.pc == "read_oom":
-            oom = (
-                st.oom_in_cg
-                if st.cg in ("base_only", "split_capped", "split_uncapped")
-                else False
-            )
-            nxt_list.append(
-                ("launch:read_oom", replace(st, pc="kill_keeper", oom_read=oom))
-            )
+        elif st.pc == "read_pressure":
+            nxt_list.append(("launch:read_pressure", replace(st, pc="kill_keeper")))
         elif st.pc == "kill_keeper":
             new_keep = "dead" if st.keeper == "alive" else st.keeper
             nxt_list.append(

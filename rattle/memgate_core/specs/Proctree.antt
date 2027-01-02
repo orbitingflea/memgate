@@ -15,28 +15,6 @@ abbrev pub is_live_spec : Bool → ℕ → Bool → Bool
 is_live_spec leader_zombie threads has_live_sibling =
   cond leader_zombie (ltb 1 threads && has_live_sibling) true
 
-abbrev pub vma_live_anon_hi_base : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
-vma_live_anon_hi_base rss pss anon_rss sc lazy =
-  let pss_ub = cond (ltb pss rss) (pss + 1) pss in
-  min (min (min anon_rss pss_ub) (anon_rss - lazy)) (pss_ub - (lazy - sc))
-
-abbrev pub vma_live_anon_hi_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Option ℕ → ℕ → ℕ
-vma_live_anon_hi_spec rss pss anon_rss sc pc pss_dirty lazy =
-  let pss_ub = cond (ltb pss rss) (pss + 1) pss in
-  let hi0 = min anon_rss pss_ub in
-  cond (eqb anon_rss 0) 0
-    (cond (eqb lazy 0 || not (eqb anon_rss rss)) hi0
-      (let base = vma_live_anon_hi_base rss pss anon_rss sc lazy in
-       elim pss_dirty [
-         None ↦ base
-       | Some pd ↦
-           let clean_total = min (sc + pc) U64_MAX in
-           let dirty_rss = anon_rss - clean_total in
-           let pd_ub = cond (ltb pd dirty_rss) (pd + 1) pd in
-           let clean_live = clean_total - lazy in
-           min base (min (pd_ub + clean_live) U64_MAX)
-       ]))
-
 abbrev pub smaps_bound_rss : ℕ → Option ℕ → ℕ → ℕ
 smaps_bound_rss acc None _ = acc
 smaps_bound_rss acc (Some anon_rss) lazy = min acc (anon_rss - lazy)
@@ -45,23 +23,18 @@ abbrev pub smaps_bound_sc : ℕ → ℕ → Option ℕ → ℕ → ℕ
 smaps_bound_sc acc _ None _ = acc
 smaps_bound_sc acc anon (Some shared_clean) lazy = min acc (anon - (lazy - shared_clean))
 
-abbrev pub smaps_bound_smaps : ℕ → Option ℕ → ℕ
-smaps_bound_smaps acc None = acc
-smaps_bound_smaps acc (Some smaps_hi) = min acc smaps_hi
-
-abbrev pub smaps_adj_anon : ℕ → Option ℕ → Option ℕ → Option ℕ → ℕ → ℕ
-smaps_adj_anon anon anon_rss shared_clean smaps_hi lazy =
+abbrev pub smaps_adj_anon : ℕ → Option ℕ → Option ℕ → ℕ → ℕ
+smaps_adj_anon anon anon_rss shared_clean lazy =
   cond (ltb 0 lazy)
-    (smaps_bound_smaps
-      (smaps_bound_sc (smaps_bound_rss anon anon_rss lazy) anon shared_clean lazy)
-      smaps_hi)
+    (max (anon - lazy)
+      (smaps_bound_sc (smaps_bound_rss anon anon_rss lazy) anon shared_clean lazy))
     anon
 
-abbrev pub smaps_pss_spec : Option ℕ → Option ℕ → Option ℕ → Option ℕ → Option ℕ → ℕ → Option ℕ
-smaps_pss_spec None _ _ _ _ _ = None
-smaps_pss_spec (Some _) None _ _ _ _ = None
-smaps_pss_spec (Some anon) (Some shmem) anon_rss shared_clean smaps_hi lazy =
-  let net_kb = smaps_adj_anon anon anon_rss shared_clean smaps_hi lazy + shmem in
+abbrev pub smaps_pss_spec : Option ℕ → Option ℕ → Option ℕ → Option ℕ → ℕ → Option ℕ
+smaps_pss_spec None _ _ _ _ = None
+smaps_pss_spec (Some _) None _ _ _ = None
+smaps_pss_spec (Some anon) (Some shmem) anon_rss shared_clean lazy =
+  let net_kb = smaps_adj_anon anon anon_rss shared_clean lazy + shmem in
   cond (ltb MAX_KB net_kb) (Some U64_MAX) (Some (net_kb * 1024))
 
 abbrev pub smaps_pss_lower_spec : Option ℕ → Option ℕ → ℕ → Option ℕ

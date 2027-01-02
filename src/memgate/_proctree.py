@@ -107,27 +107,6 @@ def _read_smaps_rollup(pid: int) -> bytes:
         raise
 
 
-def _scan_smaps_live_anon_hi(pid: int) -> int | None:
-    def scan(path: str) -> int | None:
-        with open(path, "rb") as f:
-            return _parse_smaps_live_anon_hi(f)
-
-    try:
-        return scan(f"/proc/{pid}/smaps")
-    except ProcessLookupError:
-        try:
-            tids = _other_tids(pid)
-        except OSError:
-            return None
-        for tid in tids:
-            with contextlib.suppress(OSError, ValueError):
-                if (parsed := scan(f"/proc/{pid}/task/{tid}/smaps")) is not None:
-                    return parsed
-        return None
-    except (OSError, ValueError):
-        return None
-
-
 def _read_environ(pid: str) -> bytes:
     try:
         raw = read_bytes(f"/proc/{pid}/environ")
@@ -217,73 +196,6 @@ class _Rollup(NamedTuple):
     sc: int | None
 
 
-def _vma_live_anon_hi(
-    rss: int,
-    pss: int,
-    anon_rss: int,
-    sc: int,
-    pc: int,
-    pss_dirty: int | None,
-    lazy: int,
-) -> int:
-    if anon_rss <= 0:
-        return 0
-    pss_ub = pss + (1 if pss < rss else 0)
-    hi = min(anon_rss, pss_ub)
-    if lazy <= 0 or anon_rss != rss:
-        return hi
-    hi = min(hi, max(0, anon_rss - lazy), max(0, pss_ub - max(0, lazy - sc)))
-    if pss_dirty is not None:
-        dirty_rss = max(0, anon_rss - (sc + pc))
-        pss_dirty_ub = pss_dirty + (1 if pss_dirty < dirty_rss else 0)
-        clean_live = max(0, sc + pc - lazy)
-        hi = min(hi, pss_dirty_ub + clean_live)
-    return hi
-
-
-def _parse_smaps_live_anon_hi(lines: Iterable[bytes]) -> int | None:
-    saw_vma = False
-    live_anon_hi = 0
-    rss = pss = anon_rss = sc = pc = pss_dirty = None
-    lazy = 0
-
-    def finish() -> bool:
-        nonlocal live_anon_hi
-        if not saw_vma:
-            return True
-        if rss is None or pss is None or anon_rss is None or sc is None or pc is None:
-            return False
-        live_anon_hi += _vma_live_anon_hi(rss, pss, anon_rss, sc, pc, pss_dirty, lazy)
-        return True
-
-    for line in lines:
-        if line.startswith(b"Size:"):
-            if not finish():
-                return None
-            saw_vma = True
-            rss = pss = anon_rss = sc = pc = pss_dirty = None
-            lazy = 0
-        elif not saw_vma:
-            continue
-        elif line.startswith(b"Rss:"):
-            rss = int(line.split()[1])
-        elif line.startswith(b"Pss:"):
-            pss = int(line.split()[1])
-        elif line.startswith(b"Pss_Dirty:"):
-            pss_dirty = int(line.split()[1])
-        elif line.startswith(b"Shared_Clean:"):
-            sc = int(line.split()[1])
-        elif line.startswith(b"Private_Clean:"):
-            pc = int(line.split()[1])
-        elif line.startswith(b"Anonymous:"):
-            anon_rss = int(line.split()[1])
-        elif line.startswith(b"LazyFree:"):
-            lazy = int(line.split()[1])
-    if not saw_vma or not finish():
-        return None
-    return live_anon_hi
-
-
 def _parse_rollup(raw: bytes) -> _Rollup | None:
     buf = b"\n" + raw + b"\n"
     anon = find_int(buf, b"\nPss_Anon:")
@@ -299,7 +211,7 @@ def _parse_rollup(raw: bytes) -> _Rollup | None:
     )
 
 
-def _rollup_bounds(r: _Rollup, smaps_anon_hi: int | None = None) -> tuple[int, int]:
+def _rollup_bounds(r: _Rollup) -> tuple[int, int]:
     if r.lazy <= 0:
         exact = max(0, r.anon + r.shmem) * 1024
         return exact, exact
@@ -309,11 +221,8 @@ def _rollup_bounds(r: _Rollup, smaps_anon_hi: int | None = None) -> tuple[int, i
         hi_anon = min(hi_anon, max(0, r.anon_rss - r.lazy))
     if r.sc is not None:
         hi_anon = min(hi_anon, max(0, r.anon - max(0, r.lazy - r.sc)))
-    if smaps_anon_hi is not None:
-        hi_anon = min(hi_anon, max(0, smaps_anon_hi))
-    lo = max(0, lo_anon + r.shmem) * 1024
-    hi = max(0, hi_anon + r.shmem) * 1024
-    return min(lo, hi), hi
+    hi_anon = max(lo_anon, hi_anon)
+    return max(0, lo_anon + r.shmem) * 1024, max(0, hi_anon + r.shmem) * 1024
 
 
 def _parse_smaps_pss(raw: bytes) -> int | None:
@@ -363,13 +272,7 @@ def _pid_non_reclaimable_bounds(
     pid: int, procs: Mapping[int, Process]
 ) -> tuple[int, int]:
     r = _read_rollup_or_fallback(pid, procs)
-    if not isinstance(r, _Rollup):
-        return r
-    bounds = _rollup_bounds(r)
-    if bounds[0] >= bounds[1]:
-        return bounds
-    smaps_anon_hi = _scan_smaps_live_anon_hi(pid)
-    return bounds if smaps_anon_hi is None else _rollup_bounds(r, smaps_anon_hi)
+    return _rollup_bounds(r) if isinstance(r, _Rollup) else r
 
 
 def _pid_non_reclaimable(pid: int, procs: Mapping[int, Process]) -> int:

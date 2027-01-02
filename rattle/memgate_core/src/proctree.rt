@@ -28,70 +28,19 @@ pub fn is_live_process(leader_zombie: bool, threads: u64, has_live_sibling: bool
     }
 }
 
-/// Sound upper bound on live anonymous PSS (in KiB) for a single VMA from /proc/PID/smaps,
-/// accounting for Linux's independent floor-to-KiB truncation of Pss and Pss_Dirty.
-#[total]
-pub fn vma_live_anon_hi(
-    rss_kb: u64,
-    pss_kb: u64,
-    anon_rss_kb: u64,
-    shared_clean_kb: u64,
-    private_clean_kb: u64,
-    pss_dirty_kb: Option<u64>,
-    lazy_free_kb: u64,
-) -> u64
-    ensures {
-        result ≡ pt.vma_live_anon_hi_spec rss_kb pss_kb anon_rss_kb shared_clean_kb private_clean_kb pss_dirty_kb lazy_free_kb
-    }
-{
-    if anon_rss_kb == 0 {
-        return 0;
-    }
-    let pss_ub = if pss_kb < rss_kb { pss_kb + 1 } else { pss_kb };
-    let mut hi = if anon_rss_kb < pss_ub { anon_rss_kb } else { pss_ub };
-    if lazy_free_kb == 0 || anon_rss_kb != rss_kb {
-        return hi;
-    }
-    let from_rss = sat_sub(anon_rss_kb, lazy_free_kb);
-    if from_rss < hi {
-        hi = from_rss;
-    }
-    let priv_lazy = sat_sub(lazy_free_kb, shared_clean_kb);
-    let from_sc = sat_sub(pss_ub, priv_lazy);
-    if from_sc < hi {
-        hi = from_sc;
-    }
-    if let Some(pss_dirty) = pss_dirty_kb {
-        let clean_total = sat_add(shared_clean_kb, private_clean_kb);
-        let dirty_rss = sat_sub(anon_rss_kb, clean_total);
-        let pss_dirty_ub = if pss_dirty < dirty_rss {
-            pss_dirty + 1
-        } else {
-            pss_dirty
-        };
-        let clean_live = sat_sub(clean_total, lazy_free_kb);
-        let from_dirty = sat_add(pss_dirty_ub, clean_live);
-        if from_dirty < hi {
-            hi = from_dirty;
-        }
-    }
-    hi
-}
-
-/// Sound upper bound on non-reclaimable bytes from smaps_rollup plus optional
-/// per-VMA live anonymous PSS upper bound (all in KiB). Missing Pss_Anon or
-/// Pss_Shmem yields None so callers fall back to RSS (memgate #90).
+/// Sound upper bound on non-reclaimable bytes from a single smaps_rollup read
+/// (all inputs in KiB). Missing Pss_Anon or Pss_Shmem yields None so callers
+/// fall back to RSS (memgate #90).
 #[total]
 pub fn parse_smaps_pss_bytes(
     pss_anon_kb: Option<u64>,
     pss_shmem_kb: Option<u64>,
     anon_rss_kb: Option<u64>,
     shared_clean_kb: Option<u64>,
-    smaps_anon_hi_kb: Option<u64>,
     lazy_free_kb: u64,
 ) -> Option<u64>
     ensures {
-        result ≡ pt.smaps_pss_spec pss_anon_kb pss_shmem_kb anon_rss_kb shared_clean_kb smaps_anon_hi_kb lazy_free_kb
+        result ≡ pt.smaps_pss_spec pss_anon_kb pss_shmem_kb anon_rss_kb shared_clean_kb lazy_free_kb
     }
 {
     let anon = match pss_anon_kb {
@@ -104,6 +53,7 @@ pub fn parse_smaps_pss_bytes(
     };
     let mut adj = anon;
     if lazy_free_kb > 0 {
+        let lo = sat_sub(anon, lazy_free_kb);
         if let Some(anon_rss) = anon_rss_kb {
             let non_lazy_rss = sat_sub(anon_rss, lazy_free_kb);
             if non_lazy_rss < adj {
@@ -117,10 +67,8 @@ pub fn parse_smaps_pss_bytes(
                 adj = sc_bound;
             }
         }
-        if let Some(smaps_hi) = smaps_anon_hi_kb {
-            if smaps_hi < adj {
-                adj = smaps_hi;
-            }
+        if adj < lo {
+            adj = lo;
         }
     }
     let net_kb = sat_add(adj, shmem);
@@ -225,7 +173,7 @@ pub fn descendants(roots: &[u64], procs: &[ProcEntry]) -> Vec<u64>
 mod tests {
     use super::{
         ProcEntry, descendants, effective_non_reclaimable, is_live_process,
-        parse_smaps_pss_bytes, parse_smaps_pss_lower_bytes, vma_live_anon_hi,
+        parse_smaps_pss_bytes, parse_smaps_pss_lower_bytes,
     };
 
     #[test]
@@ -240,48 +188,39 @@ mod tests {
     #[test]
     fn smaps_pss_requires_both_fields_and_saturates() {
         assert!(matches!(
-            parse_smaps_pss_bytes(None, Some(10), Some(10), Some(0), None, 0),
+            parse_smaps_pss_bytes(None, Some(10), Some(10), Some(0), 0),
             None
         ));
         assert!(matches!(
-            parse_smaps_pss_bytes(Some(10), None, Some(10), Some(0), None, 0),
+            parse_smaps_pss_bytes(Some(10), None, Some(10), Some(0), 0),
             None
         ));
         assert!(matches!(
-            parse_smaps_pss_bytes(Some(10), Some(20), Some(10), Some(0), None, 5),
+            parse_smaps_pss_bytes(Some(10), Some(20), Some(10), Some(0), 5),
             Some(25600)
         ));
         assert!(matches!(
-            parse_smaps_pss_bytes(Some(30), Some(5), Some(65), Some(40), None, 40),
-            Some(30720)
-        ));
-        assert_eq!(vma_live_anon_hi(100, 60, 100, 0, 20, Some(40), 20), 41);
-        assert_eq!(vma_live_anon_hi(100, 60, 100, 0, 20, None, 20), 41);
-        assert_eq!(vma_live_anon_hi(80, 40, 80, 40, 0, Some(20), 40), 21);
-        assert_eq!(vma_live_anon_hi(70, 50, 70, 40, 30, Some(0), 40), 30);
-        assert_eq!(vma_live_anon_hi(8, 1, 8, 4, 0, Some(0), 4), 1);
-        assert!(matches!(
-            parse_smaps_pss_bytes(Some(60), Some(20), Some(100), Some(20), Some(41), 20),
-            Some(62464)
-        ));
-        assert!(matches!(
-            parse_smaps_pss_bytes(Some(50), Some(0), Some(70), Some(40), Some(30), 40),
+            parse_smaps_pss_bytes(Some(30), Some(5), Some(65), Some(40), 40),
             Some(30720)
         ));
         assert!(matches!(
-            parse_smaps_pss_lower_bytes(Some(60), Some(20), 20),
-            Some(61440)
+            parse_smaps_pss_bytes(Some(60), Some(20), Some(100), Some(10), 40),
+            Some(51200)
+        ));
+        assert!(matches!(
+            parse_smaps_pss_lower_bytes(Some(60), Some(20), 40),
+            Some(40960)
         ));
         assert!(matches!(
             parse_smaps_pss_lower_bytes(Some(50), Some(0), 40),
             Some(10240)
         ));
         assert!(matches!(
-            parse_smaps_pss_bytes(Some(10), Some(20), Some(10), Some(0), None, 50),
+            parse_smaps_pss_bytes(Some(10), Some(20), Some(10), Some(0), 50),
             Some(20480)
         ));
         assert!(matches!(
-            parse_smaps_pss_bytes(Some(30), Some(5), None, None, None, 40),
+            parse_smaps_pss_bytes(Some(30), Some(5), None, None, 40),
             Some(35840)
         ));
         assert!(matches!(
@@ -290,7 +229,6 @@ mod tests {
                 Some(1),
                 Some(u64::MAX),
                 Some(0),
-                None,
                 u64::MAX
             ),
             Some(1024)

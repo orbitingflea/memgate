@@ -119,20 +119,20 @@ def test_proctree_descendants_matches_rattle_on_random_and_cyclic_graphs() -> No
 
 def test_proctree_smaps_pss_matches_rattle(monkeypatch: pytest.MonkeyPatch) -> None:
     cases = [
-        (4096, None, None, None, None, None, 0),
-        (4096, 10, None, 10, 0, None, 0),
-        (4096, None, 10, 10, 0, None, 0),
-        (4096, 10, 20, 10, 0, None, 5),
-        (4096, 30, 5, 65, 40, None, 40),
-        (4096, 60, 20, 100, 20, 41, 20),
-        (4096, 50, 0, 70, 40, 30, 40),
-        (4096, 10, 20, 10, 0, None, 50),
-        (4096, 30, 5, None, None, None, 40),
-        (0, 0, 0, 0, 0, None, 0),
+        (4096, None, None, None, None, 0),
+        (4096, 10, None, 10, 0, 0),
+        (4096, None, 10, 10, 0, 0),
+        (4096, 10, 20, 10, 0, 5),
+        (4096, 30, 5, 65, 40, 40),
+        (4096, 60, 20, 100, 10, 40),
+        (4096, 50, 0, 70, 40, 40),
+        (4096, 10, 20, 10, 0, 50),
+        (4096, 30, 5, None, None, 40),
+        (0, 0, 0, 0, 0, 0),
     ]
     cmds, expected = [], []
     fields = ("Pss_Anon", "Pss_Shmem", "Anonymous", "Shared_Clean")
-    for rss, anon, shmem, anon_rss, sc, smaps_hi, lazy in cases:
+    for rss, anon, shmem, anon_rss, sc, lazy in cases:
         opts = (anon, shmem, anon_rss, sc)
         lines = ["0-1 ---p 0 0:0 0 [rollup]"] + [
             f"{k}: {v} kB" for k, v in zip(fields, opts) if v is not None
@@ -141,11 +141,8 @@ def test_proctree_smaps_pss_matches_rattle(monkeypatch: pytest.MonkeyPatch) -> N
             lines.append(f"LazyFree: {lazy} kB")
         payload = ("\n".join(lines) + "\n").encode()
         monkeypatch.setattr(_proctree, "_read_smaps_rollup", lambda _p, b=payload: b)
-        monkeypatch.setattr(
-            _proctree, "_scan_smaps_live_anon_hi", lambda _p, s=smaps_hi: s
-        )
         expected.append(_proctree.non_reclaimable({1}, {1: Process(0, False, rss)}))
-        toks = " ".join("-" if v is None else str(v) for v in (*opts, smaps_hi))
+        toks = " ".join("-" if v is None else str(v) for v in opts)
         cmds.append(f"PSS {rss} {toks} {lazy}")
 
     assert [int(x) for x in _run_engine(cmds)] == expected

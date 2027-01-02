@@ -155,6 +155,97 @@ def test_watchdog_admission_counts_tagged_processes(
     job[1].wait(timeout=5)
 
 
+ZOMBIE_LEADER = """
+import ctypes, sys, threading, time
+mb = int(sys.argv[1])
+ready = threading.Event()
+def worker():
+    buf = bytearray(mb << 20)
+    for i in range(0, len(buf), 4096):
+        buf[i] = 1
+    ready.set()
+    time.sleep(60)
+threading.Thread(target=worker).start()
+ready.wait()
+print("ready", flush=True)
+ctypes.CDLL(None).pthread_exit(None)
+"""
+
+
+def test_zombie_leader_with_live_worker_thread_is_measured_and_killed() -> None:
+    job = TaggedJob(unit(os.getpid()), os.getpid())
+    env = {**os.environ, "MEMRUN_JOB": job.unit}
+    cmd = [sys.executable, "-c", ZOMBIE_LEADER, "30"]
+    with running(cmd, env=env, text=True, stdout=subprocess.PIPE) as proc:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "ready"
+        _wait_until(
+            lambda: b"\nState:\tZ" in _proctree.read_bytes(f"/proc/{proc.pid}/status")
+        )
+        procs = _proctree.processes()
+        assert proc.pid in procs
+        assert not procs[proc.pid].zombie
+        assert procs[proc.pid].rss > 20 * M
+        assert _proctree.non_reclaimable({proc.pid}, procs) > 20 * M
+        assert job.non_reclaimable() > 20 * M
+        job.kill()
+        assert proc.wait(timeout=5) == -9
+        assert job.non_reclaimable() == 0
+
+
+ZOMBIE_LEADER_GROW = """
+import ctypes, os, sys, threading, time
+mb = int(sys.argv[1])
+def worker():
+    pid = os.getpid()
+    while b"\\nState:\\tZ" not in open(f"/proc/{pid}/status", "rb").read():
+        time.sleep(0.01)
+    buf = bytearray(mb << 20)
+    for i in range(0, len(buf), 4096):
+        buf[i] = 1
+    time.sleep(60)
+threading.Thread(target=worker).start()
+ctypes.CDLL(None).pthread_exit(None)
+"""
+
+
+def test_watchdog_enforces_limit_when_leader_thread_exits() -> None:
+    runner = (
+        "import sys; from memgate import _watchdog; "
+        f"sys.exit(_watchdog.launch({48 * M}, {unit(os.getpid())!r}, sys.argv[1:]))"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", runner, sys.executable, "-c", ZOMBIE_LEADER_GROW, "96"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert res.returncode == 99
+    assert "MemoryMax" in res.stderr
+
+
+def test_read_environ_falls_back_on_empty_or_exiting_sibling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payloads: dict[str, bytes | Exception] = {
+        "/proc/100/environ": b"",
+        "/proc/100/status": b"Name:\tapp\nState:\tZ (zombie)\nThreads:\t3\n",
+        "/proc/100/task/101/environ": PermissionError(),
+        "/proc/100/task/102/environ": b"MEMRUN_JOB=job-1-deadbeef.scope\0",
+    }
+
+    def fake_read(path: str) -> bytes:
+        val = payloads[path]
+        if isinstance(val, Exception):
+            raise val
+        return val
+
+    monkeypatch.setattr(_proctree, "read_bytes", fake_read)
+    monkeypatch.setattr(_proctree, "_other_tids", lambda _pid: ["101", "102"])
+    assert _proctree._read_environ("100") == b"MEMRUN_JOB=job-1-deadbeef.scope\0"
+
+
 @pytest.mark.skipif(not _proctree._pidfd_supported(), reason="needs pidfd")
 def test_tagged_job_kill_ignores_reused_root_pid(
     monkeypatch: pytest.MonkeyPatch,

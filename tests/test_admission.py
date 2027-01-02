@@ -187,7 +187,7 @@ def test_status_times_survive_a_wall_clock_jump(host: Host) -> None:
     j1 = {"name": "j1", "mem": 600 * M, "unit": unit(1)}
     j2 = {"name": "j2", "mem": 400 * M, "unit": unit(2)}
     then = host.wall - 10
-    assert st["running"] == [{**j1, "queued_at": then, "started_at": then}]
+    assert st["running"] == [{**j1, "queued_at": then, "started_at": then, "used": 0}]
     assert st["queued"] == [{**j2, "queued_at": then, "started_at": None}]
 
 
@@ -476,7 +476,7 @@ def test_surviving_scope_prevents_over_admission_and_false_refusal(
     assert j2.unfit_since is None
 
     st = adm.status()
-    assert st["surviving"] == [{"unit": unit(1), "mem": 600 * M}]
+    assert st["surviving"] == [{"unit": unit(1), "mem": 600 * M, "used": 550 * M}]
     assert st["unused_claims"] == 50 * M
     assert st["max_claim"] == 900 * M
 
@@ -541,3 +541,48 @@ def test_watchdog_mode_skips_cgroup_recovery(tmp_path: Path) -> None:
     assert not adm.surviving
     adm.recover()
     assert not adm.surviving
+
+
+def test_status_reports_per_job_used_memory_without_extra_reads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _make_scope(tmp_path, 9, 200 * M, 40 * M)
+    adm = Admission("100M", str(tmp_path), lambda: (1000 * M, 960 * M))
+    j1 = adm.submit("plain", 300 * M, unit(1), 1)
+    j2 = adm.submit("split", 400 * M, unit(2), 2)
+    assert [ev["event"] for _, ev in adm.step()] == ["admitted", "admitted"]
+    adm.submit("waiting", 400 * M, unit(3), 3)
+    write_stat(tmp_path / unit(1), 120 * M)
+    write_stat(tmp_path / unit(2), 208 * M)
+    write_stat(tmp_path / unit(2) / "job", 200 * M)
+
+    seen: list[str] = []
+    real_read = _cgroup.read_non_reclaimable
+
+    def spy(cg_dir: str) -> int:
+        seen.append(cg_dir)
+        return real_read(cg_dir)
+
+    monkeypatch.setattr(_cgroup, "read_non_reclaimable", spy)
+    st = adm.status()
+    assert [(j["name"], j["mem"], j["used"]) for j in st["running"]] == [
+        ("plain", 300 * M, 120 * M),
+        ("split", 400 * M, 200 * M),
+    ]
+    assert st["surviving"] == [{"unit": unit(9), "mem": 200 * M, "used": 40 * M}]
+    assert "used" not in st["queued"][0]
+    active = [*st["running"], *st["surviving"]]
+    assert sum(max(0, j["mem"] - j["used"]) for j in active) == st["unused_claims"]
+    assert seen.count(str(tmp_path / unit(1))) == 2
+    assert seen.count(str(tmp_path / unit(2) / "job")) == 2
+    assert seen.count(str(tmp_path / unit(9))) == 2
+    assert j1 in adm.running and j2 in adm.running
+
+
+def test_status_used_matches_bracketed_min_on_growing_job(host: Host) -> None:
+    host.run(1, 600)
+    host.avail = 600 * M
+    host.on_limits = lambda: write_stat(host.scope(1), 400 * M)
+    st = host.admission.status()
+    assert st["running"][0]["used"] == 0
+    assert st["unused_claims"] == 600 * M

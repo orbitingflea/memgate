@@ -50,8 +50,10 @@ def _watchdog_server(tmp_path: Path, limit_mb: int) -> Generator[str]:
     cap = limit_mb * M
     admission = Admission("0%", str(tmp_path), lambda: (cap, cap), watchdog=True)
     stop = threading.Event()
-    with memgated.listen(sock) as lsock:
-        server = memgated.Server(lsock, admission)
+    with (
+        memgated.listen(sock) as lsock,
+        memgated.Server(lsock, admission) as server,
+    ):
 
         def serve() -> None:
             while not stop.is_set():
@@ -64,10 +66,6 @@ def _watchdog_server(tmp_path: Path, limit_mb: int) -> Generator[str]:
         finally:
             stop.set()
             thread.join(timeout=5)
-            for key in list(server.sel.get_map().values()):
-                if key.data:
-                    key.data.sock.close()
-            server.sel.close()
 
 
 def test_wait_timeout_cancels_queued_job_and_unblocks_fifo_follower(

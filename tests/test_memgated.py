@@ -28,19 +28,16 @@ def open_server(
     path = str(tmp_path / "s")
     admission = Admission("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
     conns: list[Conn] = []
-    with memgated.listen(path) as lsock:
-        assert lsock.getblocking()
-        server = memgated.Server(lsock, admission)
+    with (
+        memgated.listen(path) as lsock,
+        memgated.Server(lsock, admission) as server,
+    ):
         assert not lsock.getblocking()
         try:
             yield server, path, conns
         finally:
             for conn in conns:
                 conn.close()
-            for key in list(server.sel.get_map().values()):
-                if key.data:
-                    key.data.sock.close()
-            server.sel.close()
 
 
 @pytest.fixture
@@ -436,8 +433,10 @@ def test_restart_recovers_surviving_scope_and_admits_after_exit(
     avail = [900 * M]
     sock_path = str(tmp_path / "s")
     adm = Admission("100M", str(tmp_path), lambda: (1000 * M, avail[0]))
-    with memgated.listen(sock_path) as lsock:
-        server = memgated.Server(lsock, adm)
+    with (
+        memgated.listen(sock_path) as lsock,
+        memgated.Server(lsock, adm) as server,
+    ):
         assert server._poll_timeout() == 1.0
         c1 = Conn(sock_path)
         st = Conn(sock_path)
@@ -465,7 +464,27 @@ def test_restart_recovers_surviving_scope_and_admits_after_exit(
         finally:
             c1.close()
             st.close()
-            for key in list(server.sel.get_map().values()):
-                if key.data:
-                    key.data.sock.close()
-            server.sel.close()
+
+
+def test_server_close_releases_client_sockets_and_clears_claim_buf(
+    tmp_path: Path,
+) -> None:
+    path = str(tmp_path / "s")
+    admission = Admission("100M", str(tmp_path), lambda: (1000 * M, 1000 * M))
+    with memgated.listen(path) as lsock:
+        assert lsock.getblocking()
+        with memgated.Server(lsock, admission) as server:
+            assert not lsock.getblocking()
+            c = Conn(path)
+            try:
+                c.send({"op": "claim", "mem": 64 * M, "unit": unit(1), "name": "a"})
+                server.serve_once(0.1)
+                server.serve_once(0.1)
+                assert c.recv() == {"event": "admitted"}
+                client = next(iter(server.claimants.values()))
+                assert client.buf == b""
+                server.close()
+                server.close()
+                assert client.sock.fileno() == -1
+            finally:
+                c.close()

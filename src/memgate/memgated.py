@@ -20,7 +20,7 @@ import socket
 import sys
 from collections.abc import Generator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 from memgate._admission import Admission, Job
 from memgate._proctree import smaps_rollup_supported
@@ -54,6 +54,19 @@ class Server:
         self.claimants: dict[Job, Client] = {}
         self.sel = selectors.DefaultSelector()
         self.sel.register(lsock, selectors.EVENT_READ)
+
+    def close(self) -> None:
+        if (mapping := self.sel.get_map()) is not None:
+            for key in list(mapping.values()):
+                if key.data is not None:
+                    key.data.sock.close()
+        self.sel.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     def _poll_timeout(self) -> float:
         if self.admission.dying:
@@ -123,7 +136,7 @@ class Server:
                 if msg.get("op") == "claim":
                     name, unit = str(msg.get("name") or ""), str(msg.get("unit"))
                     job = self.admission.submit(name, msg.get("mem"), unit, client.pid)
-                    client.job, self.claimants[job] = job, client
+                    client.job, client.buf, self.claimants[job] = job, b"", client
                     return job
                 if msg.get("op") == "status":
                     status = json.dumps(self.admission.status()) + "\n"
@@ -209,9 +222,13 @@ def main(argv: Sequence[str]) -> int:
         resource.setrlimit(resource.RLIMIT_NOFILE, (max_files, max_files))
     os.umask(0o077)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
-    with contextlib.suppress(KeyboardInterrupt), listen(path) as lsock:
+    with (
+        contextlib.suppress(KeyboardInterrupt),
+        listen(path) as lsock,
+        Server(lsock, Admission(a.reserve, SLICE, watchdog=a.watchdog)) as server,
+    ):
         print(f"memgated listening on {path}", flush=True)
-        Server(lsock, Admission(a.reserve, SLICE, watchdog=a.watchdog)).serve_forever()
+        server.serve_forever()
     return 0
 
 

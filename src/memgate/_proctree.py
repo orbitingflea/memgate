@@ -211,6 +211,17 @@ def smaps_rollup_supported() -> bool:
         return False
 
 
+def _job_pids(
+    tagged: set[int],
+    children: Mapping[int, list[int]],
+    procs: Mapping[int, Process],
+    *roots: int,
+) -> set[int]:
+    return (
+        tagged | _descendants_from_children({*roots, *tagged}, children)
+    ) & procs.keys()
+
+
 def _pid_non_reclaimable(pid: int, procs: Mapping[int, Process]) -> int:
     try:
         raw = _read_smaps_rollup(pid)
@@ -296,8 +307,8 @@ class TaggedJob(NamedTuple):
 
     def _measure(self, *roots: int) -> int:
         tagged, procs = self._tagged(), processes()
-        job = tagged | descendants({*roots, *tagged}, procs)
-        return non_reclaimable(job & procs.keys(), procs)
+        pids = _job_pids(tagged, _children(procs), procs, *roots)
+        return non_reclaimable(pids, procs)
 
     def non_reclaimable(self) -> int:
         return self._measure()
@@ -306,15 +317,11 @@ class TaggedJob(NamedTuple):
         used = self._measure(self.memrun)
         return used, used
 
-    def _kill_with(
+    def _kill_pidfd_tree(
         self,
         tagged: set[int],
         children: Mapping[int, list[int]],
-        use_pidfd: bool,
     ) -> None:
-        if not use_pidfd:
-            kill(tagged | _descendants_from_children(tagged, children))
-            return
         tag = self._tag()
         seen: set[int] = set()
         stack: list[tuple[int, int, int, Iterator[int]]] = []
@@ -358,8 +365,11 @@ class TaggedJob(NamedTuple):
     def kill(self) -> None:
         if not (tagged := self._tagged()):
             return
-        use_pidfd = _pidfd_supported()
-        self._kill_with(tagged, _children(processes()), use_pidfd)
+        children = _children(processes())
+        if not _pidfd_supported():
+            kill(tagged | _descendants_from_children(tagged, children))
+            return
+        self._kill_pidfd_tree(tagged, children)
 
 
 def sample_jobs(
@@ -374,9 +384,8 @@ def sample_jobs(
     children = _children(procs)
     pid_cache: dict[int, int] = {}
 
-    def measure(tagged: set[int], extra_root: int | None = None) -> int:
-        roots = tagged if extra_root is None else {*tagged, extra_root}
-        pids = (tagged | _descendants_from_children(roots, children)) & procs.keys()
+    def measure(tagged: set[int], *roots: int) -> int:
+        pids = _job_pids(tagged, children, procs, *roots)
         total = 0
         for pid in pids:
             if pid not in pid_cache:
@@ -397,7 +406,12 @@ def kill_jobs(jobs: Sequence[TaggedJob]) -> None:
     active = [(job, tagged) for job in jobs if (tagged := tagged_by_unit[job.unit])]
     if not active:
         return
-    use_pidfd = _pidfd_supported()
     children = _children(processes())
+    if not _pidfd_supported():
+        roots: set[int] = set()
+        for _, tagged in active:
+            roots |= tagged
+        kill(roots | _descendants_from_children(roots, children))
+        return
     for job, tagged in active:
-        job._kill_with(tagged, children, use_pidfd)
+        job._kill_pidfd_tree(tagged, children)

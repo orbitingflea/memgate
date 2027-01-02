@@ -438,7 +438,11 @@ def test_watchdog_admission_batches_proc_scans_for_budget_and_dying(
         mono_clock=lambda: now[0],
         watchdog=True,
     )
-    jobs = [adm.submit(f"j{i}", 64 * M, unit(i), 999990 + i) for i in range(1, 8)]
+    pid = os.getpid()
+    jobs = [
+        adm.submit(f"j{i}", 64 * M, f"batch-{pid}-{i:08x}.scope", 999990 + i)
+        for i in range(1, 8)
+    ]
     assert len(adm.step()) == 7
     for job in jobs[4:]:
         adm.release(job)
@@ -491,8 +495,9 @@ def test_kill_jobs_kills_multiple_jobs_in_one_pass_and_spares_unrelated(
         pytest.skip("needs pidfd")
     monkeypatch.setattr(_proctree, "_pidfd_supported", lambda: use_pidfd)
 
-    j1 = TaggedJob(unit(os.getpid() + 100), os.getpid())
-    j2 = TaggedJob(unit(os.getpid() + 200), os.getpid())
+    pid = os.getpid()
+    j1 = TaggedJob(f"kill-{pid}-00000001.scope", pid)
+    j2 = TaggedJob(f"kill-{pid}-00000002.scope", pid)
     spawn = (
         "import subprocess, sys, time; "
         "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], env={}); "
@@ -541,3 +546,23 @@ def test_kill_jobs_kills_multiple_jobs_in_one_pass_and_spares_unrelated(
         )
         time.sleep(0.05)
         assert unrelated.poll() is None
+
+
+def test_kill_jobs_without_pidfd_deduplicates_overlapping_pids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    u1, u2 = f"dup-{os.getpid()}-00000001.scope", f"dup-{os.getpid()}-00000002.scope"
+    j1, j2 = TaggedJob(u1, 1), TaggedJob(u2, 2)
+    procs = {
+        10: Process(1, False, 0),
+        11: Process(10, False, 0),
+        12: Process(11, False, 0),
+    }
+    killed: list[int] = []
+    monkeypatch.setattr(_proctree, "_pidfd_supported", lambda: False)
+    monkeypatch.setattr(_proctree, "_tagged_by_unit", lambda _u: {u1: {10}, u2: {11}})
+    monkeypatch.setattr(_proctree, "processes", lambda: procs)
+    monkeypatch.setattr(_proctree, "kill", lambda pids: killed.extend(pids))
+
+    _proctree.kill_jobs([j1, j2])
+    assert sorted(killed) == [10, 11, 12]

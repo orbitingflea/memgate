@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import signal
 from collections.abc import Collection, Iterable, Mapping
@@ -21,7 +22,9 @@ class Process(NamedTuple):
 def _stat_info(pid: int) -> tuple[int, int] | None:
     try:
         buf = read_bytes(f"/proc/{pid}/stat")
-    except OSError:
+    except OSError as e:
+        if e.errno in (errno.EMFILE, errno.ENFILE):
+            raise
         return None
     end = buf.rfind(b")")
     if end == -1:
@@ -33,6 +36,16 @@ def _stat_info(pid: int) -> tuple[int, int] | None:
         return int(fields[1]), int(fields[19])
     except ValueError:
         return None
+
+
+def _pidfd_alive(fd: int) -> bool:
+    try:
+        signal.pidfd_send_signal(fd, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def _pidfd_supported() -> bool:
@@ -49,20 +62,6 @@ def _pidfd_supported() -> bool:
     finally:
         os.close(fd)
     return True
-
-
-def _kill_pidfd(pid: int, start: int) -> None:
-    try:
-        fd = os.pidfd_open(pid)
-    except OSError:
-        return
-    try:
-        stat = _stat_info(pid)
-        if stat is not None and stat[1] == start:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                signal.pidfd_send_signal(fd, signal.SIGKILL)
-    finally:
-        os.close(fd)
 
 
 def _children(procs: Mapping[int, Process]) -> dict[int, list[int]]:
@@ -165,21 +164,45 @@ class TaggedJob(NamedTuple):
                         tagged.add(int(name))
         return tagged
 
-    def _verify_tagged(self, tag: bytes, pids: Iterable[int]) -> dict[int, int]:
-        verified: dict[int, int] = {}
-        for pid in pids:
-            if pid <= 0:
-                continue
-            stat = _stat_info(pid)
-            if stat is None:
-                continue
-            with contextlib.suppress(OSError):
-                if (
-                    tag in b"\0" + read_bytes(f"/proc/{pid}/environ")
-                    and _stat_info(pid) == stat
-                ):
-                    verified[pid] = stat[1]
-        return verified
+    def _kill_subtree(
+        self,
+        pid: int,
+        fd: int,
+        start: int,
+        children: Mapping[int, list[int]],
+        seen: set[int],
+    ) -> None:
+        try:
+            for child in children.get(pid, ()):
+                if child <= 0 or child in seen:
+                    continue
+                try:
+                    child_fd = os.pidfd_open(child)
+                except OSError as e:
+                    if e.errno in (errno.EMFILE, errno.ENFILE):
+                        raise
+                    continue
+                try:
+                    stat = _stat_info(child)
+                    verified = (
+                        stat is not None
+                        and stat[0] == pid
+                        and stat[1] >= start
+                        and _pidfd_alive(fd)
+                    )
+                except BaseException:
+                    os.close(child_fd)
+                    raise
+                if not verified:
+                    os.close(child_fd)
+                    continue
+                assert stat is not None
+                seen.add(child)
+                self._kill_subtree(child, child_fd, stat[1], children, seen)
+        finally:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            os.close(fd)
 
     def _measure(self, *roots: int) -> int:
         tagged, procs = self._tagged(), processes()
@@ -196,30 +219,42 @@ class TaggedJob(NamedTuple):
     def kill(self) -> None:
         if not (tagged := self._tagged()):
             return
-        verified = self._verify_tagged(self._tag(), tagged)
-        if not verified:
+        if not _pidfd_supported():
+            kill(tagged | descendants(tagged, processes()))
             return
-        children = _children(processes())
-        pending = list(verified)
-        while pending:
-            parent = pending.pop()
-            parent_start = verified[parent]
-            for child in children.get(parent, ()):
-                if child <= 0 or child in verified:
+        procs = processes()
+        children = _children(procs)
+        tag = self._tag()
+        seen: set[int] = set()
+        try:
+            for pid in tagged:
+                if pid <= 0 or pid in seen:
                     continue
-                cstat = _stat_info(child)
-                pstat = _stat_info(parent)
-                if (
-                    cstat is not None
-                    and cstat[0] == parent
-                    and cstat[1] >= parent_start
-                    and pstat is not None
-                    and pstat[1] == parent_start
-                ):
-                    verified[child] = cstat[1]
-                    pending.append(child)
-        if _pidfd_supported():
-            for pid, start in verified.items():
-                _kill_pidfd(pid, start)
-        else:
-            kill(verified)
+                try:
+                    fd = os.pidfd_open(pid)
+                except OSError as e:
+                    if e.errno in (errno.EMFILE, errno.ENFILE):
+                        raise
+                    continue
+                try:
+                    raw = read_bytes(f"/proc/{pid}/environ")
+                    stat = _stat_info(pid)
+                    verified = (
+                        tag in b"\0" + raw and stat is not None and _pidfd_alive(fd)
+                    )
+                except OSError as e:
+                    os.close(fd)
+                    if e.errno in (errno.EMFILE, errno.ENFILE):
+                        raise
+                    continue
+                except BaseException:
+                    os.close(fd)
+                    raise
+                if not verified:
+                    os.close(fd)
+                    continue
+                assert stat is not None
+                seen.add(pid)
+                self._kill_subtree(pid, fd, stat[1], children, seen)
+        except (OSError, RecursionError):
+            kill((tagged | descendants(tagged, procs)) - seen)

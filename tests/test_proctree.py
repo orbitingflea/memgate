@@ -155,6 +155,7 @@ def test_watchdog_admission_counts_tagged_processes(
     job[1].wait(timeout=5)
 
 
+@pytest.mark.skipif(not _proctree._pidfd_supported(), reason="needs pidfd")
 def test_tagged_job_kill_ignores_reused_root_pid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -166,6 +167,7 @@ def test_tagged_job_kill_ignores_reused_root_pid(
         assert unrelated.poll() is None
 
 
+@pytest.mark.skipif(not _proctree._pidfd_supported(), reason="needs pidfd")
 def test_tagged_job_kill_ignores_reused_descendant_pid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -218,7 +220,7 @@ def test_tagged_job_kill_falls_back_when_pidfd_send_signal_denied(
     def deny(_fd: int, _sig: int) -> None:
         raise PermissionError
 
-    monkeypatch.setattr(_proctree.signal, "pidfd_send_signal", deny)
+    monkeypatch.setattr(_proctree.signal, "pidfd_send_signal", deny, raising=False)
     assert _proctree._pidfd_supported() is False
     job = TaggedJob(unit(os.getpid()), os.getpid())
     env = {**os.environ, "MEMRUN_JOB": job.unit}

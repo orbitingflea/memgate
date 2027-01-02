@@ -5,7 +5,9 @@ module(name = "memgate")
 # `rattle/build/rattle` binary plus sibling `antt/` directory. Run
 # `./rattle/setup.sh` to populate `third_party/rattle`, or pass
 # `--override_module=rattle=<RATTLE_REPO>/rattle` at that exact commit.
-# `rattle_pin` verifies the pinned commit and file checksums on every build.
+# `rattle_pin` verifies the pinned commit, clean tracked state, compiler binary,
+# and build-rule checksums when loaded (watching `.git/HEAD`, refs, `.git/index`,
+# `build/rattle`, and pinned files for changes).
 bazel_dep(name = "rattle")
 local_path_override(
     module_name = "rattle",

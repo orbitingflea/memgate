@@ -29,7 +29,7 @@
 
 ## Verification
 
-`rattle/setup.sh` clones and bootstraps `https://github.com/anthropics/rattle` at pinned commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` into `third_party/rattle`, and `rattle/pin.bzl` enforces that exact revision and its file checksums on every Bazel build. From a clean checkout with Bazel 9:
+`rattle/setup.sh` clones and bootstraps `https://github.com/anthropics/rattle` at pinned commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` into `third_party/rattle`, and `rattle/pin.bzl` verifies that exact clean git revision, the compiler binary, and build-rule checksums (watching `.git/HEAD`, refs, `.git/index`, `build/rattle`, and pinned files for changes). From a clean checkout with Bazel 9:
 
 ```bash
 ./rattle/setup.sh

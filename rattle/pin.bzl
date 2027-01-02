@@ -10,11 +10,29 @@ PINNED_FILES = {
 def _rattle_pin_impl(rctx):
     rattle_root = rctx.path(Label("@rattle//:BUILD.bazel")).dirname.realpath
     repo_root = rattle_root.dirname
-    if not repo_root.get_child(".git").exists:
+    git_dir = repo_root.get_child(".git")
+    if not git_dir.exists:
         fail(
             "Rattle checkout at %s is missing .git; clone pinned commit %s via ./rattle/setup.sh"
             % (repo_root, PINNED_COMMIT)
         )
+
+    # Watch git metadata and pinned files so checkout changes trigger re-evaluation.
+    head_file = git_dir.get_child("HEAD")
+    if head_file.exists:
+        head_text = rctx.read(head_file).strip()
+        if head_text.startswith("ref: "):
+            ref_path = git_dir
+            for part in head_text[5:].strip().split("/"):
+                ref_path = ref_path.get_child(part)
+            if ref_path.exists:
+                rctx.watch(ref_path)
+    packed_refs = git_dir.get_child("packed-refs")
+    if packed_refs.exists:
+        rctx.watch(packed_refs)
+    git_index = git_dir.get_child("index")
+    if git_index.exists:
+        rctx.watch(git_index)
 
     git_res = rctx.execute(
         ["git", "-c", "safe.directory=*", "-C", str(repo_root), "rev-parse", "HEAD"]
@@ -43,11 +61,13 @@ def _rattle_pin_impl(rctx):
             "Bootstrapped Rattle compiler missing at %s; run ./rattle/setup.sh"
             % compiler
         )
+    rctx.watch(compiler)
 
     for rel, expected in PINNED_FILES.items():
         target = rattle_root
         for part in rel.split("/"):
             target = target.get_child(part)
+        rctx.watch(target)
         res = rctx.execute(["sha256sum", str(target)])
         if res.return_code != 0:
             fail("Failed to hash %s: %s" % (target, res.stderr))

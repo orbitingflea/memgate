@@ -210,3 +210,18 @@ def test_tagged_job_kill_reaches_cleared_env_descendant() -> None:
             lambda: child_pid not in (procs := _proctree.processes())
             or procs[child_pid].zombie
         )
+
+
+def test_tagged_job_kill_falls_back_when_pidfd_send_signal_denied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def deny(_fd: int, _sig: int) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr(_proctree.signal, "pidfd_send_signal", deny)
+    assert _proctree._pidfd_supported() is False
+    job = TaggedJob(unit(os.getpid()), os.getpid())
+    env = {**os.environ, "MEMRUN_JOB": job.unit}
+    with running([sys.executable, "-c", "import time; time.sleep(60)"], env=env) as p:
+        job.kill()
+        assert p.wait(timeout=5) == -9

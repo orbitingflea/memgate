@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import errno
 import os
 import signal
 from collections.abc import Collection, Iterable, Mapping
@@ -36,14 +35,34 @@ def _stat_info(pid: int) -> tuple[int, int] | None:
         return None
 
 
-def _pidfd_alive(fd: int) -> bool:
+def _pidfd_supported() -> bool:
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        return False
+    try:
+        fd = os.pidfd_open(os.getpid())
+    except OSError:
+        return False
     try:
         signal.pidfd_send_signal(fd, 0)
-    except ProcessLookupError:
+    except OSError:
         return False
-    except PermissionError:
-        return True
+    finally:
+        os.close(fd)
     return True
+
+
+def _kill_pidfd(pid: int, start: int) -> None:
+    try:
+        fd = os.pidfd_open(pid)
+    except OSError:
+        return
+    try:
+        stat = _stat_info(pid)
+        if stat is not None and stat[1] == start:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+    finally:
+        os.close(fd)
 
 
 def _children(procs: Mapping[int, Process]) -> dict[int, list[int]]:
@@ -146,38 +165,21 @@ class TaggedJob(NamedTuple):
                         tagged.add(int(name))
         return tagged
 
-    def _pin_tagged(
-        self, tag: bytes, pids: Iterable[int]
-    ) -> list[tuple[int, int, int]]:
-        pinned: list[tuple[int, int, int]] = []
-        try:
-            for pid in pids:
-                try:
-                    fd = os.pidfd_open(pid)
-                except ProcessLookupError:
-                    continue
-                except OSError as e:
-                    if e.errno in (errno.ENOSYS, errno.EPERM):
-                        raise
-                    continue
-                kept = False
-                try:
-                    raw = read_bytes(f"/proc/{pid}/environ")
-                    stat = _stat_info(pid)
-                    if tag in b"\0" + raw and stat is not None and _pidfd_alive(fd):
-                        pinned.append((pid, fd, stat[1]))
-                        kept = True
-                except OSError as e:
-                    if e.errno == errno.ENOSYS:
-                        raise
-                finally:
-                    if not kept:
-                        os.close(fd)
-        except BaseException:
-            for _, fd, _ in pinned:
-                os.close(fd)
-            raise
-        return pinned
+    def _verify_tagged(self, tag: bytes, pids: Iterable[int]) -> dict[int, int]:
+        verified: dict[int, int] = {}
+        for pid in pids:
+            if pid <= 0:
+                continue
+            stat = _stat_info(pid)
+            if stat is None:
+                continue
+            with contextlib.suppress(OSError):
+                if (
+                    tag in b"\0" + read_bytes(f"/proc/{pid}/environ")
+                    and _stat_info(pid) == stat
+                ):
+                    verified[pid] = stat[1]
+        return verified
 
     def _measure(self, *roots: int) -> int:
         tagged, procs = self._tagged(), processes()
@@ -194,46 +196,30 @@ class TaggedJob(NamedTuple):
     def kill(self) -> None:
         if not (tagged := self._tagged()):
             return
-        try:
-            pending = self._pin_tagged(self._tag(), tagged)
-        except OSError:
-            kill(tagged | descendants(tagged, processes()))
-            return
-        if not pending:
+        verified = self._verify_tagged(self._tag(), tagged)
+        if not verified:
             return
         children = _children(processes())
-        seen = {pid for pid, _, _ in pending}
-        try:
-            while pending:
-                parent, parent_fd, parent_start = pending.pop()
-                try:
-                    for child in children.get(parent, ()):
-                        if child <= 0 or child in seen:
-                            continue
-                        try:
-                            child_fd = os.pidfd_open(child)
-                        except OSError:
-                            continue
-                        kept = False
-                        try:
-                            stat = _stat_info(child)
-                            if (
-                                stat is not None
-                                and stat[0] == parent
-                                and stat[1] >= parent_start
-                                and _pidfd_alive(parent_fd)
-                                and _pidfd_alive(child_fd)
-                            ):
-                                seen.add(child)
-                                pending.append((child, child_fd, stat[1]))
-                                kept = True
-                        finally:
-                            if not kept:
-                                os.close(child_fd)
-                    with contextlib.suppress(ProcessLookupError, PermissionError):
-                        signal.pidfd_send_signal(parent_fd, signal.SIGKILL)
-                finally:
-                    os.close(parent_fd)
-        finally:
-            for _, fd, _ in pending:
-                os.close(fd)
+        pending = list(verified)
+        while pending:
+            parent = pending.pop()
+            parent_start = verified[parent]
+            for child in children.get(parent, ()):
+                if child <= 0 or child in verified:
+                    continue
+                cstat = _stat_info(child)
+                pstat = _stat_info(parent)
+                if (
+                    cstat is not None
+                    and cstat[0] == parent
+                    and cstat[1] >= parent_start
+                    and pstat is not None
+                    and pstat[1] == parent_start
+                ):
+                    verified[child] = cstat[1]
+                    pending.append(child)
+        if _pidfd_supported():
+            for pid, start in verified.items():
+                _kill_pidfd(pid, start)
+        else:
+            kill(verified)

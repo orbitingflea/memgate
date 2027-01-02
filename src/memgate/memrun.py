@@ -109,6 +109,8 @@ def run(
 ) -> int:
     if not argv:
         fail(2, "missing command after --")
+    if stats_file == "":
+        fail(2, "--stats-file path must not be empty")
     try:
         claim = parse_claim(mem)
         wait_limit = None if wait_timeout is None else parse_duration(wait_timeout)

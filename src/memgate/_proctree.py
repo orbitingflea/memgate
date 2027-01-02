@@ -10,6 +10,7 @@ import threading
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from typing import NamedTuple
 
+from memgate import _smaps
 from memgate.common import UID, UNIT_RE, find_int, read_bytes
 
 
@@ -343,30 +344,33 @@ def _tagged_by_unit(units: Collection[str]) -> dict[str, set[int]]:
     return found
 
 
-def _parse_rollup_bounds(raw: bytes) -> tuple[int, int] | None:
-    buf = b"\n" + raw + b"\n"
-    anon = find_int(buf, b"\nPss_Anon:")
-    shmem = find_int(buf, b"\nPss_Shmem:")
-    if anon is None or shmem is None:
-        return None
-    lazy = find_int(buf, b"\nLazyFree:") or 0
-    if lazy <= 0:
-        exact = max(0, anon + shmem) * 1024
-        return exact, exact
-    lo_anon = max(0, anon - lazy)
-    hi_anon = anon
-    if (anon_rss := find_int(buf, b"\nAnonymous:")) is not None:
-        hi_anon = min(hi_anon, max(0, anon_rss - lazy))
-    if (sc := find_int(buf, b"\nShared_Clean:")) is not None:
-        hi_anon = min(hi_anon, max(0, anon - max(0, lazy - sc)))
-    hi_anon = max(lo_anon, hi_anon)
-    return max(0, lo_anon + shmem) * 1024, max(0, hi_anon + shmem) * 1024
+def _read_smaps_live_anon(pid: int) -> int | None:
+    def parse_path(path: str) -> tuple[bool, int | None]:
+        with open(path, "rb") as stream:
+            return _smaps.parse_smaps_live_anon_upper_kb(stream)
+
+    try:
+        saw_vma, total = parse_path(f"/proc/{pid}/smaps")
+        if saw_vma:
+            return total
+    except ProcessLookupError:
+        pass
+    try:
+        tids = _other_tids(pid)
+    except OSError:
+        raise ProcessLookupError from None
+    for tid in tids:
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            saw_vma, total = parse_path(f"/proc/{pid}/task/{tid}/smaps")
+            if saw_vma:
+                return total
+    raise ProcessLookupError
 
 
 def smaps_rollup_supported() -> bool:
     """Return whether /proc/self/smaps_rollup exposes Pss_Anon and Pss_Shmem."""
     try:
-        return _parse_rollup_bounds(read_bytes("/proc/self/smaps_rollup")) is not None
+        return _smaps.parse_rollup(read_bytes("/proc/self/smaps_rollup")) is not None
     except (OSError, ValueError):
         return False
 
@@ -393,8 +397,32 @@ def _pid_non_reclaimable_bounds(
         return procs[pid].rss, procs[pid].rss
     if not raw:
         return 0, 0
-    bounds = _parse_rollup_bounds(raw)
-    return bounds if bounds is not None else (procs[pid].rss, procs[pid].rss)
+    r1 = _smaps.parse_rollup(raw)
+    if r1 is None:
+        return procs[pid].rss, procs[pid].rss
+    lo1, hi1, _ = r1
+    if lo1 == hi1:
+        return lo1, hi1
+    try:
+        hi_anon = _read_smaps_live_anon(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        return 0, 0
+    except PermissionError:
+        return lo1, hi1
+    if hi_anon is None:
+        return lo1, hi1
+    try:
+        raw2 = _read_smaps_rollup(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        return 0, 0
+    except PermissionError:
+        return lo1, hi1
+    if not raw2:
+        return 0, 0
+    r2 = _smaps.parse_rollup(raw2)
+    if r2 is None:
+        return lo1, hi1
+    return _smaps.combine_bracketed_bounds(r1, hi_anon, r2)
 
 
 def non_reclaimable(pids: Collection[int], procs: Mapping[int, Process]) -> int:

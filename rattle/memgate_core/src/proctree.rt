@@ -104,6 +104,74 @@ pub fn parse_smaps_pss_lower_bytes(
     }
 }
 
+/// Sound upper bound in KiB on one VMA's live anonymous PSS from /proc/<pid>/smaps.
+#[total]
+pub fn vma_live_anon_upper_kb(
+    rss_kb: u64,
+    pss_kb: u64,
+    shared_clean_kb: u64,
+    shared_dirty_kb: u64,
+    anon_kb: u64,
+    lazy_free_kb: u64,
+) -> u64
+    ensures {
+        result
+            ≡ pt.vma_live_anon_upper_spec
+                rss_kb pss_kb shared_clean_kb shared_dirty_kb anon_kb lazy_free_kb
+    }
+{
+    if anon_kb == 0 {
+        return 0;
+    }
+    let pss_hi = if shared_clean_kb > 0 || shared_dirty_kb > 0 {
+        sat_add(pss_kb, 1)
+    } else {
+        pss_kb
+    };
+    let bound = sat_sub(anon_kb, lazy_free_kb);
+    let cap = if anon_kb == rss_kb {
+        let priv_lazy = sat_sub(lazy_free_kb, shared_clean_kb);
+        sat_sub(pss_hi, priv_lazy)
+    } else {
+        pss_hi
+    };
+    if cap < bound { cap } else { bound }
+}
+
+/// Sound lower bound in bytes combining pre- and post-smaps rollup lower bounds.
+#[total]
+pub fn bracketed_smaps_lower_bytes(lo1: u64, lo2: u64) -> u64
+    ensures { result ≡ pt.bracketed_smaps_lower_spec lo1 lo2 }
+{
+    if lo1 < lo2 { lo1 } else { lo2 }
+}
+
+/// Sound upper bound in bytes combining pre/post rollups with per-VMA live anonymous KiB.
+#[total]
+pub fn bracketed_smaps_upper_bytes(
+    hi1: u64,
+    shmem1_kb: u64,
+    smaps_anon_kb: u64,
+    lo2: u64,
+    hi2: u64,
+    shmem2_kb: u64,
+) -> u64
+    ensures {
+        result ≡ pt.bracketed_smaps_upper_spec hi1 shmem1_kb smaps_anon_kb lo2 hi2 shmem2_kb
+    }
+{
+    let shmem_kb = if shmem1_kb > shmem2_kb { shmem1_kb } else { shmem2_kb };
+    let smaps_kb = sat_add(smaps_anon_kb, shmem_kb);
+    let hi_smaps = if smaps_kb > MAX_KB_FOR_BYTES {
+        u64::MAX
+    } else {
+        smaps_kb * 1024
+    };
+    let rollup_hi = if hi1 > hi2 { hi1 } else { hi2 };
+    let capped = if hi_smaps < rollup_hi { hi_smaps } else { rollup_hi };
+    if lo2 > capped { lo2 } else { capped }
+}
+
 /// Use smaps_rollup PSS when available, otherwise fall back to RSS.
 #[total]
 pub fn effective_non_reclaimable(rss: u64, smaps_pss: Option<u64>) -> u64
@@ -172,8 +240,9 @@ pub fn descendants(roots: &[u64], procs: &[ProcEntry]) -> Vec<u64>
 #[cfg(test)]
 mod tests {
     use super::{
-        ProcEntry, descendants, effective_non_reclaimable, is_live_process,
-        parse_smaps_pss_bytes, parse_smaps_pss_lower_bytes,
+        ProcEntry, bracketed_smaps_lower_bytes, bracketed_smaps_upper_bytes, descendants,
+        effective_non_reclaimable, is_live_process, parse_smaps_pss_bytes,
+        parse_smaps_pss_lower_bytes, vma_live_anon_upper_kb,
     };
 
     #[test]
@@ -235,6 +304,16 @@ mod tests {
         ));
         assert_eq!(effective_non_reclaimable(4096, None), 4096);
         assert_eq!(effective_non_reclaimable(4096, Some(1024)), 1024);
+        assert_eq!(vma_live_anon_upper_kb(32768, 16384, 32768, 0, 0, 0), 0);
+        assert_eq!(vma_live_anon_upper_kb(65536, 32768, 0, 65536, 65536, 0), 32769);
+        assert_eq!(vma_live_anon_upper_kb(32768, 32768, 0, 0, 32768, 32768), 0);
+        assert_eq!(vma_live_anon_upper_kb(98304, 65536, 0, 65536, 98304, 32768), 32769);
+        assert_eq!(vma_live_anon_upper_kb(57344, 40960, 32768, 0, 24576, 8192), 16384);
+        assert_eq!(bracketed_smaps_lower_bytes(32768 * 1024, 30000 * 1024), 30000 * 1024);
+        assert_eq!(
+            bracketed_smaps_upper_bytes(65536 * 1024, 0, 32769, 32768 * 1024, 65536 * 1024, 0),
+            32769 * 1024
+        );
     }
 
     #[test]

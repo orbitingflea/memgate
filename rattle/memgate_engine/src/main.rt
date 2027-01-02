@@ -8,8 +8,9 @@ use memgate_core::admission::{
     sweep_dying,
 };
 use memgate_core::proctree::{
-    ProcEntry, descendants, effective_non_reclaimable, is_live_process, parse_smaps_pss_bytes,
-    parse_smaps_pss_lower_bytes,
+    ProcEntry, bracketed_smaps_lower_bytes, bracketed_smaps_upper_bytes, descendants,
+    effective_non_reclaimable, is_live_process, parse_smaps_pss_bytes,
+    parse_smaps_pss_lower_bytes, vma_live_anon_upper_kb,
 };
 use memgate_core::watchdog::{EnforceAction, WatchdogState, resolve_cgroup_exit};
 
@@ -136,6 +137,31 @@ fn handle_pss(words: &[&str]) -> String {
     let hi = effective_non_reclaimable(
         rss,
         parse_smaps_pss_bytes(anon, shmem, anon_rss, shared_clean, lazy),
+    );
+    format!("{lo} {hi}")
+}
+
+fn handle_vma(words: &[&str]) -> String {
+    let val = vma_live_anon_upper_kb(
+        parse_u64(words[1]),
+        parse_u64(words[2]),
+        parse_u64(words[3]),
+        parse_u64(words[4]),
+        parse_u64(words[5]),
+        parse_u64(words[6]),
+    );
+    format!("{val}")
+}
+
+fn handle_bracket(words: &[&str]) -> String {
+    let lo = bracketed_smaps_lower_bytes(parse_u64(words[1]), parse_u64(words[5]));
+    let hi = bracketed_smaps_upper_bytes(
+        parse_u64(words[2]),
+        parse_u64(words[3]),
+        parse_u64(words[4]),
+        parse_u64(words[5]),
+        parse_u64(words[6]),
+        parse_u64(words[7]),
     );
     format!("{lo} {hi}")
 }
@@ -331,6 +357,8 @@ fn dispatch_line(line: &str) -> String {
     match words[0] {
         "DESC" => handle_desc(&sections),
         "PSS" => handle_pss(&words),
+        "VMA" => handle_vma(&words),
+        "BRACKET" => handle_bracket(&words),
         "LIVE" => handle_live(&words),
         "WATCHDOG" => handle_watchdog(&sections),
         "CGROUP_EXIT" => handle_cgroup_exit(&words),
@@ -365,6 +393,9 @@ mod tests {
         assert_eq!(dispatch_line("PSS 4096 10 20 10 0 5"), "25600 25600");
         assert_eq!(dispatch_line("PSS 4096 30 5 65 40 40"), "5120 30720");
         assert_eq!(dispatch_line("PSS 4096 60 20 100 10 40"), "40960 51200");
+        assert_eq!(dispatch_line("VMA 32768 16384 32768 0 0 0"), "0");
+        assert_eq!(dispatch_line("VMA 98304 65536 0 65536 98304 32768"), "32769");
+        assert_eq!(dispatch_line("BRACKET 32768 65536 0 32 32768 65536 0"), "32768 32768");
         assert_eq!(dispatch_line("LIVE 1 3 1"), "1");
         assert_eq!(dispatch_line("LIVE 1 1 1"), "0");
         assert_eq!(

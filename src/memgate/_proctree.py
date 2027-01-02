@@ -107,10 +107,8 @@ def _read_smaps_rollup(pid: int) -> bytes:
         raise
 
 
-def _scan_smaps_lazyfree(
-    pid: int,
-) -> tuple[int, int, int, int, int, int, int, int] | None:
-    def scan(path: str) -> tuple[int, int, int, int, int, int, int, int] | None:
+def _scan_smaps_lazyfree(pid: int) -> tuple[int, int, int, int] | None:
+    def scan(path: str) -> tuple[int, int, int, int] | None:
         with open(path, "rb") as f:
             return _parse_smaps_lazyfree(f)
 
@@ -217,10 +215,6 @@ class _Rollup(NamedTuple):
     lazy: int
     anon_rss: int | None
     sc: int | None
-    pc: int | None
-    sd: int | None
-    pd: int | None
-    pss: int | None
 
 
 def _vma_lazy_pss_lo(
@@ -247,16 +241,14 @@ def _vma_lazy_pss_lo(
 
 def _parse_smaps_lazyfree(
     lines: Iterable[bytes],
-) -> tuple[int, int, int, int, int, int, int, int] | None:
+) -> tuple[int, int, int, int] | None:
     saw_vma = False
-    tot_pss = tot_anon_pss = tot_sc = tot_pc = tot_sd = tot_pd = 0
-    tot_lazy = lazy_pss_lo = 0
+    tot_anon_rss = tot_anon_pss = tot_lazy = lazy_pss_lo = 0
     rss = pss = anon_rss = sc = pc = sd = pd = pss_dirty = None
     lazy = 0
 
     def finish() -> bool:
-        nonlocal tot_pss, tot_anon_pss, tot_sc, tot_pc, tot_sd, tot_pd
-        nonlocal tot_lazy, lazy_pss_lo
+        nonlocal tot_anon_rss, tot_anon_pss, tot_lazy, lazy_pss_lo
         if not saw_vma:
             return True
         if (
@@ -269,13 +261,9 @@ def _parse_smaps_lazyfree(
             or pd is None
         ):
             return False
-        tot_pss += pss
+        tot_anon_rss += anon_rss
         if anon_rss == rss:
             tot_anon_pss += pss
-        tot_sc += sc
-        tot_pc += pc
-        tot_sd += sd
-        tot_pd += pd
         tot_lazy += lazy
         lazy_pss_lo += _vma_lazy_pss_lo(
             rss, pss, anon_rss, sc, pc, sd, pd, pss_dirty, lazy
@@ -311,7 +299,7 @@ def _parse_smaps_lazyfree(
             lazy = int(line.split()[1])
     if not saw_vma or not finish():
         return None
-    return tot_pss, tot_anon_pss, tot_sc, tot_pc, tot_sd, tot_pd, tot_lazy, lazy_pss_lo
+    return tot_anon_rss, tot_anon_pss, tot_lazy, lazy_pss_lo
 
 
 def _parse_rollup(raw: bytes) -> _Rollup | None:
@@ -326,10 +314,6 @@ def _parse_rollup(raw: bytes) -> _Rollup | None:
         find_int(buf, b"\nLazyFree:") or 0,
         find_int(buf, b"\nAnonymous:"),
         find_int(buf, b"\nShared_Clean:"),
-        find_int(buf, b"\nPrivate_Clean:"),
-        find_int(buf, b"\nShared_Dirty:"),
-        find_int(buf, b"\nPrivate_Dirty:"),
-        find_int(buf, b"\nPss:"),
     )
 
 
@@ -409,25 +393,16 @@ def _pid_non_reclaimable_bounds(
         if r2 is None:
             rss = procs[pid].rss
             return rss, rss
-        (
-            tot_pss,
-            tot_anon_pss,
-            tot_sc,
-            tot_pc,
-            tot_sd,
-            tot_pd,
-            tot_lazy,
-            lazy_pss_lo,
-        ) = parsed
+        tot_anon_rss, tot_anon_pss, tot_lazy, lazy_pss_lo = parsed
         if (
             r1.anon == r2.anon
             and tot_lazy == r1.lazy == r2.lazy
-            and (r1.sc is None or r2.sc is None or tot_sc == r1.sc == r2.sc)
-            and (r1.pc is None or r2.pc is None or tot_pc == r1.pc == r2.pc)
-            and (r1.sd is None or r2.sd is None or tot_sd == r1.sd == r2.sd)
-            and (r1.pd is None or r2.pd is None or tot_pd == r1.pd == r2.pd)
+            and (
+                r1.anon_rss is None
+                or r2.anon_rss is None
+                or tot_anon_rss == r1.anon_rss == r2.anon_rss
+            )
             and tot_anon_pss <= r2.anon
-            and (r1.pss is None or r2.pss is None or tot_pss <= max(r1.pss, r2.pss))
         ):
             return _rollup_bounds(r2, lazy_pss_lo)
         r1 = r2

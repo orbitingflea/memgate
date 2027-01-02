@@ -171,6 +171,36 @@ def test_smaps_anon_to_shmem_swap_during_scan_never_double_counts(
     assert hi == 50 * 1024
 
 
+def test_smaps_unrelated_file_churn_preserves_lazyfree_credit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rollup_r1 = (
+        b"Pss: 80 kB\nPss_Anon: 60 kB\nPss_Shmem: 0 kB\n"
+        b"Anonymous: 100 kB\nShared_Clean: 20 kB\nLazyFree: 20 kB\n"
+    )
+    rollup_r2 = (
+        b"Pss: 100 kB\nPss_Anon: 60 kB\nPss_Shmem: 0 kB\n"
+        b"Anonymous: 100 kB\nShared_Clean: 40 kB\nLazyFree: 20 kB\n"
+    )
+    smaps = (
+        b"0-1 rw-p 0 0:0 0\nSize: 100 kB\nRss: 100 kB\nPss: 60 kB\n"
+        b"Shared_Clean: 0 kB\nPrivate_Clean: 20 kB\nShared_Dirty: 80 kB\n"
+        b"Private_Dirty: 0 kB\nAnonymous: 100 kB\nLazyFree: 20 kB\n"
+        b"1-2 r--p 0 0:1 9 /tmp/file.dat\nSize: 30 kB\nRss: 30 kB\nPss: 30 kB\n"
+        b"Shared_Clean: 30 kB\nPrivate_Clean: 0 kB\nShared_Dirty: 0 kB\n"
+        b"Private_Dirty: 0 kB\nAnonymous: 0 kB\nLazyFree: 0 kB\n"
+    )
+    rollups = iter([rollup_r1, rollup_r2])
+    monkeypatch.setattr(_proctree, "_read_smaps_rollup", lambda _p: next(rollups))
+    monkeypatch.setattr(
+        _proctree,
+        "_scan_smaps_lazyfree",
+        lambda _p: _proctree._parse_smaps_lazyfree(smaps.splitlines(keepends=True)),
+    )
+    procs = {1: Process(0, False, 140 * 1024)}
+    assert _proctree._pid_non_reclaimable_bounds(1, procs) == (40 * 1024, 40 * 1024)
+
+
 def test_sample_jobs_returns_lower_bound_for_admission_and_upper_for_scopes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

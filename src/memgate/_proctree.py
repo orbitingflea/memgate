@@ -6,7 +6,7 @@ import contextlib
 import errno
 import os
 import signal
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from typing import NamedTuple
 
 from memgate.common import UID, UNIT_RE, find_int, read_bytes
@@ -148,9 +148,9 @@ def processes() -> dict[int, Process]:
     return procs
 
 
-def descendants(roots: Iterable[int], procs: Mapping[int, Process]) -> set[int]:
-    """Return every process below roots, without the roots."""
-    children = _children(procs)
+def _descendants_from_children(
+    roots: Iterable[int], children: Mapping[int, list[int]]
+) -> set[int]:
     root_set = {pid for pid in roots if pid > 0}
     found: set[int] = set()
     pending = list(root_set)
@@ -158,6 +158,38 @@ def descendants(roots: Iterable[int], procs: Mapping[int, Process]) -> set[int]:
         new = set(children.get(pending.pop(), ())) - found - root_set
         found |= new
         pending += new
+    return found
+
+
+def descendants(roots: Iterable[int], procs: Mapping[int, Process]) -> set[int]:
+    """Return every process below roots, without the roots."""
+    return _descendants_from_children(roots, _children(procs))
+
+
+_TAG_PREFIX = b"\0MEMRUN_JOB="
+
+
+def _tagged_by_unit(units: Collection[str]) -> dict[str, set[int]]:
+    if not units:
+        return {}
+    targets = {u.encode(): u for u in units}
+    found: dict[str, set[int]] = {u: set() for u in units}
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            with contextlib.suppress(OSError):
+                raw = _read_environ(name)
+                if not raw:
+                    continue
+                buf = b"\0" + raw
+                pos = 0
+                while (i := buf.find(_TAG_PREFIX, pos)) != -1:
+                    start = i + len(_TAG_PREFIX)
+                    end = buf.find(b"\0", start)
+                    if end == -1:
+                        break
+                    if (unit := targets.get(buf[start:end])) is not None:
+                        found[unit].add(int(name))
+                    pos = end
     return found
 
 
@@ -179,22 +211,33 @@ def smaps_rollup_supported() -> bool:
         return False
 
 
+def _job_pids(
+    tagged: set[int],
+    children: Mapping[int, list[int]],
+    procs: Mapping[int, Process],
+    *roots: int,
+) -> set[int]:
+    return (
+        tagged | _descendants_from_children({*roots, *tagged}, children)
+    ) & procs.keys()
+
+
+def _pid_non_reclaimable(pid: int, procs: Mapping[int, Process]) -> int:
+    try:
+        raw = _read_smaps_rollup(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        return 0
+    except PermissionError:
+        return procs[pid].rss
+    if not raw:
+        return 0
+    used = _parse_smaps_pss(raw)
+    return procs[pid].rss if used is None else used
+
+
 def non_reclaimable(pids: Collection[int], procs: Mapping[int, Process]) -> int:
     """Sum memory the kernel cannot drop, dividing shared pages among their users."""
-    total = 0
-    for pid in pids:
-        try:
-            raw = _read_smaps_rollup(pid)
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        except PermissionError:
-            total += procs[pid].rss
-            continue
-        if not raw:
-            continue
-        used = _parse_smaps_pss(raw)
-        total += procs[pid].rss if used is None else used
-    return total
+    return sum(_pid_non_reclaimable(pid, procs) for pid in pids)
 
 
 def kill(pids: Iterable[int]) -> None:
@@ -220,14 +263,7 @@ class TaggedJob(NamedTuple):
         return b"\0MEMRUN_JOB=" + self.unit.encode() + b"\0"
 
     def _tagged(self) -> set[int]:
-        tag = self._tag()
-        tagged: set[int] = set()
-        for name in os.listdir("/proc"):
-            if name.isdigit():
-                with contextlib.suppress(OSError):
-                    if tag in b"\0" + _read_environ(name):
-                        tagged.add(int(name))
-        return tagged
+        return _tagged_by_unit((self.unit,))[self.unit]
 
     def _pin_root(self, pid: int, tag: bytes) -> tuple[int, int] | None:
         try:
@@ -271,8 +307,8 @@ class TaggedJob(NamedTuple):
 
     def _measure(self, *roots: int) -> int:
         tagged, procs = self._tagged(), processes()
-        job = tagged | descendants({*roots, *tagged}, procs)
-        return non_reclaimable(job & procs.keys(), procs)
+        pids = _job_pids(tagged, _children(procs), procs, *roots)
+        return non_reclaimable(pids, procs)
 
     def non_reclaimable(self) -> int:
         return self._measure()
@@ -281,13 +317,11 @@ class TaggedJob(NamedTuple):
         used = self._measure(self.memrun)
         return used, used
 
-    def kill(self) -> None:
-        if not (tagged := self._tagged()):
-            return
-        if not _pidfd_supported():
-            kill(tagged | descendants(tagged, processes()))
-            return
-        children = _children(processes())
+    def _kill_pidfd_tree(
+        self,
+        tagged: set[int],
+        children: Mapping[int, list[int]],
+    ) -> None:
         tag = self._tag()
         seen: set[int] = set()
         stack: list[tuple[int, int, int, Iterator[int]]] = []
@@ -327,3 +361,57 @@ class TaggedJob(NamedTuple):
             while stack:
                 _, fd, _, _ = stack.pop()
                 os.close(fd)
+
+    def kill(self) -> None:
+        if not (tagged := self._tagged()):
+            return
+        children = _children(processes())
+        if not _pidfd_supported():
+            kill(tagged | _descendants_from_children(tagged, children))
+            return
+        self._kill_pidfd_tree(tagged, children)
+
+
+def sample_jobs(
+    running: Sequence[TaggedJob], dying: Sequence[TaggedJob]
+) -> tuple[list[int], list[int]]:
+    """Measure non-reclaimable bytes for running and dying TaggedJobs in one /proc pass."""
+    if not running and not dying:
+        return [], []
+    units = {job.unit for job in running} | {job.unit for job in dying}
+    tagged_by_unit = _tagged_by_unit(units)
+    procs = processes()
+    children = _children(procs)
+    pid_cache: dict[int, int] = {}
+
+    def measure(tagged: set[int], *roots: int) -> int:
+        pids = _job_pids(tagged, children, procs, *roots)
+        total = 0
+        for pid in pids:
+            if pid not in pid_cache:
+                pid_cache[pid] = _pid_non_reclaimable(pid, procs)
+            total += pid_cache[pid]
+        return total
+
+    running_used = [measure(tagged_by_unit[job.unit], job.memrun) for job in running]
+    dying_used = [measure(tagged_by_unit[job.unit]) for job in dying]
+    return running_used, [*running_used, *dying_used]
+
+
+def kill_jobs(jobs: Sequence[TaggedJob]) -> None:
+    """Kill all tagged processes and descendants for jobs in one /proc pass."""
+    if not jobs:
+        return
+    tagged_by_unit = _tagged_by_unit({job.unit for job in jobs})
+    active = [(job, tagged) for job in jobs if (tagged := tagged_by_unit[job.unit])]
+    if not active:
+        return
+    children = _children(processes())
+    if not _pidfd_supported():
+        roots: set[int] = set()
+        for _, tagged in active:
+            roots |= tagged
+        kill(roots | _descendants_from_children(roots, children))
+        return
+    for job, tagged in active:
+        job._kill_pidfd_tree(tagged, children)

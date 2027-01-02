@@ -35,12 +35,39 @@ class Tree:
         self.peak = 0
         self.oom_killed = False
         self.failed = False
+        self._leader_reaped = False
         self._leader_fd: int | None = None
         with contextlib.suppress(OSError):
             self._leader_fd = os.pidfd_open(leader)
         self._stopped = threading.Event()
         self._thread = threading.Thread(target=self._watch, daemon=True)
-        self._thread.start()
+        try:
+            self._thread.start()
+        except BaseException:
+            self._close_leader_fd()
+            raise
+
+    def _close_leader_fd(self) -> None:
+        if self._leader_fd is not None:
+            os.close(self._leader_fd)
+            self._leader_fd = None
+
+    def _kill_leader(self) -> None:
+        if self._leader_fd is not None:
+            with contextlib.suppress(OSError):
+                signal.pidfd_send_signal(self._leader_fd, signal.SIGKILL)
+        elif not self._leader_reaped:
+            with contextlib.suppress(OSError):
+                os.kill(self.leader, signal.SIGKILL)
+
+    def _fail(self, err: object) -> None:
+        self.failed = True
+        warn(f"watchdog failed: {err}")
+        try:
+            with contextlib.suppress(OSError, ValueError):
+                self.kill_job()
+        finally:
+            self._kill_leader()
 
     def _watch(self) -> None:
         done = False
@@ -49,16 +76,12 @@ class Tree:
             while not self._stopped.wait(POLL):
                 self.enforce()
             done = True
+        except (OSError, ValueError) as e:
+            done = True
+            self._fail(e)
         finally:
             if not done:
-                self.failed = True
-                warn(f"watchdog failed: {sys.exc_info()[1]}")
-                try:
-                    self.kill_job()
-                finally:
-                    if self._leader_fd is not None:
-                        with contextlib.suppress(OSError):
-                            signal.pidfd_send_signal(self._leader_fd, signal.SIGKILL)
+                self._fail(sys.exc_info()[1])
 
     def _live(self) -> dict[int, _proctree.Process]:
         """Reap adopted orphans that exited and return the job's other processes."""
@@ -96,11 +119,10 @@ class Tree:
     def stop(self) -> None:
         self._stopped.set()
         self._thread.join()
-        if self._leader_fd is not None:
-            os.close(self._leader_fd)
-            self._leader_fd = None
+        self._close_leader_fd()
         if not self.failed:
-            self._live()
+            with contextlib.suppress(OSError, ValueError):
+                self._live()
         # Covers a peak between two polls, for the largest process of the job. It
         # includes file pages, which do not count toward the claim, so cap it there.
         largest = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024
@@ -123,10 +145,15 @@ def launch(
     env = {"MEMRUN_JOB": unit, "MEMRUN_WATCHDOG_PID": str(os.getpid())}
     proc = start(cmd, env, pass_fds)
     tree = Tree(proc.pid, claim)
+    rc = 125
     try:
         rc = wait(proc, tree)
+        tree._leader_reaped = True
         if not tree.failed:
             drain(proc, tree)
+    except (OSError, ValueError) as e:
+        tree.failed = True
+        warn(f"watchdog failed: {e}")
     finally:
         tree.stop()
     if tree.failed and not tree.oom_killed:

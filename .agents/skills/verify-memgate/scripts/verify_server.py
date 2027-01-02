@@ -33,10 +33,15 @@ class _FakeSock:
         self._fd = _FakeSock._next_fd
         self.recvs = list(recvs)
         self.sends = list(sends)
+        self.written = bytearray()
+        self.blocking = True
         self.closed = False
 
     def fileno(self) -> int:
         return self._fd
+
+    def setblocking(self, flag: bool) -> None:
+        self.blocking = flag
 
     def recv(self, _n: int) -> bytes:
         if not self.recvs:
@@ -48,11 +53,14 @@ class _FakeSock:
 
     def send(self, data: bytes, _flags: int = 0) -> int:
         if not self.sends:
+            self.written.extend(data)
             return len(data)
         item = self.sends.pop(0)
         if isinstance(item, OSError):
             raise item
-        return min(len(data), item)
+        n = min(len(data), item)
+        self.written.extend(data[:n])
+        return n
 
     def close(self) -> None:
         self.closed = True
@@ -221,8 +229,134 @@ def check_server_lifecycle() -> list[str]:
     return errors
 
 
+def check_nonblocking_io() -> list[str]:
+    """Verify _accept nonblocking/drain and BlockingIOError safety in _read/_write_status."""
+    real_peer_cred = memgated.peer_cred
+    real_read = _cgroup.read_non_reclaimable
+    real_kill = _cgroup._kill_cgroup
+    _cgroup.read_non_reclaimable = lambda _d: 0
+    _cgroup._kill_cgroup = lambda _d: None
+    try:
+        pending = [_FakeSock([], []), _FakeSock([], []), _FakeSock([], [])]
+
+        class _AcceptSock(_FakeSock):
+            def accept(self) -> tuple[_FakeSock, None]:
+                if not pending:
+                    raise BlockingIOError()
+                return pending.pop(0), None
+
+        creds: list[tuple[int, int] | OSError] = [
+            OSError("reset"),
+            (10, memgated.UID),
+            (11, memgated.UID),
+        ]
+
+        def fake_cred(_sock: Any) -> tuple[int, int]:
+            item = creds.pop(0)
+            if isinstance(item, OSError):
+                raise item
+            return item
+
+        memgated.peer_cred = fake_cred
+        adm = Admission(
+            "10M",
+            "/fake",
+            limits=lambda: (100 * M, 100 * M),
+            clock=lambda: 0.0,
+            mono_clock=lambda: 0.0,
+        )
+        srv: Any = memgated.Server.__new__(memgated.Server)
+        srv.lsock = _AcceptSock([], [])
+        srv.admission = adm
+        srv.claimants = {}
+        sel = _FakeSelector()
+        srv.sel = sel
+        sel.register(srv.lsock, selectors.EVENT_READ)
+
+        srv._accept()
+        accepted = [s for s, (_ev, data) in sel.reg.items() if data is not None]
+        if len(accepted) != 2:
+            return [f"A6 ACCEPT_ABORTED: accepted={len(accepted)} want=2"]
+        if any(s.blocking for s in accepted):
+            return ["A6 ACCEPT_BLOCKING: accepted socket remained blocking"]
+
+        u1, u2 = "memrun-1-00000001.scope", "memrun-2-00000002.scope"
+        s_run = _FakeSock(
+            [
+                json.dumps({"op": "claim", "mem": 60 * M, "unit": u1}).encode() + b"\n",
+                BlockingIOError(),
+            ],
+            [],
+        )
+        s_wait = _FakeSock(
+            [
+                json.dumps({"op": "claim", "mem": 60 * M, "unit": u2}).encode() + b"\n",
+                BlockingIOError(),
+            ],
+            [],
+        )
+        s_pre = _FakeSock([b'{"op":', BlockingIOError(), b' "status"}\n'], [])
+        for sock in (s_run, s_wait, s_pre):
+            sock_any: Any = sock
+            sel.register(sock, selectors.EVENT_READ, memgated.Client(sock_any, 1))
+
+        sel.ready = [s_run, s_wait, s_pre]
+        srv.serve_once(0.0)
+        sel.ready = [s_run, s_wait, s_pre]
+        srv.serve_once(0.0)
+        if len(adm.running) != 1 or len(adm.queue) != 1 or adm.dying:
+            msg = (
+                f"A6 READ_EAGAIN_DROPPED: running={len(adm.running)} "
+                f"queue={len(adm.queue)} dying={len(adm.dying)}"
+            )
+            return [msg]
+        if s_pre not in sel.reg or s_pre.closed:
+            return ["A6 PRE_REQ_EAGAIN_DROPPED: pre-request client dropped on EAGAIN"]
+
+        s_pre.sends = [BlockingIOError(), 12, BlockingIOError(), 10000]
+        sel.ready = [s_pre]
+        srv.serve_once(0.0)
+        for _ in range(3):
+            if s_pre.closed:
+                return ["A6 STATUS_EAGAIN_TRUNCATED: dropped before full write"]
+            sel.ready = [s_pre]
+            srv.serve_once(0.0)
+        sel.ready = [s_pre]
+        srv.serve_once(0.0)
+        if not s_pre.closed:
+            return ["A6 STATUS_NOT_CLOSED: status client stayed open after full write"]
+        try:
+            parsed = json.loads(s_pre.written.decode())
+        except ValueError as exc:
+            return [f"A6 STATUS_CORRUPT_JSON: {exc}"]
+        if len(parsed["running"]) != 1 or len(parsed["queued"]) != 1:
+            return [f"A6 STATUS_BAD_CONTENT: {parsed}"]
+
+        for bad_send in (BrokenPipeError(), 0):
+            s_err = _FakeSock([], [bad_send])
+            s_err_any: Any = s_err
+            c_err = memgated.Client(s_err_any, 1, status=b'{"ok":true}\n')
+            sel.register(s_err, selectors.EVENT_WRITE, c_err)
+            srv._write_status(c_err)
+            if not s_err.closed or s_err in sel.reg:
+                return [f"A6 STATUS_ERR_NOT_DROPPED: send={bad_send!r}"]
+    finally:
+        memgated.peer_cred = real_peer_cred
+        _cgroup.read_non_reclaimable = real_read
+        _cgroup._kill_cgroup = real_kill
+
+    print(
+        "[server_nonblocking] checked _accept, _read EAGAIN, "
+        "_write_status EAGAIN, errors=0"
+    )
+    return []
+
+
 def run_all() -> list[str]:
-    return check_server_lifecycle()
+    errs = check_server_lifecycle()
+    if errs:
+        return errs
+    return check_nonblocking_io()
 
 
 if __name__ == "__main__":

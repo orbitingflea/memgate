@@ -95,16 +95,18 @@ class Server:
             try:
                 pid, uid = peer_cred(sock)
                 if uid == UID:
+                    sock.setblocking(False)
                     self.sel.register(sock, selectors.EVENT_READ, Client(sock, pid))
                 else:
                     sock.close()
             except OSError:
                 sock.close()
-                return
 
     def _read(self, client: Client) -> Job | None:
         try:
             data = client.sock.recv(MAX_REQUEST)
+        except BlockingIOError:
+            return None
         except OSError:
             data = b""
         if client.job:
@@ -132,9 +134,16 @@ class Server:
         return None
 
     def _write_status(self, client: Client) -> None:
-        sent = len(client.status)
-        with contextlib.suppress(OSError):
+        try:
             sent = client.sock.send(client.status, socket.MSG_DONTWAIT)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._drop(client)
+            return
+        if sent <= 0:
+            self._drop(client)
+            return
         client.status = client.status[sent:]
         if not client.status:
             self._drop(client)

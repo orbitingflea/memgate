@@ -126,3 +126,112 @@ def test_write_status_retries_blocking_io_and_drops_on_error(
                 assert s2.closed and fd not in server.sel.get_map()
             finally:
                 b.close()
+
+
+def test_status_turns_skip_redundant_step_without_starving_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from memgate._admission import Admission
+
+    now = [10.0]
+    path = str(tmp_path / "s")
+    adm = Admission(
+        "100M",
+        str(tmp_path),
+        lambda: (1000 * M, 1000 * M),
+        mono_clock=lambda: now[0],
+    )
+    steps = 0
+    real_step = adm.step
+
+    def counted_step() -> list[tuple[Any, dict[str, Any]]]:
+        nonlocal steps
+        steps += 1
+        return real_step()
+
+    monkeypatch.setattr(adm, "step", counted_step)
+    with memgated.listen(path) as lsock, memgated.Server(lsock, adm) as server:
+        c1, c2 = Conn(path), Conn(path)
+        st = Conn(path)
+        try:
+            server.serve_once(0.1)
+            c1.send({"op": "claim", "mem": 600 * M, "unit": unit(1)})
+            c2.send({"op": "claim", "mem": 600 * M, "unit": unit(2)})
+            server.serve_once(0.1)
+            assert c1.recv() == {"event": "admitted"}
+            assert c2.recv() == {"event": "queued", "position": 1}
+            steps = 0
+
+            now[0] = 10.4
+            assert server._select_timeout() == pytest.approx(0.6)
+            st.send({"op": "status"})
+            server.serve_once(0.1)
+            server.serve_once(0.1)
+            assert len(st.recv()["queued"]) == 1
+            assert steps == 0
+
+            now[0] = 11.0
+            assert server._select_timeout() == 0.0
+            st2 = Conn(path)
+            try:
+                server.serve_once(0.1)
+                assert steps == 1
+                assert server._select_timeout() == pytest.approx(1.0)
+            finally:
+                st2.close()
+        finally:
+            c1.close()
+            c2.close()
+            st.close()
+
+
+def test_post_step_send_failure_updates_next_step_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from memgate._admission import Admission
+
+    now = [20.0]
+    path = str(tmp_path / "s")
+    adm = Admission(
+        "100M",
+        str(tmp_path),
+        lambda: (1000 * M, 1000 * M),
+        mono_clock=lambda: now[0],
+    )
+    with memgated.listen(path) as lsock, memgated.Server(lsock, adm) as server:
+        c1, c2 = Conn(path), Conn(path)
+        try:
+            server.serve_once(0.1)
+            c1.send({"op": "claim", "mem": 600 * M, "unit": unit(1)})
+            c2.send({"op": "claim", "mem": 600 * M, "unit": unit(2)})
+
+            real_send = server._send
+
+            def fail_queued(client: memgated.Client, msg: dict[str, Any]) -> bool:
+                if msg.get("event") == "queued":
+                    return False
+                return real_send(client, msg)
+
+            monkeypatch.setattr(server, "_send", fail_queued)
+            server.serve_once(0.1)
+            assert c1.recv() == {"event": "admitted"}
+            assert server._select_timeout() == 0.0
+
+            c3 = Conn(path)
+            try:
+                c1.close()
+                server.serve_once(0.1)
+                assert adm.dying and server._select_timeout() == pytest.approx(0.05)
+                now[0] = 23.0
+                server.serve_once(0.1)
+                assert not adm.dying and server._select_timeout() == pytest.approx(1.0)
+
+                monkeypatch.setattr(server, "_send", lambda _c, _m: False)
+                c3.send({"op": "claim", "mem": 100 * M, "unit": unit(3)})
+                server.serve_once(0.1)
+                assert adm.dying and server._select_timeout() == pytest.approx(0.05)
+            finally:
+                c3.close()
+        finally:
+            c1.close()
+            c2.close()

@@ -15,7 +15,7 @@
 
 ## Internal implementation duties
 
-- Python `memgate` (`_proctree.py`, `_watchdog.py`, `_admission.py`, `_launch.py`) remains the runtime implementation and must stay aligned with `memgate_core` (verified continuously by `tests/test_rattle_conformance.py` whenever `memgate_engine` is built).
+- Python `memgate` (`_proctree.py`, `_watchdog.py`, `_admission.py`, `_launch.py`) remains the runtime implementation and must stay aligned with `memgate_core`. Running `pytest tests/test_rattle_conformance.py` after building `memgate_engine` differentially checks `descendants`, `smaps_rollup` PSS, watchdog enforcement/exit traces, cgroup exit resolution, and admission budget/FIFO stepping against Python (`is_live_process`, `sweep_dying`, and `MetricsState` are covered by `memgate_core_test` and Python unit tests).
 - Callers must supply truthful `/proc` and cgroup v2 readings, deliver poll ticks and stop/error events, enforce returned kill/exit decisions, and avoid mutating `WatchdogState` fields directly outside the state transitions.
 
 ## External assumptions

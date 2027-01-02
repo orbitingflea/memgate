@@ -12,6 +12,11 @@ if [ ! -d "$DEST/.git" ]; then
     git clone "$PINNED_REPO" "$DEST"
 fi
 
+if ! git -C "$DEST" diff --quiet HEAD; then
+    echo "Refusing to reuse dirty Rattle checkout at $DEST" >&2
+    exit 1
+fi
+
 git -C "$DEST" fetch --quiet origin "$PINNED_COMMIT" || true
 git -C "$DEST" checkout --quiet "$PINNED_COMMIT"
 
@@ -21,10 +26,13 @@ if [ "$ACTUAL" != "$PINNED_COMMIT" ]; then
     exit 1
 fi
 
-if [ ! -x "$DEST/rattle/build/rattle" ]; then
+STAMP="$DEST/rattle/build/.pinned-commit"
+if [ ! -x "$DEST/rattle/build/rattle" ] || [ "$(cat "$STAMP" 2>/dev/null || true)" != "$PINNED_COMMIT" ]; then
+    rm -f "$DEST/rattle/build/rattle" "$STAMP"
     echo "Bootstrapping Rattle compiler at $DEST/rattle (see upstream rattle/README.md)..."
     (cd "$DEST/antt" && rustup target add x86_64-unknown-linux-musl)
     (cd "$DEST/rattle" && ./bootstrap.sh)
+    printf '%s\n' "$PINNED_COMMIT" > "$STAMP"
 fi
 
 echo "Pinned Rattle toolchain ready at $DEST/rattle ($PINNED_COMMIT)."

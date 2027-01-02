@@ -1,4 +1,4 @@
-"""Verify that the @rattle module matches the pinned upstream revision."""
+"""Verify that the @rattle module is a clean checkout at the pinned upstream revision."""
 
 PINNED_COMMIT = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
 PINNED_FILES = {
@@ -10,15 +10,39 @@ PINNED_FILES = {
 def _rattle_pin_impl(rctx):
     rattle_root = rctx.path(Label("@rattle//:BUILD.bazel")).dirname.realpath
     repo_root = rattle_root.dirname
-    if repo_root.get_child(".git").exists:
-        git_res = rctx.execute(["git", "-C", str(repo_root), "rev-parse", "HEAD"])
-        if git_res.return_code == 0:
-            head = git_res.stdout.strip()
-            if head != PINNED_COMMIT:
-                fail(
-                    "Rattle checkout at %s is at %s, expected pinned commit %s"
-                    % (repo_root, head, PINNED_COMMIT)
-                )
+    if not repo_root.get_child(".git").exists:
+        fail(
+            "Rattle checkout at %s is missing .git; clone pinned commit %s via ./rattle/setup.sh"
+            % (repo_root, PINNED_COMMIT)
+        )
+
+    git_res = rctx.execute(
+        ["git", "-c", "safe.directory=*", "-C", str(repo_root), "rev-parse", "HEAD"]
+    )
+    if git_res.return_code != 0:
+        fail("Failed to verify git HEAD at %s: %s" % (repo_root, git_res.stderr))
+    head = git_res.stdout.strip()
+    if head != PINNED_COMMIT:
+        fail(
+            "Rattle checkout at %s is at %s, expected pinned commit %s"
+            % (repo_root, head, PINNED_COMMIT)
+        )
+
+    diff_res = rctx.execute(
+        ["git", "-c", "safe.directory=*", "-C", str(repo_root), "diff", "--quiet", "HEAD"]
+    )
+    if diff_res.return_code != 0:
+        fail(
+            "Rattle checkout at %s has modified tracked files; expected clean commit %s"
+            % (repo_root, PINNED_COMMIT)
+        )
+
+    compiler = rattle_root.get_child("build").get_child("rattle")
+    if not compiler.exists:
+        fail(
+            "Bootstrapped Rattle compiler missing at %s; run ./rattle/setup.sh"
+            % compiler
+        )
 
     for rel, expected in PINNED_FILES.items():
         target = rattle_root
@@ -34,8 +58,12 @@ def _rattle_pin_impl(rctx):
                 % (rel, actual, expected, PINNED_COMMIT)
             )
 
-    rctx.file("BUILD.bazel", 'exports_files(["verified.txt"])\n', executable = False)
-    rctx.file("verified.txt", "rattle_commit=%s\n" % PINNED_COMMIT, executable = False)
+    rctx.file("BUILD.bazel", 'exports_files(["pin.bzl"])\n', executable = False)
+    rctx.file(
+        "pin.bzl",
+        'RATTLE_PINNED_COMMIT = "%s"\n' % PINNED_COMMIT,
+        executable = False,
+    )
 
 
 _rattle_pin_repo = repository_rule(

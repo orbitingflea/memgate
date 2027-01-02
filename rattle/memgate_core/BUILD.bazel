@@ -1,7 +1,9 @@
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rattle_pin//:pin.bzl", "RATTLE_PINNED_COMMIT")
 
 rattle_library(
     name = "memgate_core",
+    tags = ["rattle-" + RATTLE_PINNED_COMMIT[:12]],
     deps = ["@rattle//library/std"],
 )
 

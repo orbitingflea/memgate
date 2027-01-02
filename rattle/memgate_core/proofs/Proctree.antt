@@ -10,8 +10,9 @@ from Rattle.memgate_core.crate.needs use
     proctree-descendants-returns-clause-closed-goal,
     proctree-descendants-scan-preserved-goal
 from Rattle.memgate_core.specs.Proctree use
-    IsClosed, IsClosedPrefix, Reachable, mem_u64, no_dups, reach_root, reach_step, smaps_adj_anon,
-    smaps_bound_rss, smaps_bound_sc, unfound_count
+    IsClosed, IsClosedPrefix, MAX_KB, Reachable, U64_MAX, bracketed_smaps_lower_spec,
+    bracketed_smaps_upper_spec, mem_u64, no_dups, reach_root, reach_step, smaps_adj_anon,
+    smaps_bound_rss, smaps_bound_sc, unfound_count, vma_live_anon_upper_spec, vma_pss_hi
 from Rattle.memgate_core.types use proctree-ProcEntry as ProcEntry
 from native.List use get_elem?
 from std.Bool use false≢true
@@ -90,6 +91,47 @@ pub smaps_adj_anon-exact-unshared : (anon lazy : ℕ) (shared_clean : Option ℕ
   smaps_adj_anon anon (Some anon) shared_clean lazy ≡ anon - lazy
 smaps_adj_anon-exact-unshared anon lazy None = grind_qf
 smaps_adj_anon-exact-unshared anon lazy (Some sc) = grind_qf
+
+pub vma_live_anon_upper-zero-file : (rss pss sc sd lazy : ℕ) →
+  vma_live_anon_upper_spec rss pss sc sd 0 lazy ≡ 0
+vma_live_anon_upper-zero-file _ _ _ _ _ = grind_qf
+
+pub vma_live_anon_upper-sound-pure : (anon pss sc sd live lazy lp ls : ℕ) →
+  live + lazy ≤ anon →
+  lp + ls ≡ lazy →
+  ls ≤ sc →
+  live + lp ≤ vma_pss_hi pss sc sd →
+  live ≤ vma_live_anon_upper_spec anon pss sc sd anon lazy
+vma_live_anon_upper-sound-pure anon pss sc sd live lazy lp ls h_rss h_split h_sc h_pss = grind_qf
+
+pub vma_live_anon_upper-sound-mixed : (rss pss sc sd anon live lazy : ℕ) →
+  anon ≢ rss →
+  live + lazy ≤ anon →
+  live ≤ vma_pss_hi pss sc sd →
+  live ≤ vma_live_anon_upper_spec rss pss sc sd anon lazy
+vma_live_anon_upper-sound-mixed rss pss sc sd anon live lazy h_ne h_rss h_pss = grind_qf
+
+pub vma_live_anon_upper-exact-private : (anon lazy : ℕ) →
+  vma_live_anon_upper_spec anon anon 0 0 anon lazy ≡ anon - lazy
+vma_live_anon_upper-exact-private anon lazy = grind_qf
+
+pub bracketed_smaps-lower-le-upper : (lo1 hi1 shmem1 smaps_anon lo2 hi2 shmem2 : ℕ) →
+  bracketed_smaps_lower_spec lo1 lo2 ≤ bracketed_smaps_upper_spec hi1 shmem1 smaps_anon lo2 hi2 shmem2
+bracketed_smaps-lower-le-upper lo1 hi1 shmem1 smaps_anon lo2 hi2 shmem2 = grind_qf
+
+pub bracketed_smaps-upper-le-max-rollup : (hi1 shmem1 smaps_anon lo2 hi2 shmem2 : ℕ) →
+  lo2 ≤ hi2 →
+  bracketed_smaps_upper_spec hi1 shmem1 smaps_anon lo2 hi2 shmem2 ≤ max hi1 hi2
+bracketed_smaps-upper-le-max-rollup hi1 shmem1 smaps_anon lo2 hi2 shmem2 h_le = grind_qf
+
+pub bracketed_smaps-upper-sound : (hi1 shmem1 smaps_anon lo2 hi2 shmem2 live_anon live_shmem : ℕ) →
+  live_anon ≤ smaps_anon →
+  live_shmem ≤ max shmem1 shmem2 →
+  live_anon + live_shmem ≤ MAX_KB →
+  (live_anon + live_shmem) * 1024 ≤ max hi1 hi2 →
+  (live_anon + live_shmem) * 1024 ≤ bracketed_smaps_upper_spec hi1 shmem1 smaps_anon lo2 hi2 shmem2
+bracketed_smaps-upper-sound hi1 shmem1 smaps_anon lo2 hi2 shmem2 live_anon live_shmem h_a h_s h_kb h_r =
+  grind_qf
 
 pub proctree-descendants-returns-clause-closed {𝓁} : proctree-descendants-returns-clause-closed-goal {𝓁}
 proctree-descendants-returns-clause-closed known j e h_at h_pos h_not_root h_ppos h_par =

@@ -124,6 +124,7 @@ def test_proctree_smaps_pss_matches_rattle(monkeypatch: pytest.MonkeyPatch) -> N
     ]
     cmds, expected = [], []
     fields = ("Pss_Anon", "Pss_Shmem", "Anonymous", "Shared_Clean")
+    monkeypatch.setattr(_proctree, "_read_smaps_live_anon", lambda _p: None)
     for rss, anon, shmem, anon_rss, sc, lazy in cases:
         opts = (anon, shmem, anon_rss, sc)
         lines = ["0-1 ---p 0 0:0 0 [rollup]"] + [

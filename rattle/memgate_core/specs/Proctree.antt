@@ -44,6 +44,26 @@ smaps_pss_lower_spec (Some anon) (Some shmem) lazy =
   let net_kb = (anon - lazy) + shmem in
   cond (ltb MAX_KB net_kb) (Some U64_MAX) (Some (net_kb * 1024))
 
+abbrev pub vma_pss_hi : ℕ → ℕ → ℕ → ℕ
+vma_pss_hi pss sc sd = cond (ltb 0 sc || ltb 0 sd) (min U64_MAX (pss + 1)) pss
+
+abbrev pub vma_live_anon_upper_spec : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+vma_live_anon_upper_spec rss pss sc sd anon lazy =
+  cond (ltb 0 anon)
+    (cond (eqb anon rss)
+      (min (anon - lazy) (vma_pss_hi pss sc sd - (lazy - sc)))
+      (min (anon - lazy) (vma_pss_hi pss sc sd)))
+    0
+
+abbrev pub bracketed_smaps_lower_spec : ℕ → ℕ → ℕ
+bracketed_smaps_lower_spec lo1 lo2 = min lo1 lo2
+
+abbrev pub bracketed_smaps_upper_spec : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+bracketed_smaps_upper_spec hi1 shmem1 smaps_anon lo2 hi2 shmem2 =
+  let smaps_kb = smaps_anon + max shmem1 shmem2 in
+  let hi_smaps = cond (ltb MAX_KB smaps_kb) U64_MAX (smaps_kb * 1024) in
+  max lo2 (min hi_smaps (max hi1 hi2))
+
 abbrev pub effective_mem_spec : ℕ → Option ℕ → ℕ
 effective_mem_spec rss None = rss
 effective_mem_spec _ (Some p) = p

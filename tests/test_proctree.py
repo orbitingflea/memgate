@@ -244,3 +244,77 @@ def test_read_environ_falls_back_on_empty_or_exiting_sibling(
     monkeypatch.setattr(_proctree, "read_bytes", fake_read)
     monkeypatch.setattr(_proctree, "_other_tids", lambda _pid: ["101", "102"])
     assert _proctree._read_environ("100") == b"MEMRUN_JOB=job-1-deadbeef.scope\0"
+
+
+@pytest.mark.skipif(not _proctree._pidfd_supported(), reason="needs pidfd")
+def test_tagged_job_kill_ignores_reused_root_pid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = TaggedJob(unit(os.getpid()), os.getpid())
+    with running([sys.executable, "-c", "import time; time.sleep(60)"]) as unrelated:
+        monkeypatch.setattr(TaggedJob, "_tagged", lambda _self: {unrelated.pid})
+        job.kill()
+        time.sleep(0.05)
+        assert unrelated.poll() is None
+
+
+@pytest.mark.skipif(not _proctree._pidfd_supported(), reason="needs pidfd")
+def test_tagged_job_kill_ignores_reused_descendant_pid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = TaggedJob(unit(os.getpid()), os.getpid())
+    env = {**os.environ, "MEMRUN_JOB": job.unit}
+    sleep_cmd = [sys.executable, "-c", "import time; time.sleep(60)"]
+    with (
+        running(sleep_cmd, env=env) as target,
+        running(sleep_cmd) as unrelated,
+    ):
+        real_processes = _proctree.processes
+
+        def spoofed() -> dict[int, Process]:
+            procs = real_processes()
+            procs[unrelated.pid] = Process(target.pid, False, 0)
+            return procs
+
+        monkeypatch.setattr(_proctree, "processes", spoofed)
+        job.kill()
+        assert target.wait(timeout=5) == -9
+        time.sleep(0.05)
+        assert unrelated.poll() is None
+
+
+def test_tagged_job_kill_reaches_cleared_env_descendant() -> None:
+    job = TaggedJob(unit(os.getpid()), os.getpid())
+    env = {**os.environ, "MEMRUN_JOB": job.unit}
+    spawn = (
+        "import subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], env={}); "
+        "print(p.pid, flush=True); "
+        "time.sleep(60)"
+    )
+    with running(
+        [sys.executable, "-c", spawn], env=env, text=True, stdout=subprocess.PIPE
+    ) as parent:
+        assert parent.stdout is not None
+        child_pid = int(parent.stdout.readline().strip())
+        job.kill()
+        assert parent.wait(timeout=5) == -9
+        _wait_until(
+            lambda: child_pid not in (procs := _proctree.processes())
+            or procs[child_pid].zombie
+        )
+
+
+def test_tagged_job_kill_falls_back_when_pidfd_send_signal_denied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def deny(_fd: int, _sig: int) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr(_proctree.signal, "pidfd_send_signal", deny, raising=False)
+    assert _proctree._pidfd_supported() is False
+    job = TaggedJob(unit(os.getpid()), os.getpid())
+    env = {**os.environ, "MEMRUN_JOB": job.unit}
+    with running([sys.executable, "-c", "import time; time.sleep(60)"], env=env) as p:
+        job.kill()
+        assert p.wait(timeout=5) == -9

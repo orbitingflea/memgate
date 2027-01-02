@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import signal
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from typing import NamedTuple
 
 from memgate.common import UID, UNIT_RE, find_int, read_bytes
@@ -16,6 +17,68 @@ class Process(NamedTuple):
     zombie: bool
     rss: int
     """Anonymous and shared bytes; pages shared by processes count in each."""
+
+
+def _stat_info(pid: int) -> tuple[int, int] | None:
+    try:
+        buf = read_bytes(f"/proc/{pid}/stat")
+    except OSError:
+        return None
+    end = buf.rfind(b")")
+    if end == -1:
+        return None
+    fields = buf[end + 2 :].split()
+    if len(fields) <= 19:
+        return None
+    try:
+        return int(fields[1]), int(fields[19])
+    except ValueError:
+        return None
+
+
+def _pidfd_alive(fd: int) -> bool:
+    try:
+        signal.pidfd_send_signal(fd, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _pidfd_supported() -> bool:
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        return False
+    try:
+        fd = os.pidfd_open(os.getpid())
+    except OSError as e:
+        return not (
+            isinstance(e, PermissionError) or e.errno in (errno.ENOSYS, errno.EPERM)
+        )
+    try:
+        signal.pidfd_send_signal(fd, 0)
+    except OSError as e:
+        return not (
+            isinstance(e, PermissionError) or e.errno in (errno.ENOSYS, errno.EPERM)
+        )
+    finally:
+        os.close(fd)
+    return True
+
+
+def _kill_pidfd(fd: int) -> None:
+    try:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+    finally:
+        os.close(fd)
+
+
+def _children(procs: Mapping[int, Process]) -> dict[int, list[int]]:
+    children: dict[int, list[int]] = {}
+    for pid, proc in procs.items():
+        children.setdefault(proc.parent, []).append(pid)
+    return children
 
 
 def _other_tids(pid: int | str) -> list[str]:
@@ -86,9 +149,7 @@ def processes() -> dict[int, Process]:
 
 def descendants(roots: Iterable[int], procs: Mapping[int, Process]) -> set[int]:
     """Return every process below roots, without the roots."""
-    children: dict[int, list[int]] = {}
-    for pid, proc in procs.items():
-        children.setdefault(proc.parent, []).append(pid)
+    children = _children(procs)
     found: set[int] = set()
     pending = [pid for pid in roots if pid > 0]
     while pending:
@@ -153,8 +214,11 @@ class TaggedJob(NamedTuple):
     def parse(cls, unit: str, memrun: int) -> TaggedJob | None:
         return cls(unit, memrun) if UNIT_RE.fullmatch(unit) else None
 
+    def _tag(self) -> bytes:
+        return b"\0MEMRUN_JOB=" + self.unit.encode() + b"\0"
+
     def _tagged(self) -> set[int]:
-        tag = b"\0MEMRUN_JOB=" + self.unit.encode() + b"\0"
+        tag = self._tag()
         tagged: set[int] = set()
         for name in os.listdir("/proc"):
             if name.isdigit():
@@ -162,6 +226,46 @@ class TaggedJob(NamedTuple):
                     if tag in b"\0" + _read_environ(name):
                         tagged.add(int(name))
         return tagged
+
+    def _pin_root(self, pid: int, tag: bytes) -> tuple[int, int] | None:
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError:
+            return None
+        try:
+            raw = _read_environ(str(pid))
+            stat = _stat_info(pid)
+            if tag in b"\0" + raw and stat is not None and _pidfd_alive(fd):
+                return fd, stat[1]
+        except OSError:
+            pass
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+        return None
+
+    def _pin_child(
+        self, child: int, parent: int, parent_fd: int, parent_start: int
+    ) -> tuple[int, int] | None:
+        try:
+            fd = os.pidfd_open(child)
+        except OSError:
+            return None
+        try:
+            stat = _stat_info(child)
+            if (
+                stat is not None
+                and stat[0] == parent
+                and stat[1] >= parent_start
+                and _pidfd_alive(parent_fd)
+            ):
+                return fd, stat[1]
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+        return None
 
     def _measure(self, *roots: int) -> int:
         tagged, procs = self._tagged(), processes()
@@ -176,5 +280,48 @@ class TaggedJob(NamedTuple):
         return used, used
 
     def kill(self) -> None:
-        if tagged := self._tagged():
+        if not (tagged := self._tagged()):
+            return
+        if not _pidfd_supported():
             kill(tagged | descendants(tagged, processes()))
+            return
+        children = _children(processes())
+        tag = self._tag()
+        seen: set[int] = set()
+        stack: list[tuple[int, int, int, Iterator[int]]] = []
+        try:
+            for root in tagged:
+                if root <= 0 or root in seen:
+                    continue
+                pinned = self._pin_root(root, tag)
+                if pinned is None:
+                    continue
+                seen.add(root)
+                stack.append((root, pinned[0], pinned[1], iter(children.get(root, ()))))
+                while stack:
+                    parent, parent_fd, parent_start, pending = stack[-1]
+                    child = next(pending, None)
+                    if child is None:
+                        stack.pop()
+                        _kill_pidfd(parent_fd)
+                        continue
+                    if child <= 0 or child in seen:
+                        continue
+                    pinned_child = self._pin_child(
+                        child, parent, parent_fd, parent_start
+                    )
+                    if pinned_child is None:
+                        continue
+                    seen.add(child)
+                    stack.append(
+                        (
+                            child,
+                            pinned_child[0],
+                            pinned_child[1],
+                            iter(children.get(child, ())),
+                        )
+                    )
+        finally:
+            while stack:
+                _, fd, _, _ = stack.pop()
+                os.close(fd)

@@ -343,14 +343,46 @@ def _tagged_by_unit(units: Collection[str]) -> dict[str, set[int]]:
     return found
 
 
-def _parse_smaps_pss(raw: bytes) -> int | None:
+class _Rollup(NamedTuple):
+    anon: int
+    shmem: int
+    lazy: int
+    anon_rss: int | None
+    sc: int | None
+
+
+def _parse_rollup(raw: bytes) -> _Rollup | None:
     buf = b"\n" + raw + b"\n"
     anon = find_int(buf, b"\nPss_Anon:")
     shmem = find_int(buf, b"\nPss_Shmem:")
     if anon is None or shmem is None:
         return None
-    lazy = find_int(buf, b"\nLazyFree:") or 0
-    return max(0, anon + shmem - lazy) * 1024
+    return _Rollup(
+        anon,
+        shmem,
+        find_int(buf, b"\nLazyFree:") or 0,
+        find_int(buf, b"\nAnonymous:"),
+        find_int(buf, b"\nShared_Clean:"),
+    )
+
+
+def _rollup_bounds(r: _Rollup) -> tuple[int, int]:
+    if r.lazy <= 0:
+        exact = max(0, r.anon + r.shmem) * 1024
+        return exact, exact
+    lo_anon = max(0, r.anon - r.lazy)
+    hi_anon = r.anon
+    if r.anon_rss is not None:
+        hi_anon = min(hi_anon, max(0, r.anon_rss - r.lazy))
+    if r.sc is not None:
+        hi_anon = min(hi_anon, max(0, r.anon - max(0, r.lazy - r.sc)))
+    hi_anon = max(lo_anon, hi_anon)
+    return max(0, lo_anon + r.shmem) * 1024, max(0, hi_anon + r.shmem) * 1024
+
+
+def _parse_smaps_pss(raw: bytes) -> int | None:
+    r = _parse_rollup(raw)
+    return None if r is None else _rollup_bounds(r)[1]
 
 
 def smaps_rollup_supported() -> bool:
@@ -372,17 +404,27 @@ def _job_pids(
     ) & procs.keys()
 
 
-def _pid_non_reclaimable(pid: int, procs: Mapping[int, Process]) -> int:
+def _pid_non_reclaimable_bounds(
+    pid: int, procs: Mapping[int, Process]
+) -> tuple[int, int]:
     try:
         raw = _read_smaps_rollup(pid)
     except (FileNotFoundError, ProcessLookupError):
-        return 0
+        return 0, 0
     except PermissionError:
-        return procs[pid].rss
+        rss = procs[pid].rss
+        return rss, rss
     if not raw:
-        return 0
-    used = _parse_smaps_pss(raw)
-    return procs[pid].rss if used is None else used
+        return 0, 0
+    r = _parse_rollup(raw)
+    if r is None:
+        rss = procs[pid].rss
+        return rss, rss
+    return _rollup_bounds(r)
+
+
+def _pid_non_reclaimable(pid: int, procs: Mapping[int, Process]) -> int:
+    return _pid_non_reclaimable_bounds(pid, procs)[1]
 
 
 def non_reclaimable(pids: Collection[int], procs: Mapping[int, Process]) -> int:
@@ -455,17 +497,21 @@ class TaggedJob(NamedTuple):
         os.close(fd)
         return None
 
-    def _measure(self, *roots: int) -> int:
+    def _measure_bounds(self, *roots: int) -> tuple[int, int]:
         tagged, procs = self._tagged(), processes()
         pids = _job_pids(tagged, _children(procs), procs, *roots)
-        return non_reclaimable(pids, procs)
+        lo = hi = 0
+        for pid in pids:
+            p_lo, p_hi = _pid_non_reclaimable_bounds(pid, procs)
+            lo += p_lo
+            hi += p_hi
+        return lo, hi
 
     def non_reclaimable(self) -> int:
-        return self._measure()
+        return self._measure_bounds()[1]
 
     def sample_non_reclaimable(self) -> tuple[int, int]:
-        used = self._measure(self.memrun)
-        return used, used
+        return self._measure_bounds(self.memrun)
 
     def _kill_pidfd_tree(
         self,
@@ -534,20 +580,24 @@ def sample_jobs(
         return [], [0] * len(dying)
     procs = processes()
     children = _children(procs)
-    pid_cache: dict[int, int] = {}
+    pid_cache: dict[int, tuple[int, int]] = {}
 
-    def measure(tagged: set[int], *roots: int) -> int:
+    def measure(tagged: set[int], *roots: int) -> tuple[int, int]:
         pids = _job_pids(tagged, children, procs, *roots)
-        total = 0
+        lo = hi = 0
         for pid in pids:
             if pid not in pid_cache:
-                pid_cache[pid] = _pid_non_reclaimable(pid, procs)
-            total += pid_cache[pid]
-        return total
+                pid_cache[pid] = _pid_non_reclaimable_bounds(pid, procs)
+            p_lo, p_hi = pid_cache[pid]
+            lo += p_lo
+            hi += p_hi
+        return lo, hi
 
-    running_used = [measure(tagged_by_unit[job.unit], job.memrun) for job in running]
-    dying_used = [measure(tagged_by_unit[job.unit]) for job in dying]
-    return running_used, [*running_used, *dying_used]
+    running_bounds = [measure(tagged_by_unit[job.unit], job.memrun) for job in running]
+    running_lo = [lo for lo, _ in running_bounds]
+    running_hi = [hi for _, hi in running_bounds]
+    dying_hi = [measure(tagged_by_unit[job.unit])[1] for job in dying]
+    return running_lo, [*running_hi, *dying_hi]
 
 
 def kill_jobs(jobs: Sequence[TaggedJob]) -> None:

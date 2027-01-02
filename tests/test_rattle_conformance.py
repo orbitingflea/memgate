@@ -118,36 +118,34 @@ def test_proctree_descendants_matches_rattle_on_random_and_cyclic_graphs() -> No
 
 
 def test_proctree_smaps_pss_matches_rattle(monkeypatch: pytest.MonkeyPatch) -> None:
-    cases: list[tuple[int, int | None, int | None, int]] = [
-        (4096, None, None, 0),
-        (4096, 10, None, 0),
-        (4096, None, 10, 0),
-        (4096, 10, 20, 0),
-        (4096, 10, 20, 5),
-        (4096, 10, 5, 50),
-        (0, 0, 0, 0),
-        (8192, 100, 250, 12),
+    cases = [
+        (4096, None, None, None, None, 0),
+        (4096, 10, None, 10, 0, 0),
+        (4096, None, 10, 10, 0, 0),
+        (4096, 10, 20, 10, 0, 5),
+        (4096, 30, 5, 65, 40, 40),
+        (4096, 60, 20, 100, 10, 40),
+        (4096, 50, 0, 70, 40, 40),
+        (4096, 10, 20, 10, 0, 50),
+        (4096, 30, 5, None, None, 40),
+        (0, 0, 0, 0, 0, 0),
     ]
-    cmds: list[str] = []
-    expected: list[int] = []
-    for rss, anon, shmem, lazy in cases:
-        lines = ["0-1 ---p 0 0:0 0 [rollup]"]
-        if anon is not None:
-            lines.append(f"Pss_Anon: {anon} kB")
-        if shmem is not None:
-            lines.append(f"Pss_Shmem: {shmem} kB")
+    cmds, expected = [], []
+    fields = ("Pss_Anon", "Pss_Shmem", "Anonymous", "Shared_Clean")
+    for rss, anon, shmem, anon_rss, sc, lazy in cases:
+        opts = (anon, shmem, anon_rss, sc)
+        lines = ["0-1 ---p 0 0:0 0 [rollup]"] + [
+            f"{k}: {v} kB" for k, v in zip(fields, opts) if v is not None
+        ]
         if lazy:
             lines.append(f"LazyFree: {lazy} kB")
         payload = ("\n".join(lines) + "\n").encode()
-        monkeypatch.setattr(_proctree, "read_bytes", lambda _p, b=payload: b)
-        procs = {1: Process(0, False, rss)}
-        expected.append(_proctree.non_reclaimable(procs, procs))
-        a_s = "-" if anon is None else str(anon)
-        s_s = "-" if shmem is None else str(shmem)
-        cmds.append(f"PSS {rss} {a_s} {s_s} {lazy}")
+        monkeypatch.setattr(_proctree, "_read_smaps_rollup", lambda _p, b=payload: b)
+        expected.append(_proctree.non_reclaimable({1}, {1: Process(0, False, rss)}))
+        toks = " ".join("-" if v is None else str(v) for v in opts)
+        cmds.append(f"PSS {rss} {toks} {lazy}")
 
-    outputs = _run_engine(cmds)
-    assert [int(x) for x in outputs] == expected
+    assert [int(x) for x in _run_engine(cmds)] == expected
 
 
 class _FakeProc:

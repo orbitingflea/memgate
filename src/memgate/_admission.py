@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import dataclasses
-import os
 import time
 from collections.abc import Callable
 from typing import Any, NamedTuple, cast
 
-from memgate._cgroup import Scope
+from memgate._cgroup import Scope, discover_scopes
 from memgate._proctree import TaggedJob, kill_jobs, sample_jobs
 from memgate.common import MIN_CLAIM, SLICE, mem_limits, parse_reserve
 
@@ -73,27 +72,8 @@ class Admission:
 
     def recover(self) -> None:
         """Discover live capped scopes already running in slice_dir."""
-        if self.watchdog:
-            return
-        try:
-            with os.scandir(self.slice_dir) as it:
-                entries = sorted(it, key=lambda e: e.name)
-        except OSError:
-            return
-        for entry in entries:
-            try:
-                is_dir = entry.is_dir(follow_symlinks=False)
-            except OSError:
-                continue
-            if not is_dir:
-                continue
-            scope = Scope.parse(entry.name, self.slice_dir)
-            if scope is None or scope.populated() is not True:
-                continue
-            claim = scope.memory_max()
-            if claim is None:
-                continue
-            self.surviving[scope] = claim
+        if not self.watchdog:
+            self.surviving.update(discover_scopes(self.slice_dir))
 
     def _prune_surviving(self) -> None:
         for scope in list(self.surviving):
@@ -144,11 +124,11 @@ class Admission:
                 del self.dying[scope]
         self._prune_surviving()
         decided: list[tuple[Job, dict[str, Any]]] = []
+        if not self.queue:
+            return decided
         admission: dict[str, Any] = {"event": "admitted"}
         if self.watchdog:
             admission["watchdog"] = True
-        if not self.queue:
-            return decided
         b = self.budget()
         limit = b.mem_total - b.reserve
         refusal = {"event": "refused", "max_claim": b.max_claim, "reserve": b.reserve}
@@ -179,7 +159,7 @@ class Admission:
                 unused_claims += head.mem
                 self.metrics.admitted += 1
                 self.metrics.wait_seconds_total += max(0.0, now - head.queued)
-                decided.append((head, admission))
+                decided.append((head, admission.copy()))
             consumed += 1
         del self.queue[:consumed]
         self.metrics.max_queue_depth = max(
@@ -203,11 +183,7 @@ class Admission:
                 )
             jobs: list[int] = []
             scopes: list[int] = []
-            for scope in running:
-                job_used, scope_used = scope.sample_non_reclaimable()
-                jobs.append(job_used)
-                scopes.append(scope_used)
-            for scope, _claim in surviving:
+            for scope in (*running, *(s for s, _ in surviving)):
                 job_used, scope_used = scope.sample_non_reclaimable()
                 jobs.append(job_used)
                 scopes.append(scope_used)

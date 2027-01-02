@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
 
 import pytest
 from helpers import M, write_stat
@@ -28,10 +27,13 @@ def test_parse_sizes() -> None:
         with pytest.raises(ValueError):
             common.parse_claim(spec)
     assert common.parse_reserve("15%", 1000) == 150
+    assert common.parse_reserve(" 15% ", 1000) == 150
     assert common.parse_reserve("1M", 2 * M) == M
     for spec in ["100%", "-1%", "nan%", "inf%", "2M", "x"]:
         with pytest.raises(ValueError):
             common.parse_reserve(spec, 2 * M)
+    with pytest.raises(ValueError):
+        common.parse_reserve("0%", 0)
 
 
 def test_parse_duration() -> None:
@@ -223,29 +225,38 @@ def test_mem_limits_meminfo_edge_cases(
             common.mem_limits(str(cg))
 
 
+def test_find_int_without_trailing_newline() -> None:
+    assert common.find_int(b"\nPPid:\t1234", b"\nPPid:") == 1234
+    assert common.find_int(b"\nPPid:\t9", b"\nPPid:") == 9
+    assert common.find_int(b"\nOther:\t1", b"\nPPid:") is None
+    with pytest.raises(ValueError):
+        common.find_int(b"\nPPid:", b"\nPPid:")
+
+
 def test_in_job_accepts_generic_scope(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     u = "worker-42-0123abcd.scope"
-    rel = f"/user.slice/memgate.slice/{u}"
-    (tmp_path / "cgroup").write_text(f"0::{rel}\n")
-    (tmp_path / "max").write_text(f"{64 * M}\n")
-    files = {
-        "/proc/self/cgroup": tmp_path / "cgroup",
-        f"/sys/fs/cgroup{rel}/memory.max": tmp_path / "max",
-    }
-
-    def fake_open(path: str) -> Any:
-        return open(files[path])
-
-    monkeypatch.setattr(common, "open", fake_open, raising=False)
+    root = tmp_path / "cgroup"
+    self_cg = tmp_path / "self_cgroup"
+    monkeypatch.setattr(common, "CGROUP_ROOT", str(root))
+    monkeypatch.setattr(common, "SELF_CGROUP", str(self_cg))
     monkeypatch.setenv("MEMRUN_JOB", u)
+
+    scope_dir = root / "user.slice" / "memgate.slice" / u
+    job_dir = scope_dir / "job"
+    job_dir.mkdir(parents=True)
+    (scope_dir / "memory.max").write_text(f"{64 * M}\n")
+    (job_dir / "memory.max").write_text(f"{64 * M}\n")
+
+    self_cg.write_text(f"0::/user.slice/memgate.slice/{u}\n")
     assert common.in_job()
 
-    rel_job = f"/user.slice/memgate.slice/{u}/job"
-    (tmp_path / "cgroup").write_text(f"0::{rel_job}\n")
-    files[f"/sys/fs/cgroup{rel_job}/memory.max"] = tmp_path / "max"
+    self_cg.write_text(f"0::/user.slice/memgate.slice/{u}/job\n")
     assert common.in_job()
 
-    (tmp_path / "max").write_text("max\n")
+    (job_dir / "memory.max").write_text("max\n")
+    assert not common.in_job()
+
+    self_cg.write_text(f"0::/../../escape/memgate.slice/{u}\n")
     assert not common.in_job()

@@ -203,3 +203,28 @@ def test_scope_populated_and_memory_max(
 
     monkeypatch.setattr(_cgroup, "read_kv", raise_emfile)
     assert scope.populated() is None
+
+
+def test_discover_scopes_filters_live_capped_directories(tmp_path: Path) -> None:
+    assert _cgroup.discover_scopes(str(tmp_path / "missing")) == {}
+
+    live = tmp_path / unit(21)
+    live.mkdir()
+    (live / "cgroup.events").write_text("populated 1\n")
+    (live / "memory.max").write_text(f"{64 * M}\n")
+
+    empty = tmp_path / unit(22)
+    empty.mkdir()
+    (empty / "cgroup.events").write_text("populated 0\n")
+    (empty / "memory.max").write_text(f"{64 * M}\n")
+
+    uncapped = tmp_path / unit(23)
+    uncapped.mkdir()
+    (uncapped / "cgroup.events").write_text("populated 1\n")
+    (uncapped / "memory.max").write_text("max\n")
+
+    (tmp_path / unit(24)).symlink_to(live)
+    (tmp_path / "other.scope").mkdir()
+
+    found = _cgroup.discover_scopes(str(tmp_path))
+    assert found == {_cgroup.Scope(unit(21), str(live)): 64 * M}

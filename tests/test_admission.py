@@ -504,8 +504,6 @@ def test_transient_read_error_does_not_prune_surviving_scope(
 ) -> None:
     import errno
 
-    from memgate import _cgroup
-
     d1 = _make_scope(tmp_path, 1, 600 * M, 100 * M)
     adm = Admission(
         "100M",
@@ -550,7 +548,9 @@ def test_status_reports_per_job_used_memory_without_extra_reads(
     adm = Admission("100M", str(tmp_path), lambda: (1000 * M, 960 * M))
     j1 = adm.submit("plain", 300 * M, unit(1), 1)
     j2 = adm.submit("split", 400 * M, unit(2), 2)
-    assert [ev["event"] for _, ev in adm.step()] == ["admitted", "admitted"]
+    admitted = adm.step()
+    assert [ev["event"] for _, ev in admitted] == ["admitted", "admitted"]
+    assert admitted[0][1] is not admitted[1][1]
     adm.submit("waiting", 400 * M, unit(3), 3)
     write_stat(tmp_path / unit(1), 120 * M)
     write_stat(tmp_path / unit(2), 208 * M)

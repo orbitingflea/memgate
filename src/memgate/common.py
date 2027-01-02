@@ -69,11 +69,14 @@ def parse_claim(spec: str) -> int:
 
 
 def parse_reserve(spec: str, total: int) -> int:
-    if spec.endswith("%"):
-        if not 0 <= (pct := float(spec[:-1])) < 100:
+    s = spec.strip()
+    if s.endswith("%"):
+        if not 0 <= (pct := float(s[:-1])) < 100:
             raise ValueError(f"reserve {spec!r} is not in [0%, 100%)")
-        return int(total * pct / 100)
-    if (reserve := parse_size(spec)) >= total:
+        reserve = int(total * pct / 100)
+    else:
+        reserve = parse_size(s)
+    if reserve >= total:
         raise ValueError(f"reserve {spec!r} is not below total memory")
     return reserve
 
@@ -93,19 +96,15 @@ def find_int(buf: bytes, needle: bytes) -> int | None:
     pos = 0
     while (i := buf.find(needle, pos)) != -1:
         after = i + len(needle)
-        if buf[after] in _WS:
+        if after == len(buf) or buf[after] in _WS:
             end = buf.find(b"\n", after)
-            parts = buf[after:end].split(None, 1)
+            chunk = buf[after:] if end == -1 else buf[after:end]
+            parts = chunk.split(None, 1)
             if not parts:
                 raise ValueError(f"missing value for {needle[1:].decode()}")
             return int(parts[0])
         pos = after
     return None
-
-
-def read_kv(path: str) -> dict[str, int]:
-    with open(path) as f:
-        return {k.rstrip(":"): int(v) for k, v, *_ in map(str.split, f)}
 
 
 def read_non_reclaimable(cg_dir: str) -> int:
@@ -216,12 +215,13 @@ def in_job() -> bool:
     unit = os.environ.get("MEMRUN_JOB", "")
     if not UNIT_RE.fullmatch(unit):
         return False
+    root = os.path.normpath(CGROUP_ROOT)
+    cg = _self_cgroup(root)
+    if cg == root or not cg.endswith(
+        (f"/memgate.slice/{unit}", f"/memgate.slice/{unit}/job")
+    ):
+        return False
     try:
-        with open("/proc/self/cgroup") as f:
-            rel = next((s[3:].strip() for s in f if s.startswith("0::")), "")
-        if not rel.endswith((f"/memgate.slice/{unit}", f"/memgate.slice/{unit}/job")):
-            return False
-        with open(f"/sys/fs/cgroup{rel}/memory.max") as f:
-            return int(f.read()) > 0
+        return int(read_bytes(f"{cg}/memory.max")) > 0
     except (OSError, ValueError):
         return False

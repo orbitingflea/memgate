@@ -11,7 +11,7 @@ from Rattle.memgate_core.crate.needs use
     proctree-descendants-scan-preserved-goal
 from Rattle.memgate_core.specs.Proctree use
     IsClosed, IsClosedPrefix, Reachable, mem_u64, no_dups, reach_root, reach_step, smaps_adj_anon,
-    smaps_bound_dirty, smaps_bound_rss, smaps_bound_sc, unfound_count
+    smaps_bound_rss, smaps_bound_sc, smaps_bound_vma, unfound_count, vma_lazy_pss_lo_spec
 from Rattle.memgate_core.types use proctree-ProcEntry as ProcEntry
 from native.List use get_elem?
 from std.Bool use false≢true
@@ -62,72 +62,59 @@ pub smaps_bound_sc-le : (acc anon lazy : ℕ) (shared_clean : Option ℕ) →
 smaps_bound_sc-le _ _ _ None = omega
 smaps_bound_sc-le acc anon lazy (Some sc) = grind_qf
 
-pub smaps_bound_dirty-le : (acc anon lazy : ℕ) (pss_dirty : Option ℕ) →
-  smaps_bound_dirty acc anon pss_dirty lazy ≤ acc
-smaps_bound_dirty-le _ _ _ None = omega
-smaps_bound_dirty-le acc anon lazy (Some pd) = grind_qf
+pub smaps_bound_vma-le : (acc anon : ℕ) (vma_lo : Option ℕ) →
+  smaps_bound_vma acc anon vma_lo ≤ acc
+smaps_bound_vma-le _ _ None = omega
+smaps_bound_vma-le acc anon (Some vl) = grind_qf
 
-pub smaps_bound_sc-floor : (acc anon lazy : ℕ) (shared_clean : Option ℕ) →
-  anon - lazy ≤ acc →
-  anon - lazy ≤ smaps_bound_sc acc anon shared_clean lazy
-smaps_bound_sc-floor _ _ _ None h = h
-smaps_bound_sc-floor acc anon lazy (Some sc) h = grind_qf
+pub smaps_lower-sound : (anon live lazy : ℕ) →
+  anon ≤ live + lazy →
+  anon - lazy ≤ live
+smaps_lower-sound anon live lazy h = omega
 
-pub smaps_bound_dirty-floor : (acc anon lazy : ℕ) (pss_dirty : Option ℕ) →
-  anon - lazy ≤ acc →
-  anon - lazy ≤ smaps_bound_dirty acc anon pss_dirty lazy
-smaps_bound_dirty-floor _ _ _ None h = h
-smaps_bound_dirty-floor acc anon lazy (Some pd) h = grind_qf
+pub vma_lazy_pss_lo-sound : (pss anon_rss sc lazy live live_rss lp ls ls_pss : ℕ) →
+  live + lp + ls_pss ≡ pss →
+  live_rss + lp + ls ≡ anon_rss →
+  live ≤ live_rss →
+  ls_pss ≤ ls →
+  lp + ls ≡ lazy →
+  ls ≤ sc →
+  vma_lazy_pss_lo_spec pss anon_rss sc lazy ≤ lp + ls_pss
+vma_lazy_pss_lo-sound pss anon_rss sc lazy live live_rss lp ls ls_pss h1 h2 h3 h4 h5 h6 = grind_qf
 
-pub smaps_adj_anon-sound : (anon r sc pd live lazy lp ls : ℕ) →
+pub vma_lazy_pss_lo-exact-private : (pss anon_rss lazy : ℕ) →
+  lazy ≤ pss →
+  vma_lazy_pss_lo_spec pss anon_rss 0 lazy ≡ lazy
+vma_lazy_pss_lo-exact-private pss anon_rss lazy h = grind_qf
+
+pub vma_lazy_pss_lo-exact-shared-private-live : (pss anon_rss live ls_pss lazy : ℕ) →
+  live + ls_pss ≡ pss →
+  live + lazy ≡ anon_rss →
+  ls_pss ≤ lazy →
+  vma_lazy_pss_lo_spec pss anon_rss lazy lazy ≡ ls_pss
+vma_lazy_pss_lo-exact-shared-private-live pss anon_rss live ls_pss lazy h1 h2 h3 = grind_qf
+
+pub smaps_adj_anon-sound : (anon r sc vma_lo live lazy lp ls : ℕ) →
   live + lp ≤ anon →
   lp + ls ≡ lazy →
   live + lazy ≤ r →
   ls ≤ sc →
-  live ≤ pd →
-  live ≤ smaps_adj_anon anon (Some r) (Some sc) (Some pd) lazy
-smaps_adj_anon-sound anon r sc pd live lazy lp ls h_pss h_split h_rss h_sc h_pd = grind_qf
+  live + vma_lo ≤ anon →
+  live ≤ smaps_adj_anon anon (Some r) (Some sc) (Some vma_lo) lazy
+smaps_adj_anon-sound anon r sc vma_lo live lazy lp ls h_pss h_split h_rss h_sc h_vma = grind_qf
 
-pub smaps_adj_anon-floor : (anon r lazy : ℕ) (shared_clean pss_dirty : Option ℕ) →
-  anon ≤ r →
-  anon - lazy ≤ smaps_adj_anon anon (Some r) shared_clean pss_dirty lazy
-smaps_adj_anon-floor anon r lazy shared_clean pss_dirty h_le =
-  let h1 : anon - lazy ≤ smaps_bound_rss anon (Some r) lazy = grind_qf in
-  let h2 : anon - lazy ≤ smaps_bound_sc (smaps_bound_rss anon (Some r) lazy) anon shared_clean lazy =
-        smaps_bound_sc-floor (smaps_bound_rss anon (Some r) lazy) anon lazy shared_clean h1 in
-  let h3 : anon - lazy ≤ smaps_bound_dirty (smaps_bound_sc (smaps_bound_rss anon (Some r) lazy) anon shared_clean lazy) anon pss_dirty lazy =
-        smaps_bound_dirty-floor (smaps_bound_sc (smaps_bound_rss anon (Some r) lazy) anon shared_clean lazy) anon lazy pss_dirty h2 in
-  grind_qf (h3)
-
-pub smaps_adj_anon-le-pss : (anon lazy : ℕ) (anon_rss shared_clean pss_dirty : Option ℕ) →
-  smaps_adj_anon anon anon_rss shared_clean pss_dirty lazy ≤ anon
-smaps_adj_anon-le-pss anon lazy anon_rss shared_clean pss_dirty =
+pub smaps_adj_anon-le-pss : (anon lazy : ℕ) (anon_rss shared_clean vma_lo : Option ℕ) →
+  smaps_adj_anon anon anon_rss shared_clean vma_lo lazy ≤ anon
+smaps_adj_anon-le-pss anon lazy anon_rss shared_clean vma_lo =
   let h1 = smaps_bound_rss-le anon lazy anon_rss in
   let h2 = smaps_bound_sc-le (smaps_bound_rss anon anon_rss lazy) anon lazy shared_clean in
-  let h3 = smaps_bound_dirty-le (smaps_bound_sc (smaps_bound_rss anon anon_rss lazy) anon shared_clean lazy) anon lazy pss_dirty in
+  let h3 = smaps_bound_vma-le (smaps_bound_sc (smaps_bound_rss anon anon_rss lazy) anon shared_clean lazy) anon vma_lo in
   grind_qf (h1, h2, h3)
 
-pub smaps_adj_anon-exact-unshared : (anon lazy : ℕ) (shared_clean pss_dirty : Option ℕ) →
-  smaps_adj_anon anon (Some anon) shared_clean pss_dirty lazy ≡ anon - lazy
-smaps_adj_anon-exact-unshared anon lazy shared_clean pss_dirty =
-  let h_lo = smaps_adj_anon-floor anon anon lazy shared_clean pss_dirty omega in
-  let h2 = smaps_bound_sc-le (smaps_bound_rss anon (Some anon) lazy) anon lazy shared_clean in
-  let h3 = smaps_bound_dirty-le (smaps_bound_sc (smaps_bound_rss anon (Some anon) lazy) anon shared_clean lazy) anon lazy pss_dirty in
-  grind_qf (h_lo, h2, h3)
-
-pub smaps_adj_anon-exact-dirty : (anon r sc live lazy lp ls : ℕ) →
-  live + lp ≤ anon →
-  anon ≤ live + lazy →
-  lp + ls ≡ lazy →
-  live + lazy ≤ r →
-  ls ≤ sc →
-  smaps_adj_anon anon (Some r) (Some sc) (Some live) lazy ≡ live
-smaps_adj_anon-exact-dirty anon r sc live lazy lp ls h_pss h_ub h_split h_rss h_sc = grind_qf
-
-pub smaps_adj_anon-exact-private-lazy-no-dirty : (r live lazy : ℕ) →
-  live + lazy ≤ r →
-  smaps_adj_anon (live + lazy) (Some r) (Some 0) None lazy ≡ live
-smaps_adj_anon-exact-private-lazy-no-dirty r live lazy h_rss = grind_qf
+pub smaps_adj_anon-exact-unshared : (anon lazy : ℕ) (shared_clean : Option ℕ) →
+  smaps_adj_anon anon (Some anon) shared_clean None lazy ≡ anon - lazy
+smaps_adj_anon-exact-unshared anon lazy None = grind_qf
+smaps_adj_anon-exact-unshared anon lazy (Some sc) = grind_qf
 
 pub proctree-descendants-returns-clause-closed {𝓁} : proctree-descendants-returns-clause-closed-goal {𝓁}
 proctree-descendants-returns-clause-closed known j e h_at h_pos h_not_root h_ppos h_par =

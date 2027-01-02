@@ -249,16 +249,26 @@ def test_watchdog_credits_private_lazyfree_with_shared_live_anon(
     tmp_path: Path,
 ) -> None:
     worker = """
-import ctypes, mmap, os, time
+import ctypes, mmap, os, tempfile, time
 libc = ctypes.CDLL(None, use_errno=True)
 live = bytearray(30 << 20)
 for i in range(0, len(live), 4096):
     live[i] = 1
+tf = tempfile.TemporaryFile()
+tf.write(b"\\x03" * (20 << 20))
+tf.flush()
+fm = mmap.mmap(tf.fileno(), 20 << 20, mmap.MAP_SHARED, mmap.PROT_READ)
+_ = sum(fm[i] for i in range(0, 20 << 20, 4096))
+sfd = os.memfd_create("wd_shmem")
+os.ftruncate(sfd, 20 << 20)
+sm = mmap.mmap(sfd, 20 << 20, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+for i in range(0, 20 << 20, 4096):
+    sm[i] = 4
 def alloc_lazy():
-    chunk = 10 << 20
-    buf = mmap.mmap(-1, 2 * chunk, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    chunk = 4 << 20
+    buf = mmap.mmap(-1, 6 * chunk, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
     base = ctypes.addressof(ctypes.c_char.from_buffer(buf))
-    for off in range(0, 2 * chunk, chunk):
+    for off in range(0, 6 * chunk, chunk):
         for i in range(off, off + chunk, 4096):
             buf[i] = 2
         if libc.madvise(ctypes.c_void_p(base + off), ctypes.c_size_t(chunk), 8) != 0:
@@ -271,6 +281,8 @@ for _ in range(2):
     pid = os.fork()
     if pid == 0:
         os.close(r); os.close(w2)
+        _ = sum(fm[i] for i in range(0, 20 << 20, 4096))
+        _ = sum(sm[i] for i in range(0, 20 << 20, 4096))
         keep = alloc_lazy()
         os.write(w, b"x")
         os.read(r2, 1)
@@ -297,7 +309,7 @@ from memgate import _watchdog
 
 _watchdog.POLL = 0.05
 rc = _watchdog.launch(
-    64 << 20,
+    96 << 20,
     sys.argv[1],
     [sys.executable, "-c", {worker!r}],
     stats_file=sys.argv[2],

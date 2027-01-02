@@ -15,6 +15,10 @@ abbrev pub is_live_spec : Bool → ℕ → Bool → Bool
 is_live_spec leader_zombie threads has_live_sibling =
   cond leader_zombie (ltb 1 threads && has_live_sibling) true
 
+abbrev pub vma_lazy_pss_lo_spec : ℕ → ℕ → ℕ → ℕ → ℕ
+vma_lazy_pss_lo_spec pss anon_rss shared_clean lazy =
+  min pss (max (lazy - (anon_rss - pss)) (lazy - shared_clean))
+
 abbrev pub smaps_bound_rss : ℕ → Option ℕ → ℕ → ℕ
 smaps_bound_rss acc None _ = acc
 smaps_bound_rss acc (Some anon_rss) lazy = min acc (anon_rss - lazy)
@@ -23,23 +27,30 @@ abbrev pub smaps_bound_sc : ℕ → ℕ → Option ℕ → ℕ → ℕ
 smaps_bound_sc acc _ None _ = acc
 smaps_bound_sc acc anon (Some shared_clean) lazy = min acc (anon - (lazy - shared_clean))
 
-abbrev pub smaps_bound_dirty : ℕ → ℕ → Option ℕ → ℕ → ℕ
-smaps_bound_dirty acc _ None _ = acc
-smaps_bound_dirty acc anon (Some pss_dirty) lazy = min acc (max pss_dirty (anon - lazy))
+abbrev pub smaps_bound_vma : ℕ → ℕ → Option ℕ → ℕ
+smaps_bound_vma acc _ None = acc
+smaps_bound_vma acc anon (Some vma_lo) = min acc (anon - vma_lo)
 
 abbrev pub smaps_adj_anon : ℕ → Option ℕ → Option ℕ → Option ℕ → ℕ → ℕ
-smaps_adj_anon anon anon_rss shared_clean pss_dirty lazy =
+smaps_adj_anon anon anon_rss shared_clean vma_lo lazy =
   cond (ltb 0 lazy)
-    (smaps_bound_dirty
+    (smaps_bound_vma
       (smaps_bound_sc (smaps_bound_rss anon anon_rss lazy) anon shared_clean lazy)
-      anon pss_dirty lazy)
+      anon vma_lo)
     anon
 
 abbrev pub smaps_pss_spec : Option ℕ → Option ℕ → Option ℕ → Option ℕ → Option ℕ → ℕ → Option ℕ
 smaps_pss_spec None _ _ _ _ _ = None
 smaps_pss_spec (Some _) None _ _ _ _ = None
-smaps_pss_spec (Some anon) (Some shmem) anon_rss shared_clean pss_dirty lazy =
-  let net_kb = smaps_adj_anon anon anon_rss shared_clean pss_dirty lazy + shmem in
+smaps_pss_spec (Some anon) (Some shmem) anon_rss shared_clean vma_lo lazy =
+  let net_kb = smaps_adj_anon anon anon_rss shared_clean vma_lo lazy + shmem in
+  cond (ltb MAX_KB net_kb) (Some U64_MAX) (Some (net_kb * 1024))
+
+abbrev pub smaps_pss_lower_spec : Option ℕ → Option ℕ → ℕ → Option ℕ
+smaps_pss_lower_spec None _ _ = None
+smaps_pss_lower_spec (Some _) None _ = None
+smaps_pss_lower_spec (Some anon) (Some shmem) lazy =
+  let net_kb = (anon - lazy) + shmem in
   cond (ltb MAX_KB net_kb) (Some U64_MAX) (Some (net_kb * 1024))
 
 abbrev pub effective_mem_spec : ℕ → Option ℕ → ℕ

@@ -137,39 +137,6 @@ def test_smaps_without_pss_fields_falls_back_to_rss(
     assert _proctree.non_reclaimable(procs, procs) == 12 * M
 
 
-def test_smaps_lazyfree_preserves_shared_anon_and_shmem(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cases = [
-        (b"Pss_Anon: 90\nPss_Shmem: 10\nAnonymous: 90\nLazyFree: 40\n", 60),
-        (
-            b"Pss_Anon: 30\nPss_Shmem: 5\nAnonymous: 65\nShared_Clean: 40\nPss_Dirty: 25\nLazyFree: 40\n",
-            30,
-        ),
-        (
-            b"Pss_Anon: 100\nPss_Shmem: 0\nAnonymous: 150\nShared_Clean: 6\nPss_Dirty: 50\nLazyFree: 50\n",
-            50,
-        ),
-        (
-            b"Pss_Anon: 100\nPss_Shmem: 0\nAnonymous: 150\nShared_Clean: 0\nLazyFree: 50\n",
-            50,
-        ),
-        (
-            b"Pss_Anon: 10\nPss_Shmem: 20\nAnonymous: 10\nPss_Dirty: 0\nLazyFree: 50\n",
-            20,
-        ),
-        (
-            b"Pss_Anon: 101\nPss_Shmem: 0\nAnonymous: 101\nPss_Dirty: 0\nLazyFree: 1\n",
-            100,
-        ),
-        (b"Pss_Anon: 30\nPss_Shmem: 5\nLazyFree: 40\n", 35),
-    ]
-    procs = {1: Process(0, False, 999 * 1024)}
-    for payload, expected_kb in cases:
-        monkeypatch.setattr(_proctree, "read_bytes", lambda _p, b=payload: b)
-        assert _proctree.non_reclaimable({1}, procs) == expected_kb * 1024
-
-
 def test_smaps_rollup_supported(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _proctree.smaps_rollup_supported() is True
     monkeypatch.setattr(

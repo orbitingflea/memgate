@@ -92,9 +92,9 @@ def _live_task_status(pid: str) -> bytes | None:
     return None
 
 
-def _read_smaps_rollup(pid: int) -> bytes:
+def _read_smaps_file(pid: int, name: str) -> bytes:
     try:
-        return read_bytes(f"/proc/{pid}/smaps_rollup")
+        return read_bytes(f"/proc/{pid}/{name}")
     except ProcessLookupError:
         try:
             tids = _other_tids(pid)
@@ -102,9 +102,17 @@ def _read_smaps_rollup(pid: int) -> bytes:
             raise ProcessLookupError from None
         for tid in tids:
             with contextlib.suppress(FileNotFoundError, ProcessLookupError):
-                if raw := read_bytes(f"/proc/{pid}/task/{tid}/smaps_rollup"):
+                if raw := read_bytes(f"/proc/{pid}/task/{tid}/{name}"):
                     return raw
         raise
+
+
+def _read_smaps_rollup(pid: int) -> bytes:
+    return _read_smaps_file(pid, "smaps_rollup")
+
+
+def _read_smaps(pid: int) -> bytes:
+    return _read_smaps_file(pid, "smaps")
 
 
 def _read_environ(pid: str) -> bytes:
@@ -188,23 +196,58 @@ def _tagged_by_unit(units: Collection[str]) -> dict[str, set[int]]:
     return found
 
 
-def _parse_smaps_pss(raw: bytes) -> int | None:
+def _parse_smaps_lazyfree(raw: bytes) -> tuple[int, int] | None:
+    blocks = (b"\n" + raw + b"\n").split(b"\nSize:")[1:]
+    if not blocks:
+        return None
+    lazy_total = 0
+    lazy_pss_lo = 0
+    for block in blocks:
+        if b"\nLazyFree:" not in block:
+            continue
+        lazy = find_int(block, b"\nLazyFree:") or 0
+        if lazy <= 0:
+            continue
+        pss = find_int(block, b"\nPss:")
+        anon_rss = find_int(block, b"\nAnonymous:")
+        shared_clean = find_int(block, b"\nShared_Clean:")
+        if pss is None or anon_rss is None or shared_clean is None:
+            return None
+        lazy_total += lazy
+        lazy_pss_lo += min(
+            pss, max(0, lazy - max(0, anon_rss - pss), lazy - shared_clean)
+        )
+    return lazy_total, lazy_pss_lo
+
+
+def _parse_smaps_pss_bounds(raw: bytes, smaps: bytes = b"") -> tuple[int, int] | None:
     buf = b"\n" + raw + b"\n"
     anon = find_int(buf, b"\nPss_Anon:")
     shmem = find_int(buf, b"\nPss_Shmem:")
     if anon is None or shmem is None:
         return None
     lazy = find_int(buf, b"\nLazyFree:") or 0
-    if lazy > 0:
-        adj = anon
-        if (anon_rss := find_int(buf, b"\nAnonymous:")) is not None:
-            adj = min(adj, max(0, anon_rss - lazy))
-        if (shared_clean := find_int(buf, b"\nShared_Clean:")) is not None:
-            adj = min(adj, max(0, anon - max(0, lazy - shared_clean)))
-        if (pss_dirty := find_int(buf, b"\nPss_Dirty:")) is not None:
-            adj = min(adj, max(0, pss_dirty, anon - lazy))
-        anon = adj
-    return max(0, anon + shmem) * 1024
+    if lazy <= 0:
+        exact = max(0, anon + shmem) * 1024
+        return exact, exact
+    lo_anon = max(0, anon - lazy)
+    hi_anon = anon
+    if (anon_rss := find_int(buf, b"\nAnonymous:")) is not None:
+        hi_anon = min(hi_anon, max(0, anon_rss - lazy))
+    if (shared_clean := find_int(buf, b"\nShared_Clean:")) is not None:
+        hi_anon = min(hi_anon, max(0, anon - max(0, lazy - shared_clean)))
+    if hi_anon > lo_anon and smaps:
+        parsed = _parse_smaps_lazyfree(smaps)
+        if parsed is not None and parsed[0] == lazy:
+            hi_anon = min(hi_anon, max(0, anon - parsed[1]))
+    lo = max(0, lo_anon + shmem) * 1024
+    hi = max(0, hi_anon + shmem) * 1024
+    return min(lo, hi), hi
+
+
+def _parse_smaps_pss(raw: bytes) -> int | None:
+    bounds = _parse_smaps_pss_bounds(raw)
+    return None if bounds is None else bounds[1]
 
 
 def smaps_rollup_supported() -> bool:
@@ -226,17 +269,36 @@ def _job_pids(
     ) & procs.keys()
 
 
-def _pid_non_reclaimable(pid: int, procs: Mapping[int, Process]) -> int:
+def _pid_non_reclaimable_bounds(
+    pid: int, procs: Mapping[int, Process]
+) -> tuple[int, int]:
     try:
         raw = _read_smaps_rollup(pid)
     except (FileNotFoundError, ProcessLookupError):
-        return 0
+        return 0, 0
     except PermissionError:
-        return procs[pid].rss
+        rss = procs[pid].rss
+        return rss, rss
     if not raw:
-        return 0
-    used = _parse_smaps_pss(raw)
-    return procs[pid].rss if used is None else used
+        return 0, 0
+    bounds = _parse_smaps_pss_bounds(raw)
+    if bounds is None:
+        rss = procs[pid].rss
+        return rss, rss
+    if bounds[0] < bounds[1]:
+        try:
+            smaps = _read_smaps(pid)
+        except OSError:
+            smaps = b""
+        if smaps:
+            refined = _parse_smaps_pss_bounds(raw, smaps)
+            if refined is not None:
+                return refined
+    return bounds
+
+
+def _pid_non_reclaimable(pid: int, procs: Mapping[int, Process]) -> int:
+    return _pid_non_reclaimable_bounds(pid, procs)[1]
 
 
 def non_reclaimable(pids: Collection[int], procs: Mapping[int, Process]) -> int:
@@ -309,17 +371,21 @@ class TaggedJob(NamedTuple):
         os.close(fd)
         return None
 
-    def _measure(self, *roots: int) -> int:
+    def _measure_bounds(self, *roots: int) -> tuple[int, int]:
         tagged, procs = self._tagged(), processes()
         pids = _job_pids(tagged, _children(procs), procs, *roots)
-        return non_reclaimable(pids, procs)
+        lo = hi = 0
+        for pid in pids:
+            p_lo, p_hi = _pid_non_reclaimable_bounds(pid, procs)
+            lo += p_lo
+            hi += p_hi
+        return lo, hi
 
     def non_reclaimable(self) -> int:
-        return self._measure()
+        return self._measure_bounds()[1]
 
     def sample_non_reclaimable(self) -> tuple[int, int]:
-        used = self._measure(self.memrun)
-        return used, used
+        return self._measure_bounds(self.memrun)
 
     def _kill_pidfd_tree(
         self,
@@ -386,20 +452,24 @@ def sample_jobs(
     tagged_by_unit = _tagged_by_unit(units)
     procs = processes()
     children = _children(procs)
-    pid_cache: dict[int, int] = {}
+    pid_cache: dict[int, tuple[int, int]] = {}
 
-    def measure(tagged: set[int], *roots: int) -> int:
+    def measure(tagged: set[int], *roots: int) -> tuple[int, int]:
         pids = _job_pids(tagged, children, procs, *roots)
-        total = 0
+        lo = hi = 0
         for pid in pids:
             if pid not in pid_cache:
-                pid_cache[pid] = _pid_non_reclaimable(pid, procs)
-            total += pid_cache[pid]
-        return total
+                pid_cache[pid] = _pid_non_reclaimable_bounds(pid, procs)
+            p_lo, p_hi = pid_cache[pid]
+            lo += p_lo
+            hi += p_hi
+        return lo, hi
 
-    running_used = [measure(tagged_by_unit[job.unit], job.memrun) for job in running]
-    dying_used = [measure(tagged_by_unit[job.unit]) for job in dying]
-    return running_used, [*running_used, *dying_used]
+    running_bounds = [measure(tagged_by_unit[job.unit], job.memrun) for job in running]
+    running_lo = [lo for lo, _ in running_bounds]
+    running_hi = [hi for _, hi in running_bounds]
+    dying_hi = [measure(tagged_by_unit[job.unit])[1] for job in dying]
+    return running_lo, [*running_hi, *dying_hi]
 
 
 def kill_jobs(jobs: Sequence[TaggedJob]) -> None:

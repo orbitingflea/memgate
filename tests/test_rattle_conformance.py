@@ -118,37 +118,43 @@ def test_proctree_descendants_matches_rattle_on_random_and_cyclic_graphs() -> No
 
 
 def test_proctree_smaps_pss_matches_rattle(monkeypatch: pytest.MonkeyPatch) -> None:
-    cases: list[
-        tuple[int, int | None, int | None, int | None, int | None, int | None, int]
-    ] = [
+    cases = [
         (4096, None, None, None, None, None, 0),
-        (4096, 10, None, 10, 0, 10, 0),
-        (4096, None, 10, 10, 0, 10, 0),
-        (4096, 10, 20, 10, 0, 5, 5),
-        (4096, 30, 5, 65, 40, 25, 40),
-        (4096, 100, 0, 150, 6, 50, 50),
-        (4096, 100, 0, 150, 0, None, 50),
-        (4096, 10, 20, 10, 0, 0, 50),
-        (4096, 101, 0, 101, 0, 0, 1),
+        (4096, 10, None, 10, 0, None, 0),
+        (4096, None, 10, 10, 0, None, 0),
+        (4096, 10, 20, 10, 0, None, 5),
+        (4096, 30, 5, 65, 40, None, 40),
+        (4096, 60, 20, 100, 20, 20, 20),
+        (4096, 50, 0, 70, 40, 20, 40),
+        (4096, 10, 20, 10, 0, None, 50),
         (4096, 30, 5, None, None, None, 40),
-        (0, 0, 0, 0, 0, 0, 0),
+        (0, 0, 0, 0, 0, None, 0),
     ]
     cmds, expected = [], []
-    fields = ("Pss_Anon", "Pss_Shmem", "Anonymous", "Shared_Clean", "Pss_Dirty")
-    for rss, *opts, lazy in cases:
-        lines = ["0-1 ---p 0 0:0 0 [rollup]"]
-        lines += [f"{k}: {v} kB" for k, v in zip(fields, opts) if v is not None]
+    fields = ("Pss_Anon", "Pss_Shmem", "Anonymous", "Shared_Clean")
+    for rss, anon, shmem, anon_rss, sc, vma_lo, lazy in cases:
+        opts = (anon, shmem, anon_rss, sc)
+        lines = ["0-1 ---p 0 0:0 0 [rollup]"] + [
+            f"{k}: {v} kB" for k, v in zip(fields, opts) if v is not None
+        ]
         if lazy:
             lines.append(f"LazyFree: {lazy} kB")
         payload = ("\n".join(lines) + "\n").encode()
-        monkeypatch.setattr(_proctree, "read_bytes", lambda _p, b=payload: b)
-        procs = {1: Process(0, False, rss)}
-        expected.append(_proctree.non_reclaimable(procs, procs))
-        toks = " ".join("-" if v is None else str(v) for v in opts)
+        smaps = (
+            (
+                f"0-1 rw-p 0 0:0 0\nSize: {lazy}\nPss: {vma_lo}\n"
+                f"Shared_Clean: {lazy - vma_lo}\nAnonymous: {lazy}\nLazyFree: {lazy}\n"
+            ).encode()
+            if vma_lo is not None
+            else b""
+        )
+        monkeypatch.setattr(_proctree, "_read_smaps_rollup", lambda _p, b=payload: b)
+        monkeypatch.setattr(_proctree, "_read_smaps", lambda _p, b=smaps: b)
+        expected.append(_proctree.non_reclaimable({1}, {1: Process(0, False, rss)}))
+        toks = " ".join("-" if v is None else str(v) for v in (*opts, vma_lo))
         cmds.append(f"PSS {rss} {toks} {lazy}")
 
-    outputs = _run_engine(cmds)
-    assert [int(x) for x in outputs] == expected
+    assert [int(x) for x in _run_engine(cmds)] == expected
 
 
 class _FakeProc:

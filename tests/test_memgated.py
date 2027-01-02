@@ -272,21 +272,34 @@ def test_reserve_checked_against_hierarchical_cgroup_cap(
     user_slice.mkdir(parents=True)
     pod_cg.mkdir(parents=True)
     (user_slice / "memory.max").write_text(f"{128 * M}\n")
-    (pod_cg / "memory.max").write_text(f"{128 * M}\n")
+    (pod_cg / "memory.max").write_text(f"{256 * M}\n")
     self_cg = tmp_path / "self_cgroup"
     self_cg.write_text("0::/kubepods/pod1\n")
 
     monkeypatch.setattr(common, "MEMINFO", str(meminfo))
     monkeypatch.setattr(common, "CGROUP_ROOT", str(root))
     monkeypatch.setattr(common, "SELF_CGROUP", str(self_cg))
-    monkeypatch.setattr(memgated, "SLICE", str(slice_dir), raising=False)
+    monkeypatch.setattr(memgated, "SLICE", str(slice_dir))
+    monkeypatch.setattr(memgated.Server, "serve_forever", lambda _self: None)
+    monkeypatch.setattr(os, "umask", lambda _mask: 0)
+    monkeypatch.setattr(signal, "signal", lambda _sig, _handler: None)
 
-    for extra in ([], ["--watchdog"]):
-        with pytest.raises(SystemExit) as exc:
-            memgated.main(
-                ["--socket", str(tmp_path / "s"), "--reserve", "200M", *extra]
-            )
-        assert exc.value.code == 2
+    with pytest.raises(SystemExit) as exc:
+        memgated.main(["--socket", str(tmp_path / "s"), "--reserve", "200M"])
+    assert exc.value.code == 2
+
+    assert (
+        memgated.main(
+            ["--socket", str(tmp_path / "s"), "--reserve", "200M", "--watchdog"]
+        )
+        == 0
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        memgated.main(
+            ["--socket", str(tmp_path / "s"), "--reserve", "300M", "--watchdog"]
+        )
+    assert exc.value.code == 2
 
 
 def test_accept_drains_backlog_in_one_turn(tmp_path: Path) -> None:

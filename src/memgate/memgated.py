@@ -195,7 +195,7 @@ def main(argv: Sequence[str]) -> int:
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     with contextlib.suppress(KeyboardInterrupt), listen(path) as lsock:
         print(f"memgated listening on {path}", flush=True)
-        Server(lsock, Admission(a.reserve, watchdog=a.watchdog)).serve_forever()
+        Server(lsock, Admission(a.reserve, SLICE, watchdog=a.watchdog)).serve_forever()
     return 0
 
 

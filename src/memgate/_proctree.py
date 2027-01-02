@@ -49,20 +49,15 @@ def _pidfd_alive(fd: int) -> bool:
 def _pidfd_supported() -> bool:
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         return False
+    fd: int | None = None
     try:
         fd = os.pidfd_open(os.getpid())
-    except OSError as e:
-        return not (
-            isinstance(e, PermissionError) or e.errno in (errno.ENOSYS, errno.EPERM)
-        )
-    try:
         signal.pidfd_send_signal(fd, 0)
     except OSError as e:
-        return not (
-            isinstance(e, PermissionError) or e.errno in (errno.ENOSYS, errno.EPERM)
-        )
+        return not (isinstance(e, PermissionError) or e.errno == errno.ENOSYS)
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
     return True
 
 

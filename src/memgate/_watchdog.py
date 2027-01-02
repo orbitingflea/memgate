@@ -140,6 +140,8 @@ def launch(
             warn(f"watchdog failed: {e}")
         if tree is not None:
             tree.failed = True
+            with contextlib.suppress(OSError, ValueError):
+                tree._kill_all()
     finally:
         if tree is not None:
             tree.stop()

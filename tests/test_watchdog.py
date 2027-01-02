@@ -90,21 +90,37 @@ os._exit(rc)
 
 
 def test_watchdog_fails_closed_on_drain_error(tmp_path: Path) -> None:
-    body = """
+    child_pid_file = tmp_path / "drain-child.pid"
+    body = f"""
 import os, sys
 from memgate import _watchdog
+
+pid_path = {str(child_pid_file)!r}
 
 def fail_drain(_proc, _scope):
     raise OSError("drain boom")
 
 _watchdog.drain = fail_drain
-rc = _watchdog.launch(64 << 20, sys.argv[1], ["true"], stats_file=sys.argv[2])
+cmd = [
+    "sh",
+    "-c",
+    "env -i sleep 60 & echo $! > " + pid_path + ".tmp && mv " + pid_path + ".tmp " + pid_path,
+]
+rc = _watchdog.launch(64 << 20, sys.argv[1], cmd, stats_file=sys.argv[2])
 os._exit(rc)
 """
     rc, err, stats = _run_watchdog_case(tmp_path, body)
     assert rc == 125
     assert err == "memgate: watchdog failed: drain boom\n"
     assert not stats.exists()
+    child_pid = int(child_pid_file.read_text().strip())
+    deadline = time.monotonic() + 5
+    while True:
+        procs = _proctree.processes()
+        if child_pid not in procs or procs[child_pid].zombie:
+            break
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
 
 
 def test_watchdog_enforce_is_noop_when_failed_or_stopped(

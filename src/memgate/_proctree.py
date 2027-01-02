@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import errno
 import os
 import signal
 from collections.abc import Collection, Iterable, Iterator, Mapping
@@ -22,9 +21,7 @@ class Process(NamedTuple):
 def _stat_info(pid: int) -> tuple[int, int] | None:
     try:
         buf = read_bytes(f"/proc/{pid}/stat")
-    except OSError as e:
-        if e.errno in (errno.EMFILE, errno.ENFILE):
-            raise
+    except OSError:
         return None
     end = buf.rfind(b")")
     if end == -1:
@@ -62,15 +59,6 @@ def _pidfd_supported() -> bool:
     finally:
         os.close(fd)
     return True
-
-
-def _open_pidfd(pid: int) -> int | None:
-    try:
-        return os.pidfd_open(pid)
-    except OSError as e:
-        if e.errno in (errno.EMFILE, errno.ENFILE):
-            raise
-        return None
 
 
 def _kill_pidfd(fd: int) -> None:
@@ -235,19 +223,17 @@ class TaggedJob(NamedTuple):
         return tagged
 
     def _pin_root(self, pid: int, tag: bytes) -> tuple[int, int] | None:
-        fd = _open_pidfd(pid)
-        if fd is None:
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError:
             return None
         try:
             raw = _read_environ(str(pid))
             stat = _stat_info(pid)
             if tag in b"\0" + raw and stat is not None and _pidfd_alive(fd):
                 return fd, stat[1]
-        except OSError as e:
-            os.close(fd)
-            if e.errno in (errno.EMFILE, errno.ENFILE):
-                raise
-            return None
+        except OSError:
+            pass
         except BaseException:
             os.close(fd)
             raise
@@ -257,8 +243,9 @@ class TaggedJob(NamedTuple):
     def _pin_child(
         self, child: int, parent: int, parent_fd: int, parent_start: int
     ) -> tuple[int, int] | None:
-        fd = _open_pidfd(child)
-        if fd is None:
+        try:
+            fd = os.pidfd_open(child)
+        except OSError:
             return None
         try:
             stat = _stat_info(child)
@@ -293,20 +280,16 @@ class TaggedJob(NamedTuple):
         if not _pidfd_supported():
             kill(tagged | descendants(tagged, processes()))
             return
-        procs = processes()
-        children = _children(procs)
+        children = _children(processes())
         tag = self._tag()
         seen: set[int] = set()
-        rejected: set[int] = set()
         stack: list[tuple[int, int, int, Iterator[int]]] = []
-        active_child: int | None = None
         try:
             for root in tagged:
-                if root <= 0 or root in seen or root in rejected:
+                if root <= 0 or root in seen:
                     continue
                 pinned = self._pin_root(root, tag)
                 if pinned is None:
-                    rejected.add(root)
                     continue
                 seen.add(root)
                 stack.append((root, pinned[0], pinned[1], iter(children.get(root, ()))))
@@ -317,15 +300,12 @@ class TaggedJob(NamedTuple):
                         stack.pop()
                         _kill_pidfd(parent_fd)
                         continue
-                    if child <= 0 or child in seen or child in rejected:
+                    if child <= 0 or child in seen:
                         continue
-                    active_child = child
                     pinned_child = self._pin_child(
                         child, parent, parent_fd, parent_start
                     )
-                    active_child = None
                     if pinned_child is None:
-                        rejected.add(child)
                         continue
                     seen.add(child)
                     stack.append(
@@ -336,18 +316,6 @@ class TaggedJob(NamedTuple):
                             iter(children.get(child, ())),
                         )
                     )
-        except OSError:
-            fallback_roots: set[int] = set()
-            if active_child is not None:
-                fallback_roots.add(active_child)
-            while stack:
-                _, fd, _, pending = stack.pop()
-                fallback_roots.update(pending)
-                _kill_pidfd(fd)
-            blocked = seen | rejected
-            fallback_roots = (fallback_roots | tagged) - blocked
-            unblocked = {p: proc for p, proc in procs.items() if p not in blocked}
-            kill(fallback_roots | descendants(fallback_roots, unblocked))
         finally:
             while stack:
                 _, fd, _, _ = stack.pop()
